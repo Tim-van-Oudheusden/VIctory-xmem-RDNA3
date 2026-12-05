@@ -111,4 +111,6 @@
 //! `v_perm_b32`, `v_alignbit_b32`, `v_alignbyte_b32`), entry-hoisted `root_view`,
 //! 3-VALU RDNA `NanGuard::Color16` on `d16` `image_store`, `DOM_LOADS` enabled
 //! by default in `bitcode/opt`, and static upper-bound SGPR loop proof in `counted`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 19;
+//! 20: Unreachable CFG blocks pruned before SSA (old-main `31e7e781`, with
+//! `ccfd8463`; there the bump was `64ced94c`, TRANSLATOR_VERSION 20 to 21).
+pub const FORK_TRANSLATOR_REVISION: u32 = 20;
