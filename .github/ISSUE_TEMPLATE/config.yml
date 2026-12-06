@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: First read "When something goes wrong"
+    url: https://github.com/Tim-van-Oudheusden/VIctory-xmem-RDNA3#when-something-goes-wrong
+    about: Most messages from setup.sh and run.sh are explained in the README, with what to do.
+  - name: RX 9000 (RDNA 4) cards
+    url: https://github.com/lobomfz/VIctory-xmem
+    about: This fork is the RDNA 2/3 line. For an RX 9000 card, upstream is the better starting point.

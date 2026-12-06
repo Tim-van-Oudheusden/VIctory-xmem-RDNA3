@@ -1,0 +1,33 @@
+# Test failures that are known and accepted in CI (AGENTS.md, "Test").
+# One per line: <test binary> <test path>. The binary is the name cargo gives
+# it without the hash (`victory_gpu` for the library's unit tests, `replay`
+# for crates/victory-gpu/tests/replay.rs).
+#
+# CI runs the suites natively on a GitHub-hosted Windows runner, without a
+# card (D3D12 on the software adapter, WARP), not under Wine on the RX 7900
+# XT. The set can therefore differ from the one in AGENTS.md; each line says
+# which it is. A pull request is fine when its failing set is exactly these.
+# Skipped outright (by the workflow, not listed here):
+#   descriptor::tests::views_die_with_their_resource, which ends the whole run.
+#
+# Set from the first full run (PR #28, run 47569680877, main at ffecc91, no
+# Rust changed): 9 failures, no crash. Compared with the Wine list in
+# AGENTS.md: the two host_list_* and the three gameinput tests fail in both;
+# three of the four watch tests, net::tests::only_loopback_is_reachable and
+# xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied pass here; the
+# other four fail only here (no card, WARP) [inference: reasons not read yet].
+
+# victory-gpu (unit tests)
+victory_gpu indirect::tests::host_list_reuses_and_grows_scratch_across_submissions
+victory_gpu indirect::tests::host_list_window_executions_need_no_barrier_of_their_own
+victory_gpu indirect::tests::warp_window_leaves_unfilled_slots_empty_and_uncharged
+victory_gpu descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in
+victory_gpu watch::tests::the_rest_of_the_one_asking_has_a_number_of_its_own
+
+# victory-hle (unit tests)
+victory_hle modules::gameinput::tests::a_host_pad_feeds_the_one_pad_which_never_goes
+victory_hle modules::gameinput::tests::keys_feed_the_keyboard_and_the_stand_in_pad
+victory_hle modules::gameinput::tests::pc_kbm_maps_pc_style_keys_and_smooths_mouse_look
+
+# victory-shader (unit tests)
+victory_shader emit::size_tests::a_reused_descriptor_register_read_only_behind_its_flag

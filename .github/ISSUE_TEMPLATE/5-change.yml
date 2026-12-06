@@ -1,0 +1,54 @@
+name: Change proposal
+description: A change for frame rate, stability or the code, before it is built.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        `AGENTS.md`, "How a change goes": before a run, write down what it should show, beside the figures of the run before; and first read every run in the record that changed the same thing.
+  - type: textarea
+    id: change
+    attributes:
+      label: The change
+      description: What would change, where (`crates/...`, `patches/mesa.patch`, ...), and whether it needs a Mesa rebuild, a new `RADV_BUILD_ID` or new pipelines.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why
+      description: What it should improve, with the figures or log lines that point at it.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What the run should show
+      description: The expected figures, beside the figures of the run before at the same spot.
+    validations:
+      required: true
+  - type: textarea
+    id: prior
+    attributes:
+      label: Runs and attempts that changed the same thing
+      description: Sections of `docs/ARCHITECTURE-PERF.md` and patches under `docs/tried/`, and what they bound this change to. "None found" is an answer.
+    validations:
+      required: true
+  - type: textarea
+    id: switch
+    attributes:
+      label: Switch and default
+      description: The change is built complete and on by default. Name the `VICTORY_*` switch that turns it off, if there is one; it gets a README row.
+  - type: dropdown
+    id: hardware
+    attributes:
+      label: Hardware it concerns
+      options:
+        - All RDNA 2/3 cards
+        - RX 7900 XT / XTX (Navi 31)
+        - Other RDNA 3 (Navi 32/33)
+        - RDNA 2
+        - Low RAM or VRAM machines
+        - Not hardware specific
+    validations:
+      required: true

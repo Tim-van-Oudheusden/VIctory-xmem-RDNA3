@@ -90,3 +90,6 @@ Thumbs.db
 /fix/
 *.log
 vkd3d-proton.cache*
+
+# Python bytecode (the CI scripts under .github/scripts)
+__pycache__/

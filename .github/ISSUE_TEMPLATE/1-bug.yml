@@ -1,0 +1,101 @@
+name: Something does not work
+description: The game does not start, closes, hangs, renders wrong, or sounds wrong.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting. Never attach or link anything from the game itself (files from your dump, shader dumps, captures): only logs and your own text.
+        Setup and build failures have their own form.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What goes wrong
+      options:
+        - It does not start, or stays black
+        - It closes or crashes
+        - It hangs (freezes and does not close)
+        - Something renders wrong (textures, flicker, colours, missing objects)
+        - Sound is wrong (cut-outs, stutter, missing)
+        - Input or saves
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What you did and what you saw
+      description: Where in the game, what you were doing, and what happened. A timestamp in a video helps for anything visual.
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Build
+      description: "`git rev-parse --short HEAD` and the branch, and whether the tree is clean (`git status --short`)."
+      placeholder: main at b448675, clean tree
+    validations:
+      required: true
+  - type: input
+    id: last-good
+    attributes:
+      label: Last build that worked
+      description: If an older commit works, its hash. Reverting one commit and trying again settles a lot (see #26).
+      placeholder: works at 1aeb9ed, fails from b448675
+  - type: textarea
+    id: machine
+    attributes:
+      label: Machine
+      description: Graphics card with its memory, CPU, RAM, and whether Resizable BAR is on.
+      value: |
+        | | |
+        |---|---|
+        | GPU | |
+        | CPU | |
+        | RAM | |
+        | Resizable BAR | |
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: Distribution, kernel (`uname -r`), desktop, and the Proton or Wine the scripts found.
+      value: |
+        | | |
+        |---|---|
+        | Distribution | |
+        | Kernel | |
+        | Desktop | |
+        | Proton | |
+    validations:
+      required: true
+  - type: textarea
+    id: run-conf
+    attributes:
+      label: run.conf
+      description: Your `run.conf` **without the `GAME=` line**. Also say if you use frame generation, lsfg-vk or other layers.
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: |
+        The session's log from `local/run/` (`local/run/last.log` points at the newest). It is large: compress it and drop the file here.
+        Paste the lines around the problem below as well, for example `grep -n -i -E 'error|panic|refused|lost' local/run/last.log | tail -40`.
+      render: text
+    validations:
+      required: true
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before sending
+      options:
+        - label: I removed the `GAME=` line and any other path I do not want to share.
+          required: true
+        - label: Nothing from the game itself is attached.
+          required: true
+        - label: I read "When something goes wrong" in the README.
+          required: true

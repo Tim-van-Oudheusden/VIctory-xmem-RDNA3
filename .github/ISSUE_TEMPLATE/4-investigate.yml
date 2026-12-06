@@ -1,0 +1,52 @@
+name: Open question to investigate
+description: A question someone could pick up, with what is known, which files to read and what would settle it.
+labels: [investigate]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        These issues are written so that someone new can take them on (README, "Working on the code"). Mark every claim that was not measured or read in source as `[inference]`, as `AGENTS.md` asks.
+  - type: textarea
+    id: short
+    attributes:
+      label: In short
+      description: The problem in plain words, what it costs (with a figure), and what this issue is to find out.
+    validations:
+      required: true
+  - type: textarea
+    id: history
+    attributes:
+      label: How we got here
+      description: The runs, commits and traces that led here, in order, with their names (`play-YYYYMMDD-HHMMSS`) and the sections of `docs/ARCHITECTURE-PERF.md`.
+    validations:
+      required: true
+  - type: textarea
+    id: built
+    attributes:
+      label: What was built and what it did
+      description: Changes already tried, each with its commit and result. Patches taken out are under `docs/tried/`.
+      value: |
+        | Change | Commit | Result |
+        |---|---|---|
+        | | | |
+  - type: textarea
+    id: known
+    attributes:
+      label: What is known
+      description: Facts, each with where it was measured or read.
+    validations:
+      required: true
+  - type: textarea
+    id: unknown
+    attributes:
+      label: What is not known
+      description: The open questions, each a thing that could be answered.
+    validations:
+      required: true
+  - type: textarea
+    id: settle
+    attributes:
+      label: What would settle it
+      description: The files to read, the counter or test to add, and the result that would answer the question. Remember a counter that reads 0 costs a session.
+    validations:
+      required: true

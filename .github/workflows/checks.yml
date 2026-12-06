@@ -1,0 +1,143 @@
+# Checks of a pull request against this repository's rules (AGENTS.md).
+#
+# `main` does not pass every rule as a whole tree (files not rustfmt-clean,
+# documented switches no code reads, three files the asset policy refuses), so
+# each check here is held to what the pull request changes: what was there
+# before stays as it is, and nothing a pull request adds may break a rule.
+name: Checks
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  BASE: ${{ github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+
+jobs:
+  repository-rules:
+    name: Asset policy and xtask
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
+          cache-workspace-crates: true
+      - name: Asset policy on the files the pull request adds or changes
+        # RULE #1: nothing from the game, only small text files. `--staged`
+        # checks the index against HEAD; a soft reset to the base makes the
+        # index hold exactly what the pull request changes.
+        run: |
+          cargo build --locked -q -p xtask
+          git reset -q --soft "$BASE"
+          status=0
+          cargo xtask policy --staged || status=$?
+          git reset -q --soft HEAD@{1}
+          exit $status
+      - name: xtask unit tests
+        # The two tests that check the whole tree fail on `main` as well; the
+        # policy is checked above and the switches below, by what changed.
+        run: >
+          cargo test --locked -p xtask --
+          --skip policy::tests::repository_passes_policy
+          --skip switches::documented_switches_are_read
+      - name: No new documented switch without code that reads it
+        run: |
+          test=switches::documented_switches_are_read
+          cargo test --locked -q -p xtask -- --exact "$test" > "$RUNNER_TEMP/head.txt" 2>&1 || true
+          git worktree add -q --detach "$RUNNER_TEMP/base" "$BASE"
+          (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo test --locked -q -p xtask -- --exact "$test" > "$RUNNER_TEMP/base.txt" 2>&1 || true)
+          git worktree remove --force "$RUNNER_TEMP/base"
+          python3 .github/scripts/unread-switches.py "$RUNNER_TEMP/base.txt" "$RUNNER_TEMP/head.txt"
+
+  rustfmt:
+    name: rustfmt on changed lines
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+      - name: rustfmt
+        run: |
+          cargo fmt --all --check -- --color never > "$RUNNER_TEMP/fmt.txt" 2>&1 || true
+          python3 .github/scripts/fmt-changed-lines.py "$BASE" "$RUNNER_TEMP/fmt.txt"
+
+  conventions:
+    name: Commits and record
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Conventional Commits (AGENTS.md, "Commits")
+        run: python3 .github/scripts/commit-messages.py "$BASE" "$HEAD_SHA"
+      - name: A perf change comes with its record
+        # AGENTS.md, "How a change goes": every change built for frame rate
+        # and every measured run has a section in docs/ARCHITECTURE-PERF.md.
+        run: |
+          perf=$(git log --no-merges --format=%s "$BASE..$HEAD_SHA" | grep -E '^perf(\(|!|:)' || true)
+          if [ -z "$perf" ]; then echo "no perf commits"; exit 0; fi
+          if git diff --quiet "$BASE" HEAD -- docs/ARCHITECTURE-PERF.md; then
+            echo "::error title=Record missing::perf commits without a change to docs/ARCHITECTURE-PERF.md:"
+            echo "$perf"
+            exit 1
+          fi
+          echo "perf commits come with a change to docs/ARCHITECTURE-PERF.md"
+      - name: New switches have a row in README.md
+        # AGENTS.md, "Recording". A warning: many switches older than this rule have no row.
+        run: |
+          added=$(git diff "$BASE" HEAD -- '*.rs' ':!xtask/**' | grep -E '^\+' | grep -oE '"VICTORY_[A-Z0-9_]+"' | tr -d '"' | sort -u || true)
+          before=$(git grep -hoE '"VICTORY_[A-Z0-9_]+"' "$BASE" -- '*.rs' | tr -d '"' | sort -u || true)
+          missing=0
+          for name in $(comm -23 <(printf '%s\n' $added) <(printf '%s\n' $before)); do
+            if ! grep -q "$name" README.md; then
+              echo "::warning title=Switch without a README row::$name is new and README.md does not name it"
+              missing=$((missing + 1))
+            fi
+          done
+          echo "new switches without a README row: $missing"
+
+  scripts:
+    name: Shell and Python scripts
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Shell scripts parse, and shellcheck finds no errors
+        run: |
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$BASE" HEAD | grep -E '\.sh$|^\.githooks/' || true)
+          for f in "${files[@]}"; do
+            if head -1 "$f" | grep -q 'bash'; then bash -n "$f"; else sh -n "$f"; fi
+          done
+          if [ "${#files[@]}" -gt 0 ]; then shellcheck -S error "${files[@]}"; fi
+          echo "shell scripts checked: ${#files[@]}"
+      - name: Python scripts compile
+        run: |
+          mapfile -t files < <(git diff --name-only --diff-filter=ACMR "$BASE" HEAD | grep -E '\.py$' || true)
+          if [ "${#files[@]}" -gt 0 ]; then python3 -m py_compile "${files[@]}"; fi
+          echo "python scripts checked: ${#files[@]}"

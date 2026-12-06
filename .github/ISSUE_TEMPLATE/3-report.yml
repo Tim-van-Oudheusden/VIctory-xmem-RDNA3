@@ -1,0 +1,70 @@
+name: Test report
+description: How it runs on your machine, with figures, whether it works well or not.
+labels: [report]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A report from a card other than the RX 7900 XT is worth a lot. Frame time follows the scene (about 1.2 ms more for every 1,000 draws on the test machine), so name the place and give the figures from `tools/analyze.py`; see "Testing" in the README for how to measure.
+  - type: textarea
+    id: summary
+    attributes:
+      label: In short
+      description: Frame rate, how smooth it feels, and anything that looks or sounds wrong. A video link with timestamps helps.
+    validations:
+      required: true
+  - type: textarea
+    id: machine
+    attributes:
+      label: Machine
+      value: |
+        | | |
+        |---|---|
+        | GPU | |
+        | CPU | |
+        | RAM | |
+        | Resizable BAR | |
+        | System | distribution, kernel (`uname -r`), desktop |
+        | Runtime | Proton version, Mesa/RADV |
+        | Build | branch at commit, clean tree? |
+    validations:
+      required: true
+  - type: textarea
+    id: run-conf
+    attributes:
+      label: run.conf
+      description: "Without the `GAME=` line. Say what differs from the README's reference run (output size, FSR mode, ray tracing, `VICTORY_FRAME_INTERVAL_MS`=33 caps at 30 fps)."
+      render: sh
+    validations:
+      required: true
+  - type: textarea
+    id: route
+    attributes:
+      label: What you did
+      description: The route (on foot, driving), how long, and the go time you noted (`date -u +%Y-%m-%dT%H:%M:%S`) when you reached the spot.
+    validations:
+      required: true
+  - type: textarea
+    id: figures
+    attributes:
+      label: Figures
+      description: |
+        The output of `python3 tools/analyze.py local/run/last.log local/perf/samples-<time>.csv <go time>`.
+        Without the sampler: `grep 'stats: frame' local/run/last.log | tail -20`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: The session's log from `local/run/`, compressed. Optional, but it answers most follow-up questions.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before sending
+      options:
+        - label: I removed the `GAME=` line and any other path I do not want to share.
+          required: true
+        - label: Nothing from the game itself is attached.
+          required: true

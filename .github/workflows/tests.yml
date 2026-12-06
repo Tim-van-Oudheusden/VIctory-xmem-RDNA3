@@ -1,0 +1,114 @@
+# Builds the game and runs the test suites on Windows (AGENTS.md, "Build" and
+# "Test"). Locally the suites run under Wine on the RX 7900 XT; here they run
+# natively on a GitHub-hosted runner without a card, where the GPU tests use
+# D3D12's software adapter (WARP). Failures are held against
+# .github/known-test-failures.txt: a run is fine when its failing set is
+# exactly that list. The card test (`--ignored`) and measured runs stay local.
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+  # Release code generation as build.sh has it (opt-level 3, no debug
+  # assertions, x86-64-v3), without its thin LTO and single codegen unit,
+  # which only cost build time here.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  RUSTFLAGS: -C target-cpu=x86-64-v3
+  RUST_BACKTRACE: 1
+
+jobs:
+  windows:
+    name: Build and test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+      - name: Fetch the shader compiler (DXC), as setup.sh does
+        run: |
+          url=$(sed -nE 's/^DXC=\(([^ ]+) ([0-9a-f]+)\)$/\1/p' setup.sh)
+          sum=$(sed -nE 's/^DXC=\(([^ ]+) ([0-9a-f]+)\)$/\2/p' setup.sh)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dxc.zip" "$url"
+          echo "$sum  $RUNNER_TEMP/dxc.zip" | sha256sum -c -
+          mkdir -p deps/dxc
+          # The zip uses backslashes as separators: unzip warns and exits 1
+          # with the files written (setup.sh accepts it the same way).
+          unzip -q -o -j "$RUNNER_TEMP/dxc.zip" 'bin?x64?dxcompiler.dll' 'bin?x64?dxil.dll' -d deps/dxc ||
+            [ -f deps/dxc/dxil.dll ] && [ -f deps/dxc/dxcompiler.dll ]
+          dir=$(cygpath -w "$PWD/deps/dxc")
+          echo "VICTORY_DXCOMPILER=$dir" >> "$GITHUB_ENV"
+          echo "VICTORY_DXIL=$dir\\dxil.dll" >> "$GITHUB_ENV"
+      - name: Build the game
+        run: cargo build --locked --release -p victory
+      - name: Build the test suites
+        run: cargo test --locked --release --workspace --exclude xtask --lib --bins --tests --no-run
+      - name: Run the test suites
+        # One thread, as AGENTS.md runs them. The skipped test hands in a
+        # made-up resource address and ends the whole run.
+        run: |
+          set +e
+          cargo test --locked --release --workspace --exclude xtask --lib --bins --tests --no-fail-fast -- \
+            --test-threads=1 --skip descriptor::tests::views_die_with_their_resource > test.log 2>&1
+          echo "cargo test exited with $?"
+          grep -E '^\s+Running |^test result: ' test.log
+          echo "::group::Why the failing tests failed"
+          sed -n '/^failures:$/,/^test result: /p' test.log
+          echo "::endgroup::"
+          python .github/scripts/test-results.py .github/known-test-failures.txt test.log
+      - name: Keep the test log
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: test-log
+          path: test.log
+          if-no-files-found: ignore
+
+  clippy:
+    # `main` does not pass `clippy -D warnings` as a whole tree, so a pull
+    # request is held to the lines it changes (and to compiling at all).
+    name: Clippy on changed lines (Windows)
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup show active-toolchain
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-clippy
+      - name: Clippy
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Benches are left out: `victory-shader`'s `guard_runs` does not
+          # compile on main (it calls the crate-private `ir::build`).
+          cargo clippy --locked --release --workspace --lib --bins --tests --examples \
+            --message-format=json > "$RUNNER_TEMP/clippy.json" || true
+          python .github/scripts/clippy-changed-lines.py "$BASE" "$RUNNER_TEMP/clippy.json"

@@ -53,6 +53,7 @@ Tests run on the host under Wine: `source ./env.sh`, `WINEDLLOVERRIDES` as `run.
 - Known failures; a change is fine when the failing set is exactly these:
   - `victory-gpu`, 6: the two `indirect::tests::host_list_*`, four in `watch`.
   - `victory-hle`, 5: three in `gameinput::tests`, `net::tests::only_loopback_is_reachable`, `xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied`.
+- CI (`.github/workflows/`) runs the suites natively on a GitHub-hosted Windows runner without a card (WARP), against its own list `.github/known-test-failures.txt`, and holds a pull request to the rules here (asset policy, rustfmt, commits, record) on what it changes only. It does not replace the run under Wine or the card test.
 - The card test, after any change to page moves or to the RADV patch: `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored --nocapture --test-threads=1`.
 - A baseline of another commit is built in a detached `git worktree` beside the repository, with `deps` linked into it, and removed after (the link first). The main checkout stays on the branch under test. The baseline is the commit before every batch in question; until it has run, report a failure as "not from this change", and as known only once the baseline shows it.
 
@@ -107,7 +108,7 @@ The trace needs the user's sudo: `sudo ./local/perf/wine-trace.sh --check`, then
 
 [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): description`.
 
-- Type: `feat` (new behaviour or switch), `fix`, `perf` (meant to change frame time or stalls), `refactor`, `test`, `docs`, `build` (`setup.sh`, `build.sh`, `patches/`, dependencies), `chore`, `revert`.
+- Type: `feat` (new behaviour or switch), `fix`, `perf` (meant to change frame time or stalls), `refactor`, `test`, `docs`, `build` (`setup.sh`, `build.sh`, `patches/`, dependencies), `ci` (`.github/`), `chore`, `revert`.
 - Scope: the part touched, as the code names it: `um`, `residency`, `radv`, `vkd3d`, `indirect`, `pipeline`, `texture`, `hle`, `loader`, `run`, `readme`. Leave it out when the change spans several.
 - Description: lower case, imperative, no full stop, the whole subject within 72 characters: `perf(um): move a batch's pages in one copy submit`.
 - Body, after a blank line: what changed and why, and for a `perf` commit the run and its figures beside the run before.

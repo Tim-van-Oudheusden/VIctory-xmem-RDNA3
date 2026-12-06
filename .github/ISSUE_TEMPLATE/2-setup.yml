@@ -1,0 +1,50 @@
+name: Setup or build fails
+description: setup.sh, build.sh or `./run.sh shaders`/`warm` stops with an error.
+labels: [bug]
+body:
+  - type: dropdown
+    id: step
+    attributes:
+      label: Step that fails
+      options:
+        - setup.sh sdk
+        - setup.sh dlls
+        - setup.sh mesa
+        - setup.sh vkd3d
+        - setup.sh wine
+        - setup.sh prefix
+        - setup.sh victory (or build.sh)
+        - setup.sh fsr4
+        - run.sh shaders
+        - run.sh warm
+        - Something else
+    validations:
+      required: true
+  - type: input
+    id: commit
+    attributes:
+      label: Build
+      description: "`git rev-parse --short HEAD`, the branch, and whether the tree is clean."
+      placeholder: main at b448675, clean tree
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: What it printed
+      description: The last lines the step printed. For a failed build step, the full log is `deps/<name>.log`; attach it compressed if the lines here are not enough.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: GPU (and whether it is RDNA 2 or 3), distribution, kernel (`uname -r`), whether you build in a distrobox or toolbox, and the compiler versions if the error is a compile error (`gcc --version`, `x86_64-w64-mingw32-gcc --version`, `meson --version`).
+    validations:
+      required: true
+  - type: textarea
+    id: fix
+    attributes:
+      label: What you tried
+      description: A change that made it build for you is welcome, even if it is a guess (as in #22).
