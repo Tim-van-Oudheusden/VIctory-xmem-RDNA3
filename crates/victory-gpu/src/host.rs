@@ -3510,7 +3510,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ID3D12Resource, usize, crate::resource::ReadBackLayout)>,
     after_gpu: Vec<Box<dyn Fn() + Send>>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
@@ -4343,9 +4343,7 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     }
     let mut written: Vec<(usize, usize)> = Vec::new();
     written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-        (at, at + rows.saturating_sub(1) * pitch + row)
-    }));
+    written.extend(deferred.backs.iter().map(|(_, at, layout)| (*at, at + layout.title_bytes)));
     drop(deferred);
     if !joinable_precheck(next) {
         return false;
@@ -4353,9 +4351,12 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     for list in ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-            (at, at + rows.saturating_sub(1) * pitch + row)
-        }));
+        written.extend(
+            deferred
+                .backs
+                .iter()
+                .map(|(_, at, layout)| (*at, at + layout.title_bytes)),
+        );
     }
     written.retain(|&(from, to)| from < to);
     join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
@@ -4910,7 +4911,7 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
-    for (buffer, at, [row, rows, pitch]) in &deferred.backs {
+    for (buffer, at, layout) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
         // run; the title's destination holds every row (checked when the
@@ -4918,27 +4919,21 @@ fn read_backs(list: &HostList) {
         unsafe {
             if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(
-                        from.add(line * row.next_multiple_of(256)),
-                        (*at as *mut u8).add(line * pitch),
-                        *row,
-                    );
-                }
+                layout.copy_rows(from, *at as *mut u8);
                 // The walls trace: what the title is handed (one row of at
                 // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
+                if walls_trace() && layout.rows == 1 && layout.depth == 1 && layout.row <= 96 {
                     let mut values = [0f32; 24];
                     std::ptr::copy_nonoverlapping(
                         from,
                         values.as_mut_ptr().cast::<u8>(),
-                        *row & !3,
+                        layout.row & !3,
                     );
                     tracing::info!(
                         frame = crate::frame::current(),
                         to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
+                        bytes = layout.row,
+                        values = ?&values[..layout.row / 4],
                         "walls trace: a read-back lands in title memory"
                     );
                 }
@@ -7523,19 +7518,18 @@ impl HostList {
         write_len as u64
     }
 
-    /// A read back: once the list has run, `rows` rows of `row` bytes go
-    /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
-    /// to title memory at `dst`, pitched `pitch`. The buffer lives until
-    /// the list is reset.
+    /// Once the list has run, copy the written rows from `buffer` to the
+    /// title's original footprint at `dst`. The buffer lives until the list
+    /// is reset.
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,
         dst: *mut u8,
-        [row, rows, pitch]: [usize; 3],
+        layout: crate::resource::ReadBackLayout,
     ) {
         self.deferred()
             .backs
-            .push((buffer, dst as usize, [row, rows, pitch]));
+            .push((buffer, dst as usize, layout));
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
