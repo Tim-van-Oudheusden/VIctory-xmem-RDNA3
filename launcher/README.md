@@ -38,12 +38,14 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 
 ## Features
 
-1. **Play, Stop & Live Logs (`Play & Status`)**
-   - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if `victory.exe` predates `HEAD`).
+1. **Play, Stop, Version Rollback & Setup Checks (`Play & Status`)**
+   - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if only `victory.exe` predates `HEAD` and drivers match).
    - Stops running sessions cleanly via `systemctl --user stop um-*.scope` with child termination fallback.
+   - **Repeatable Version Rollback (`Revert 1 Commit`)**: steps back one commit at a time (`git checkout --detach HEAD~1`) without modifying your branch, `run.conf`, saves, or caches; previews affected setup/build steps before confirming, remembers your origin branch so **Return to `<branch>`** (or **Return & Pull**) brings you right back, and refuses dirty tracked edits.
+   - **Automatic Setup & Readiness Check** right on the home screen (on startup, after Refresh, Pull, Revert, or Return): verifies `GAME=`, Windows SDK & core DLLs (`d3dcompiler_47.dll` SHA-256), patched Mesa RADV (`patches/mesa.patch`, Mesa ref, `RADV_BUILD_ID` vs build options), vkd3d-proton (`patches/vkd3d.patch`, prefix DLL sync), AMD FSR 4 & Frame Generation DLL hashes, `victory.exe` freshness (`victory.source`), shader translator revisions, and GPU pipeline cache keys — with one-click **Run Needed Steps** and per-step buttons directly on the home screen.
    - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), provides a one-click **Open Folder** shortcut to the saves & profile directory (`local/data/7952987A/saves/...`), and streams live output or tails `local/run/last.log`.
 2. **Prepare & Build Workflow (`Prepare & Build`)**
-   - Checks every prerequisite: `GAME=` dump folder, `deps/` drivers & prefix, `deps/fsr4/` DLLs, `victory.exe` freshness (`victory.source` vs `HEAD`), shader translations, and warmed pipelines.
+   - Shares the same granular setup freshness checks, highlights out-of-date individual components (`mesa`, `vkd3d`, `dlls`, `prefix`) with live status pills, and runs only the minimal missing or out-of-date steps in dependency order.
    - Runs `./setup.sh`, `./setup.sh fsr4`, `./build.sh build`, `./run.sh shaders`, and `./run.sh warm` individually or in sequence with live progress output.
    - Supports running `./setup.sh` and `./build.sh` natively on the host or inside a selected `distrobox` container (for immutable distributions such as Bazzite, Silverblue, and SteamOS).
 3. **Plain-English Settings Editor (`Game Settings`)**

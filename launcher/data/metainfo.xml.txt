@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-08">
       <description>
+        <p>Add repeatable one-commit Revert to Previous Version and Return to Branch controls on the Play &amp; Status home screen, plus automatic setup freshness checks for patched Mesa, vkd3d-proton, core DLLs, Wine prefix, FSR 4, VIctory binary, shaders, and GPU pipelines with one-click Run Needed Steps.</p>
+      </description>
+    </release>
+    <release version="0.2.1" date="2026-12-08">
+      <description>
         <p>Expose Built-in Render Scale (VICTORY_RENDER_SCALE, 1.0 for true native resolution) in Game Settings, refresh hardware recommendations and presets against latest benchmarks, and fix stale default descriptions.</p>
       </description>
     </release>

@@ -44,6 +44,7 @@ class LauncherConfig:
     use_distrobox_for_build: bool = False
     declined_hardware_signature: str = ""
     gamescope: dict[str, object] = field(default_factory=dict)
+    revert_origin_branches: dict[str, str] = field(default_factory=dict)
     extra: dict[str, object] = field(default_factory=dict)
 
     @classmethod
@@ -69,14 +70,22 @@ class LauncherConfig:
             "use_distrobox_for_build",
             "declined_hardware_signature",
             "gamescope",
+            "revert_origin_branches",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
+        raw_reverts = raw.get("revert_origin_branches")
+        revert_map = (
+            {str(k): str(v) for k, v in raw_reverts.items() if str(k) and str(v)}
+            if isinstance(raw_reverts, dict)
+            else {}
+        )
         return cls(
             repo_path=str(raw.get("repo_path", "") or ""),
             distrobox_name=str(raw.get("distrobox_name", "") or ""),
             use_distrobox_for_build=bool(raw.get("use_distrobox_for_build", False)),
             declined_hardware_signature=str(raw.get("declined_hardware_signature", "") or ""),
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
+            revert_origin_branches=revert_map,
             extra=extra,
         )
 
@@ -91,6 +100,8 @@ class LauncherConfig:
         payload["declined_hardware_signature"] = self.declined_hardware_signature
         if self.gamescope:
             payload["gamescope"] = dict(self.gamescope)
+        if self.revert_origin_branches:
+            payload["revert_origin_branches"] = dict(self.revert_origin_branches)
         tmp = cfg_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         os.replace(tmp, cfg_path)

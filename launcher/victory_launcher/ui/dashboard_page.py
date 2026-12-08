@@ -16,6 +16,7 @@ from victory_launcher.core.commands import profile_dir_path
 from victory_launcher.core.readiness import ReadinessReport, StepStatus
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
+from victory_launcher.core.version_control import VersionHistoryState, format_step_list
 from victory_launcher.ui.markup import esc, make_action_row
 from victory_launcher.ui.responsive import ResponsivePage
 
@@ -43,7 +44,11 @@ class DashboardPage(Gtk.Box):
         on_open_profile_dir: Callable[[], None],
         on_check_updates: Callable[[], None],
         on_open_update_dialog: Callable[[], None],
+        on_revert_commit: Callable[[], None],
+        on_return_to_branch: Callable[[], None],
         on_open_prepare: Callable[[], None],
+        on_run_missing_steps: Callable[[], None],
+        on_recheck_setup: Callable[[], None],
         on_quick_step: Callable[[str], None],
         on_load_last_log: Callable[[], None],
         on_create_report: Callable[[], None],
@@ -56,6 +61,8 @@ class DashboardPage(Gtk.Box):
         self._running = False
         self._active_task_label = ""
         self._readiness: ReadinessReport | None = None
+        self._version_history: VersionHistoryState | None = None
+        self._readiness_action_buttons: list[Gtk.Button] = []
 
         self._page = ResponsivePage()
         self.append(self._page)
@@ -182,6 +189,24 @@ class DashboardPage(Gtk.Box):
         self._profile_dir_row.add_suffix(self._open_profile_btn)
         repo_group.add(self._profile_dir_row)
 
+        self._version_row = make_action_row("Version & Rollback", "Checking git history…")
+        self._version_row.set_subtitle_selectable(True)
+        version_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self._return_branch_btn = Gtk.Button(label="Return to Branch")
+        self._return_branch_btn.set_tooltip_text("Return from detached rollback back to your branch tip")
+        self._return_branch_btn.set_visible(False)
+        self._return_branch_btn.connect("clicked", lambda _b: on_return_to_branch())
+        self._revert_btn = Gtk.Button(label="Revert 1 Commit")
+        self._revert_btn.set_tooltip_text(
+            "Step back to the previous commit (repeatable one commit at a time) and check whether setup steps need to run again"
+        )
+        self._revert_btn.set_sensitive(False)
+        self._revert_btn.connect("clicked", lambda _b: on_revert_commit())
+        version_btns.append(self._return_branch_btn)
+        version_btns.append(self._revert_btn)
+        self._version_row.add_suffix(version_btns)
+        repo_group.add(self._version_row)
+
         self._update_row = make_action_row("Repository Updates", "Checking…")
         update_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
         self._update_details_btn = Gtk.Button(label="Details…")
@@ -197,15 +222,38 @@ class DashboardPage(Gtk.Box):
 
         self._page.add(repo_group)
 
-        # --- Readiness Checklist Group ---
+        # --- Setup & Readiness Check Group ---
         self._readiness_group = Adw.PreferencesGroup(
-            title="Readiness Checklist",
-            description=esc("Every step needed before playing. Open Prepare & Build to run setup or build tasks."),
+            title=esc("Setup & Readiness Check"),
+            description=esc(
+                "Checks whether setup, drivers, build, shaders, or pipelines need to run again."
+            ),
         )
-        open_prep_btn = Gtk.Button(label="Open Prepare & Build", valign=Gtk.Align.CENTER)
+        readiness_header_btns = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            valign=Gtk.Align.CENTER,
+        )
+        self._run_missing_btn = Gtk.Button(label="Run Needed Steps")
+        self._run_missing_btn.add_css_class("suggested-action")
+        self._run_missing_btn.set_tooltip_text(
+            "Run every missing or out-of-date setup, driver, build, shader, and pipeline step in order"
+        )
+        self._run_missing_btn.set_visible(False)
+        self._run_missing_btn.connect("clicked", lambda _b: on_run_missing_steps())
+        recheck_btn = Gtk.Button(
+            icon_name="view-refresh-symbolic",
+            tooltip_text="Re-check whether any setup, driver, build, or cache step needs to run again",
+        )
+        recheck_btn.add_css_class("flat")
+        recheck_btn.connect("clicked", lambda _b: on_recheck_setup())
+        open_prep_btn = Gtk.Button(label="Prepare & Build")
         open_prep_btn.add_css_class("flat")
         open_prep_btn.connect("clicked", lambda _b: on_open_prepare())
-        self._readiness_group.set_header_suffix(open_prep_btn)
+        readiness_header_btns.append(self._run_missing_btn)
+        readiness_header_btns.append(recheck_btn)
+        readiness_header_btns.append(open_prep_btn)
+        self._readiness_group.set_header_suffix(readiness_header_btns)
         self._readiness_rows: list[Gtk.Widget] = []
         self._page.add(self._readiness_group)
 
@@ -311,6 +359,44 @@ class DashboardPage(Gtk.Box):
             self._play_btn.remove_css_class("destructive-action")
             self._play_btn.add_css_class("suggested-action")
             self._apply_readiness_to_hero()
+        self._sync_action_sensitivity()
+
+    def _sync_action_sensitivity(self) -> None:
+        idle = not self._running
+        h = self._version_history
+        can_revert = idle and h is not None and h.can_revert
+        self._revert_btn.set_sensitive(can_revert)
+        if h is not None and not h.can_revert and h.revert_unavailable_reason:
+            self._revert_btn.set_tooltip_text(h.revert_unavailable_reason)
+        else:
+            self._revert_btn.set_tooltip_text(
+                "Step back to the previous commit (repeatable one commit at a time) and check whether setup steps need to run again"
+            )
+        can_return = idle and h is not None and h.can_return_to_branch
+        self._return_branch_btn.set_sensitive(can_return)
+        has_missing = self._readiness is not None and bool(self._readiness.missing_prepare_steps)
+        self._run_missing_btn.set_visible(has_missing)
+        self._run_missing_btn.set_sensitive(idle and has_missing)
+        for btn in self._readiness_action_buttons:
+            btn.set_sensitive(idle)
+
+    def update_version_history(self, history: VersionHistoryState | None) -> None:
+        self._version_history = history
+        if history is None or history.head is None:
+            self._version_row.set_subtitle("Repository not configured or git history unavailable")
+            self._return_branch_btn.set_visible(False)
+            self._sync_action_sensitivity()
+            return
+        sub = history.summary_text
+        if history.dirty_tracked:
+            sub = f"{sub}  ·  uncommitted tracked edits"
+        self._version_row.set_subtitle(esc(sub))
+        if history.can_return_to_branch:
+            self._return_branch_btn.set_label(f"Return to {history.return_branch}")
+            self._return_branch_btn.set_visible(True)
+        else:
+            self._return_branch_btn.set_visible(False)
+        self._sync_action_sensitivity()
 
     def update_repo_and_readiness(
         self,
@@ -360,8 +446,22 @@ class DashboardPage(Gtk.Box):
         for old in self._readiness_rows:
             self._readiness_group.remove(old)
         self._readiness_rows.clear()
+        self._readiness_action_buttons.clear()
 
         if readiness is not None:
+            missing = readiness.missing_prepare_steps
+            if missing:
+                self._readiness_group.set_description(
+                    esc(f"{len(missing)} step(s) need to run: {format_step_list(missing)}")
+                )
+            elif not readiness.game_dir_valid:
+                self._readiness_group.set_description(
+                    esc("Select your Game Dump Folder above to complete setup checks.")
+                )
+            else:
+                self._readiness_group.set_description(
+                    esc("All setup, driver, build, shader, and pipeline checks match this commit.")
+                )
             for item in readiness.items:
                 row = make_action_row(item.title, item.summary)
                 pill_text, pill_cls = _pill_class(item.status)
@@ -373,11 +473,17 @@ class DashboardPage(Gtk.Box):
                     btn = Gtk.Button(label=item.action_label, valign=Gtk.Align.CENTER)
                     btn.connect("clicked", lambda _b, sid=item.step_id: self._on_quick_step(sid))
                     row.add_suffix(btn)
+                    self._readiness_action_buttons.append(btn)
                 self._readiness_group.add(row)
                 self._readiness_rows.append(row)
+        else:
+            self._readiness_group.set_description(
+                esc("Select your VIctory-xmem repository to run setup and readiness checks.")
+            )
 
         if not self._running:
             self._apply_readiness_to_hero()
+        self._sync_action_sensitivity()
 
     def _apply_readiness_to_hero(self) -> None:
         r = self._readiness
@@ -393,29 +499,61 @@ class DashboardPage(Gtk.Box):
         if r.can_play:
             self._play_btn.set_sensitive(True)
             self._stale_btn.set_visible(False)
-            self._hero_subtitle.set_label("Ready to launch via ./run.sh play.")
+            if r.shaders_stale or r.warm_stale:
+                self._hero_subtitle.set_label(
+                    "Ready to play, though shaders or pipelines changed — re-run them below to avoid hitches."
+                )
+            else:
+                self._hero_subtitle.set_label("Ready to launch via ./run.sh play.")
         else:
             self._play_btn.set_sensitive(False)
-            can_run_stale = r.game_dir_valid and r.mesa_icd_exists and r.binary.exists and r.binary.is_stale
+            drivers_ok = (
+                r.mesa_icd_exists
+                and not r.mesa_stale
+                and r.prefix_exists
+                and not r.vkd3d_stale
+                and not r.prefix_stale
+                and r.msvc_sdk_exists
+                and not r.sdk_stale
+                and r.dxc_exists
+                and not r.dlls_stale
+            )
+            can_run_stale = r.game_dir_valid and drivers_ok and r.binary.exists and r.binary.is_stale
             self._stale_btn.set_visible(can_run_stale)
             if not r.game_dir_valid:
                 self._hero_subtitle.set_label("Set your Game Dump folder (GAME) to enable Play.")
-            elif not r.mesa_icd_exists or not r.binary.exists:
-                self._hero_subtitle.set_label("Run Setup & Build in Prepare & Build before playing.")
+            elif r.mesa_stale:
+                self._hero_subtitle.set_label(
+                    "Patched Mesa RADV changed on this version — click Run Needed Steps below to rebuild Mesa."
+                )
+            elif r.vkd3d_stale:
+                self._hero_subtitle.set_label(
+                    "vkd3d-proton changed on this version — click Run Needed Steps below to rebuild vkd3d."
+                )
+            elif r.prefix_stale or r.dlls_stale or r.sdk_stale:
+                self._hero_subtitle.set_label(
+                    "Setup dependencies changed on this version — click Run Needed Steps below."
+                )
+            elif not r.mesa_icd_exists or not r.binary.exists or not r.prefix_exists:
+                self._hero_subtitle.set_label(
+                    "Setup or build is incomplete — click Run Needed Steps below before playing."
+                )
             elif r.binary.is_stale:
                 self._hero_subtitle.set_label(
-                    "Code is newer than victory.exe — rebuild VIctory, or use Run Stale Build."
+                    "Checked-out code differs from victory.exe — click Rebuild VIctory below, or use Run Stale Build."
                 )
-            elif r.framegen_requested and not r.fsr4_framegen_exists:
-                self._hero_subtitle.set_label("Frame Generation is enabled — run Install FSR 4 first.")
+            elif r.framegen_requested and (not r.fsr4_framegen_exists or r.fsr4_stale):
+                self._hero_subtitle.set_label(
+                    "Frame Generation DLLs are missing or out of date — run Update FSR 4 below."
+                )
             else:
-                self._hero_subtitle.set_label("Check the Readiness Checklist below.")
+                self._hero_subtitle.set_label("Check the Setup & Readiness Check below.")
 
     def update_version_status(self, status: UpdateStatus) -> None:
         sub = status.message
         if status.checked_at_utc:
             sub = f"{sub}  (checked {status.checked_at_utc}; auto-checks hourly)"
-        self._update_row.set_subtitle(sub)
+        self._update_row.set_subtitle(esc(sub))
         self._update_details_btn.set_visible(
             status.state in (UpdateState.UPDATE_AVAILABLE, UpdateState.LOCAL_AHEAD, UpdateState.UP_TO_DATE)
         )
