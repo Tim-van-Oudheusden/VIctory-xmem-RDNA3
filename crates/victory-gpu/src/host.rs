@@ -2032,6 +2032,18 @@ struct TwinUse {
     late: bool,
 }
 
+// No array, mip, stencil plane, MSAA, read-only DSV or uncertain view.
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0 && d.Height != 0
+        && d.DepthOrArraySize == 1 && d.MipLevels == 1 && d.SampleDesc.Count == 1
+        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        && matches!((d.Format.0, v.Format.0), (53, 55) | (39, 40) | (55, 55) | (40, 40))
+        // SAFETY: the exact discriminant was checked above.
+        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+}
+
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
 /// twin's texel as the depth, with the depth test "always" and no stencil
@@ -5846,7 +5858,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -5892,6 +5904,30 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// The caller records a full clear immediately after this use. Only
+    /// admit a one-plane, one-subresource depth texture and exact live DSV.
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
+    }
+
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(&ID3D12Resource, Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, u32, f32, u32)>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -5912,11 +5948,31 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy. Preserve earlier readers and pending writes.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        // Preserve the already-current path without evaluating clear
+        // admission. Only a stale or unknown side can avoid a copy.
+        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view, flags, z, count)| {
+            flags == 1 && count == 0 && (0.0..=1.0).contains(&z)
+                && view.is_some_and(|view| texture.as_raw() == depth.texture.as_raw()
+                    && twin.plane.is_none() && twin.through.is_none()
+                    && full_depth_view(&unsafe { texture.GetDesc() }, view))
+        });
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };
@@ -5961,6 +6017,12 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_twin_clear_state(&self) -> Vec<([bool; 2], [Option<bool>; 2])> {
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).values()
+            .map(|u| (u.needs, u.behind)).collect()
     }
 
     /// The depth planes used before their pass since the last call.
