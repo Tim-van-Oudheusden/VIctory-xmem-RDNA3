@@ -36,6 +36,8 @@ class UpdateStatus:
     remote_branch: str = ""
     message: str = ""
     checked_at_utc: str = ""
+    return_branch: str = ""
+    commits_behind_branch: int = 0
 
     @property
     def local_short(self) -> str:
@@ -84,6 +86,8 @@ def classify_update_check(
     ls_remote_ok: bool,
     ls_remote_error: str = "",
     remote_is_ancestor_of_local: bool = False,
+    return_branch: str = "",
+    commits_behind_branch: int = 0,
     checked_at: datetime | None = None,
 ) -> UpdateStatus:
     """Classify the update state from pure git query outputs."""
@@ -163,6 +167,8 @@ def classify_update_check(
             remote_branch=remote_branch,
             message=f"Up to date ({local_clean[:7]}) with {tracking_ref}.",
             checked_at_utc=ts,
+            return_branch=return_branch,
+            commits_behind_branch=commits_behind_branch,
         )
 
     if remote_is_ancestor_of_local:
@@ -176,8 +182,13 @@ def classify_update_check(
             remote_branch=remote_branch,
             message=f"Local branch is ahead of {tracking_ref} ({local_clean[:7]} vs {remote_clean[:7]}).",
             checked_at_utc=ts,
+            return_branch=return_branch,
+            commits_behind_branch=commits_behind_branch,
         )
 
+    rollback_note = ""
+    if not local_branch and return_branch:
+        rollback_note = f" · reverted from {return_branch}"
     return UpdateStatus(
         state=UpdateState.UPDATE_AVAILABLE,
         local_sha=local_clean,
@@ -187,9 +198,11 @@ def classify_update_check(
         remote_name=remote_name,
         remote_branch=remote_branch,
         message=(
-            f"Update available on {tracking_ref} ({local_clean[:7]} → {remote_clean[:7]})."
+            f"Update available on {tracking_ref} ({local_clean[:7]} → {remote_clean[:7]}{rollback_note})."
         ),
         checked_at_utc=ts,
+        return_branch=return_branch,
+        commits_behind_branch=commits_behind_branch,
     )
 
 

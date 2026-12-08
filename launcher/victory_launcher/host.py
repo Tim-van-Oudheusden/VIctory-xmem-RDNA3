@@ -41,6 +41,12 @@ from victory_launcher.core.updates import (
     parse_ls_remote_sha,
     parse_upstream_ref,
 )
+from victory_launcher.core.version_control import (
+    CommitInfo,
+    VersionHistoryState,
+    detect_changed_setup_steps,
+    parse_commit_line,
+)
 
 log = logging.getLogger(__name__)
 
@@ -296,7 +302,156 @@ def detect_host_hardware(*, fallback_resolution: str = "") -> HardwareProfile:
     )
 
 
-def check_repo_updates(repo: Path) -> UpdateStatus:
+_COMMIT_FMT = "%H%x1f%h%x1f%cs%x1f%s"
+_REVISION_DIFF_PATHS: tuple[str, ...] = (
+    "crates/victory-shader/src/lib.rs",
+    "crates/victory-shader/src/fork.rs",
+    "crates/victory-shader/src/emit/shader.rs",
+    "crates/victory-gpu/src/pipeline/known.rs",
+)
+
+
+def _query_commit_info(repo: Path, ref: str) -> CommitInfo | None:
+    res = run_sync(
+        git_command(repo, "show", "-s", f"--format={_COMMIT_FMT}", ref),
+        timeout=5.0,
+    )
+    if res.returncode != 0:
+        return None
+    return parse_commit_line(res.stdout)
+
+
+def _resolve_return_branch(repo: Path, saved_return_branch: str = "") -> str:
+    """Resolve which local branch a detached rollback should return to."""
+    if saved_return_branch:
+        chk = run_sync(
+            git_command(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{saved_return_branch}"),
+            timeout=5.0,
+        )
+        if chk.returncode == 0:
+            return saved_return_branch
+
+    # Otherwise prefer a local branch whose history contains HEAD (preferring `main`).
+    branches_res = run_sync(
+        git_command(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/"),
+        timeout=5.0,
+    )
+    if branches_res.returncode != 0:
+        return ""
+    branches = [b.strip() for b in branches_res.stdout.splitlines() if b.strip()]
+    if not branches:
+        return ""
+
+    ordered = (["main"] if "main" in branches else []) + [b for b in branches if b != "main"]
+    best_branch = ""
+    best_distance: int | None = None
+    for branch in ordered:
+        anc = run_sync(
+            git_command(repo, "merge-base", "--is-ancestor", "HEAD", f"refs/heads/{branch}"),
+            timeout=5.0,
+        )
+        if anc.returncode != 0:
+            continue
+        cnt = run_sync(
+            git_command(repo, "rev-list", "--count", f"HEAD..refs/heads/{branch}"),
+            timeout=5.0,
+        )
+        try:
+            dist = int(cnt.stdout.strip()) if cnt.returncode == 0 else 0
+        except ValueError:
+            dist = 0
+        if branch == "main":
+            return "main"
+        if best_distance is None or dist < best_distance:
+            best_distance = dist
+            best_branch = branch
+    return best_branch
+
+
+def query_version_history(repo: Path, *, saved_return_branch: str = "") -> VersionHistoryState:
+    """Query current commit, `HEAD~1`, rollback depth, and clean-tree state (read-only)."""
+    head = _query_commit_info(repo, "HEAD")
+    if head is None:
+        return VersionHistoryState()
+
+    parent = _query_commit_info(repo, "HEAD~1")
+    branch_res = run_sync(git_command(repo, "symbolic-ref", "--short", "HEAD"), timeout=5.0)
+    current_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+
+    shallow_res = run_sync(git_command(repo, "rev-parse", "--is-shallow-repository"), timeout=5.0)
+    is_shallow = shallow_res.returncode == 0 and shallow_res.stdout.strip().lower() == "true"
+
+    clean, reason = check_clean_for_pull(repo)
+
+    return_branch = ""
+    return_target: CommitInfo | None = None
+    commits_behind = 0
+    if not current_branch:
+        return_branch = _resolve_return_branch(repo, saved_return_branch)
+        if return_branch:
+            return_target = _query_commit_info(repo, f"refs/heads/{return_branch}")
+            cnt_res = run_sync(
+                git_command(repo, "rev-list", "--count", f"HEAD..refs/heads/{return_branch}"),
+                timeout=5.0,
+            )
+            if cnt_res.returncode == 0:
+                try:
+                    commits_behind = int(cnt_res.stdout.strip())
+                except ValueError:
+                    commits_behind = 0
+
+    return VersionHistoryState(
+        head=head,
+        parent=parent,
+        current_branch=current_branch,
+        return_branch=return_branch,
+        return_target=return_target,
+        commits_behind_return=commits_behind,
+        is_shallow=is_shallow,
+        dirty_tracked=not clean,
+        dirty_reason="" if clean else reason,
+    )
+
+
+def preview_checkout_impact(repo: Path, target_ref: str) -> list[str]:
+    """Predict which setup/build/cache steps switching from `HEAD` to `target_ref` affects."""
+    names_res = run_sync(
+        git_command(repo, "diff", "--name-only", "HEAD", target_ref),
+        timeout=8.0,
+    )
+    if names_res.returncode != 0:
+        return []
+    changed_paths = [line.strip() for line in names_res.stdout.splitlines() if line.strip()]
+    if not changed_paths:
+        return []
+
+    setup_diff = ""
+    if "setup.sh" in changed_paths:
+        sd = run_sync(
+            git_command(repo, "diff", "-U0", "HEAD", target_ref, "--", "setup.sh"),
+            timeout=8.0,
+        )
+        if sd.returncode == 0:
+            setup_diff = sd.stdout
+
+    rev_files = [p for p in _REVISION_DIFF_PATHS if p in changed_paths]
+    rev_diff = ""
+    if rev_files:
+        rd = run_sync(
+            git_command(repo, "diff", "-U0", "HEAD", target_ref, "--", *rev_files),
+            timeout=8.0,
+        )
+        if rd.returncode == 0:
+            rev_diff = rd.stdout
+
+    return detect_changed_setup_steps(
+        changed_paths,
+        setup_sh_diff=setup_diff,
+        revision_diff=rev_diff,
+    )
+
+
+def check_repo_updates(repo: Path, *, saved_return_branch: str = "") -> UpdateStatus:
     """Run a non-destructive `git ls-remote` check against the checkout's upstream branch."""
     head_res = run_sync(git_command(repo, "rev-parse", "HEAD"), timeout=8.0)
     if head_res.returncode != 0:
@@ -312,19 +467,37 @@ def check_repo_updates(repo: Path) -> UpdateStatus:
     branch_res = run_sync(git_command(repo, "symbolic-ref", "--short", "HEAD"), timeout=5.0)
     local_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
 
-    up_res = run_sync(
-        git_command(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"),
-        timeout=5.0,
-    )
-    tracking_ref = up_res.stdout.strip() if up_res.returncode == 0 else ""
-    if not tracking_ref and local_branch:
-        # Fallback: check if `fork/<branch>` or `origin/<branch>` exists in remotes.
+    return_branch = ""
+    commits_behind_branch = 0
+    if not local_branch:
+        return_branch = _resolve_return_branch(repo, saved_return_branch)
+        if return_branch:
+            cnt_res = run_sync(
+                git_command(repo, "rev-list", "--count", f"HEAD..refs/heads/{return_branch}"),
+                timeout=5.0,
+            )
+            if cnt_res.returncode == 0:
+                try:
+                    commits_behind_branch = int(cnt_res.stdout.strip())
+                except ValueError:
+                    commits_behind_branch = 0
+
+    ref_branch = local_branch or return_branch
+    up_target = "@{u}" if local_branch else (f"{return_branch}@{{u}}" if return_branch else "")
+    tracking_ref = ""
+    if up_target:
+        up_res = run_sync(
+            git_command(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", up_target),
+            timeout=5.0,
+        )
+        tracking_ref = up_res.stdout.strip() if up_res.returncode == 0 else ""
+    if not tracking_ref and ref_branch:
+        # Fallback: check if `origin/<branch>` or `fork/<branch>` exists in remotes.
         remotes_res = run_sync(git_command(repo, "remote"), timeout=5.0)
         remotes = [r.strip() for r in remotes_res.stdout.splitlines() if r.strip()]
-        for preferred in ("fork", "origin"):
+        for preferred in ("origin", "fork"):
             if preferred in remotes:
-                fallback_branch = "rdna2-3" if (preferred == "origin" and local_branch == "main") else local_branch
-                tracking_ref = f"{preferred}/{fallback_branch}"
+                tracking_ref = f"{preferred}/{ref_branch}"
                 break
 
     parsed = parse_upstream_ref(tracking_ref)
@@ -335,6 +508,8 @@ def check_repo_updates(repo: Path) -> UpdateStatus:
             tracking_ref="",
             remote_sha="",
             ls_remote_ok=False,
+            return_branch=return_branch,
+            commits_behind_branch=commits_behind_branch,
         )
     remote_name, remote_branch = parsed
     ls_res = run_sync(
@@ -359,6 +534,8 @@ def check_repo_updates(repo: Path) -> UpdateStatus:
         ls_remote_ok=(ls_res.returncode == 0),
         ls_remote_error=ls_res.stderr,
         remote_is_ancestor_of_local=remote_is_ancestor,
+        return_branch=return_branch,
+        commits_behind_branch=commits_behind_branch,
     )
 
 

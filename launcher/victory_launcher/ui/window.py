@@ -50,10 +50,21 @@ from victory_launcher.core.launcher_config import (
     detect_repo_candidates,
     validate_repo_dir,
 )
-from victory_launcher.core.readiness import ReadinessReport, inspect_readiness
+from victory_launcher.core.readiness import (
+    ReadinessReport,
+    inspect_readiness,
+    record_completed_step_stamp,
+    snapshot_stamps_before_checkout,
+)
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
+from victory_launcher.core.version_control import (
+    VersionHistoryState,
+    format_step_list,
+    return_to_branch_command,
+    revert_one_commit_command,
+)
 from victory_launcher.ui import dialogs
 from victory_launcher.ui.cache_page import CachePage
 from victory_launcher.ui.dashboard_page import DashboardPage
@@ -110,6 +121,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._hw_profile: HardwareProfile | None = None
         self._hw_plan: RecommendationPlan | None = None
         self._update_status: UpdateStatus | None = None
+        self._version_history: VersionHistoryState | None = None
         self._distroboxes: list[str] = []
         self._gamescope_installed: bool | None = None
         self._host_os_text = ""
@@ -119,6 +131,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._checkout_launcher_version = ""
 
         self._active_task: host.StreamingTask | None = None
+        self._active_step_id: str = ""
+        self._pending_transition_toast: str = ""
         self._queued_steps: list[str] = []
         self._external_scopes: list[str] = []
         self._timers: list[int] = []
@@ -154,7 +168,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_open_profile_dir=self.open_profile_dir,
             on_check_updates=self.trigger_update_check,
             on_open_update_dialog=self._open_update_dialog,
+            on_revert_commit=self._prompt_revert_commit,
+            on_return_to_branch=self._prompt_return_to_branch,
             on_open_prepare=lambda: self.select_section("prepare"),
+            on_run_missing_steps=self._run_all_missing_steps,
+            on_recheck_setup=self._recheck_setup_status,
             on_quick_step=self._handle_quick_step,
             on_load_last_log=self._load_latest_play_log,
             on_create_report=self.create_diagnostic_report,
@@ -364,10 +382,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     # --- Refreshing Repository, run.conf, Readiness, and Cache ---
 
-    def refresh_all(self) -> None:
-        """Reload run.conf (read-only) and scan readiness & cache off the main thread."""
+    def refresh_all(self, *, completed_step: str = "") -> None:
+        """Reload run.conf (read-only) and scan readiness, version history & cache off the main thread."""
         if self._repo is None:
             self._dashboard.update_repo_and_readiness(None, None, None)
+            self._dashboard.update_version_history(None)
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
             return
@@ -376,13 +395,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._doc = RunConfDocument.load(repo)
         self._settings.load_document(self._doc)
         self._cache.set_scanning()
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
 
         def _worker() -> None:
             expected_id = host.query_expected_source_id(repo)
             cache = inspect_cache(repo)
+            if completed_step:
+                record_completed_step_stamp(repo, completed_step, cache=cache)
             readiness = inspect_readiness(repo, self._doc, expected_source_id=expected_id, cache=cache)
+            history = host.query_version_history(repo, saved_return_branch=saved_branch)
             scopes = host.query_active_scopes()
-            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, scopes)
+            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, scopes)
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
 
@@ -392,6 +415,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         expected_id: str,
         cache: CacheReport,
         readiness: ReadinessReport,
+        history: VersionHistoryState,
         scopes: list[str],
     ) -> bool:
         if self._repo != repo:
@@ -399,9 +423,16 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._expected_source_id = expected_id
         self._cache_report = cache
         self._readiness = readiness
+        self._version_history = history
         self._external_scopes = scopes
 
+        # If the user returned to a named branch (here or from a terminal), clear saved rollback origin.
+        if history.current_branch and str(repo) in self._cfg.revert_origin_branches:
+            self._cfg.revert_origin_branches.pop(str(repo), None)
+            self._cfg.save()
+
         self._dashboard.update_repo_and_readiness(repo, self._doc, readiness)
+        self._dashboard.update_version_history(history)
         self._prepare.update_readiness(readiness)
         if self._doc is not None:
             output, _ = self._doc.effective_value("VICTORY_OUTPUT")
@@ -411,6 +442,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
         if self._hw_profile is not None:
             self._rebuild_hardware_plan()
+
+        if self._pending_transition_toast:
+            prefix = self._pending_transition_toast
+            self._pending_transition_toast = ""
+            missing = readiness.missing_prepare_steps
+            if missing:
+                self.toast(f"{prefix} — needs re-run: {format_step_list(missing)}.")
+            else:
+                self.toast(f"{prefix} — all setup and build checks are up to date.")
         return GLib.SOURCE_REMOVE
 
     def _reload_run_conf_from_disk(self) -> None:
@@ -510,11 +550,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             self._sync_running_ui()
         return GLib.SOURCE_REMOVE
 
-    def _start_streaming_task(self, label: str, cmd: HostCommand, *, on_finished: object = None) -> None:
+    def _start_streaming_task(
+        self,
+        label: str,
+        cmd: HostCommand,
+        *,
+        on_finished: object = None,
+        step_id: str = "",
+    ) -> None:
         if self._is_anything_running():
             self.toast("A game or build task is already running.")
             return
 
+        self._active_step_id = step_id
         self._task_install_first = []
         banner = f"\n=== Starting {label} ===\n"
         self._dashboard.append_log(banner)
@@ -542,6 +590,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         footer = f"\n=== {label} exited with code {code} ===\n"
         self._dashboard.append_log(footer)
         self._prepare.append_log(footer)
+        completed_step = self._active_step_id
+        self._active_step_id = ""
         self._active_task = None
         self._sync_running_ui()
 
@@ -566,9 +616,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if code == 0:
             self.toast(f"{label} finished cleanly.")
             if self._queued_steps:
+                if completed_step and self._repo is not None:
+                    # Non-warm steps (sdk/dlls/mesa/vkd3d/prefix/shaders) are cheap to stamp off-thread.
+                    repo = self._repo
+                    threading.Thread(
+                        target=record_completed_step_stamp,
+                        args=(repo, completed_step),
+                        daemon=True,
+                    ).start()
                 next_step = self._queued_steps.pop(0)
                 self._run_prepare_step(next_step)
                 return GLib.SOURCE_REMOVE
+            self.refresh_all(completed_step=completed_step)
+            return GLib.SOURCE_REMOVE
         else:
             self._queued_steps.clear()
             self.toast(f"{label} exited with code {code} — see log.")
@@ -640,11 +700,17 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._dashboard.append_log(f"[launcher] {msg}\n")
         return GLib.SOURCE_REMOVE
 
+    def _recheck_setup_status(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        self._pending_transition_toast = "Setup check complete"
+        self.refresh_all()
+
     def _handle_quick_step(self, step_id: str) -> None:
         if step_id == "game":
             self.prompt_choose_game_dir()
             return
-        self.select_section("prepare")
         self._run_prepare_step(step_id)
 
     def _run_all_missing_steps(self) -> None:
@@ -667,19 +733,19 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         if step_id == "setup":
             cmd = setup_script_command(self._repo, (), distrobox_name=db_name, use_distrobox=use_db)
-            self._start_streaming_task("Full Setup (./setup.sh)", cmd)
-        elif step_id in ("fsr4", "mesa", "vkd3d", "prefix"):
+            self._start_streaming_task("Full Setup (./setup.sh)", cmd, step_id="setup")
+        elif step_id in ("sdk", "dlls", "fsr4", "mesa", "vkd3d", "prefix"):
             cmd = setup_script_command(self._repo, [step_id], distrobox_name=db_name, use_distrobox=use_db)
-            self._start_streaming_task(f"Setup {step_id}", cmd)
+            self._start_streaming_task(f"Setup {step_id}", cmd, step_id=step_id)
         elif step_id == "build":
             cmd = build_script_command(self._repo, distrobox_name=db_name, use_distrobox=use_db)
-            self._start_streaming_task("Build VIctory", cmd)
+            self._start_streaming_task("Build VIctory", cmd, step_id="build")
         elif step_id == "shaders":
             cmd = run_script_command(self._repo, "shaders")
-            self._start_streaming_task("Translate Shaders", cmd)
+            self._start_streaming_task("Translate Shaders", cmd, step_id="shaders")
         elif step_id == "warm":
             cmd = run_script_command(self._repo, "warm")
-            self._start_streaming_task("Warm Pipelines", cmd)
+            self._start_streaming_task("Warm Pipelines", cmd, step_id="warm")
 
     def _load_latest_play_log(self) -> None:
         if self._repo is None:
@@ -829,9 +895,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if self._repo is None:
             return
         repo = self._repo
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
 
         def _worker() -> None:
-            status = host.check_repo_updates(repo)
+            status = host.check_repo_updates(repo, saved_return_branch=saved_branch)
             GLib.idle_add(self._apply_update_status, status, silent_if_ok)
 
         threading.Thread(target=_worker, name="check-updates", daemon=True).start()
@@ -861,35 +928,215 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_pull_and_check=self._safe_git_pull,
         )
 
+    # --- Repeatable One-Commit Version Rollback ---
+
+    def _prompt_revert_commit(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._is_anything_running():
+            self.toast("Stop the running game or build task before changing versions.")
+            return
+        repo = self._repo
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
+
+        def _worker() -> None:
+            history = host.query_version_history(repo, saved_return_branch=saved_branch)
+            predicted = host.preview_checkout_impact(repo, "HEAD~1") if history.can_revert else []
+            GLib.idle_add(self._present_revert_dialog, repo, history, predicted)
+
+        threading.Thread(target=_worker, name="check-revert", daemon=True).start()
+
+    def _present_revert_dialog(
+        self,
+        repo: Path,
+        history: VersionHistoryState,
+        predicted: list[str],
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+        self._version_history = history
+        self._dashboard.update_version_history(history)
+        if not history.can_revert:
+            self.toast(history.revert_unavailable_reason or "Cannot revert any further.")
+            return GLib.SOURCE_REMOVE
+        if history.dirty_tracked:
+            self.toast(history.dirty_reason or "Working tree has modified tracked files.")
+            return GLib.SOURCE_REMOVE
+        dialogs.show_revert_confirmation_dialog(
+            self,
+            history=history,
+            predicted_steps=predicted,
+            on_confirm=lambda: self._execute_revert_commit(repo, history, predicted),
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _execute_revert_commit(
+        self,
+        repo: Path,
+        history: VersionHistoryState,
+        predicted: list[str],
+    ) -> None:
+        if self._repo != repo or history.parent is None:
+            return
+        if history.current_branch:
+            self._cfg.revert_origin_branches[str(repo)] = history.current_branch
+            self._cfg.save()
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+        target_short = history.parent.short_sha
+
+        def _after_revert(code: int) -> None:
+            if code == 0:
+                self._pending_transition_toast = f"Reverted to {target_short}"
+                self.refresh_all()
+                self.trigger_update_check(silent_if_ok=True)
+            else:
+                self.toast(f"git checkout HEAD~1 exited with code {code} — see log.")
+                self.refresh_all()
+
+        self._start_streaming_task(
+            f"Revert 1 Commit ({target_short})",
+            revert_one_commit_command(repo),
+            on_finished=_after_revert,
+        )
+
+    def _prompt_return_to_branch(self) -> None:
+        if self._repo is None:
+            return
+        if self._is_anything_running():
+            self.toast("Stop the running game or build task before switching branches.")
+            return
+        repo = self._repo
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
+
+        def _worker() -> None:
+            history = host.query_version_history(repo, saved_return_branch=saved_branch)
+            predicted = (
+                host.preview_checkout_impact(repo, f"refs/heads/{history.return_branch}")
+                if history.can_return_to_branch
+                else []
+            )
+            GLib.idle_add(self._present_return_dialog, repo, history, predicted)
+
+        threading.Thread(target=_worker, name="check-return-branch", daemon=True).start()
+
+    def _present_return_dialog(
+        self,
+        repo: Path,
+        history: VersionHistoryState,
+        predicted: list[str],
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+        self._version_history = history
+        self._dashboard.update_version_history(history)
+        if not history.can_return_to_branch:
+            self.toast("Already on a branch (or no return branch recorded).")
+            return GLib.SOURCE_REMOVE
+        if history.dirty_tracked:
+            self.toast(history.dirty_reason or "Working tree has modified tracked files.")
+            return GLib.SOURCE_REMOVE
+        dialogs.show_return_to_branch_dialog(
+            self,
+            history=history,
+            predicted_steps=predicted,
+            on_confirm=lambda: self._execute_return_to_branch(repo, history.return_branch, predicted),
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _execute_return_to_branch(self, repo: Path, branch: str, predicted: list[str]) -> None:
+        if self._repo != repo:
+            return
+        try:
+            cmd = return_to_branch_command(repo, branch)
+        except ValueError as exc:
+            self.toast(str(exc))
+            return
+        snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+
+        def _after_return(code: int) -> None:
+            if code == 0:
+                self._cfg.revert_origin_branches.pop(str(repo), None)
+                self._cfg.save()
+                self._pending_transition_toast = f"Returned to {branch}"
+                self.refresh_all()
+                self.trigger_update_check(silent_if_ok=True)
+            else:
+                self.toast(f"git checkout {branch} exited with code {code} — see log.")
+                self.refresh_all()
+
+        self._start_streaming_task(
+            f"Return to {branch}",
+            cmd,
+            on_finished=_after_return,
+        )
+
     def _safe_git_pull(self) -> None:
         if self._repo is None:
             return
         repo = self._repo
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
 
         def _check_worker() -> None:
             clean, reason = host.check_clean_for_pull(repo)
-            GLib.idle_add(self._start_git_pull_if_clean, repo, clean, reason)
+            history = host.query_version_history(repo, saved_return_branch=saved_branch)
+            GLib.idle_add(self._start_git_pull_if_clean, repo, clean, reason, history)
 
         threading.Thread(target=_check_worker, name="check-pull-clean", daemon=True).start()
 
-    def _start_git_pull_if_clean(self, repo: Path, clean: bool, reason: str) -> bool:
+    def _start_git_pull_if_clean(
+        self,
+        repo: Path,
+        clean: bool,
+        reason: str,
+        history: VersionHistoryState,
+    ) -> bool:
         if not clean:
             self.toast(reason)
             return GLib.SOURCE_REMOVE
 
-        def _after_pull(code: int) -> None:
-            if code == 0:
-                self.toast("Pulled latest commits safely (run.conf preserved).")
-                self.refresh_all()
-                self.trigger_update_check(silent_if_ok=True)
-            else:
-                self.toast(f"git pull --ff-only exited with code {code} — see log.")
+        snapshot_stamps_before_checkout(repo, self._readiness)
 
-        self._start_streaming_task(
-            "Git Pull (--ff-only)",
-            git_command(repo, "pull", "--ff-only"),
-            on_finished=_after_pull,
-        )
+        def _run_pull() -> None:
+            def _after_pull(code: int) -> None:
+                if code == 0:
+                    self._pending_transition_toast = "Pulled latest commits safely (run.conf preserved)"
+                    self.refresh_all()
+                    self.trigger_update_check(silent_if_ok=True)
+                else:
+                    self.toast(f"git pull --ff-only exited with code {code} — see log.")
+                    self.refresh_all()
+
+            self._start_streaming_task(
+                "Git Pull (--ff-only)",
+                git_command(repo, "pull", "--ff-only"),
+                on_finished=_after_pull,
+            )
+
+        if history.can_return_to_branch:
+            branch = history.return_branch
+            try:
+                checkout_cmd = return_to_branch_command(repo, branch)
+            except ValueError as exc:
+                self.toast(str(exc))
+                return GLib.SOURCE_REMOVE
+
+            def _after_checkout(code: int) -> None:
+                if code == 0:
+                    self._cfg.revert_origin_branches.pop(str(repo), None)
+                    self._cfg.save()
+                    _run_pull()
+                else:
+                    self.toast(f"git checkout {branch} exited with code {code} — see log.")
+                    self.refresh_all()
+
+            self._start_streaming_task(
+                f"Return to {branch}",
+                checkout_cmd,
+                on_finished=_after_checkout,
+            )
+        else:
+            _run_pull()
         return GLib.SOURCE_REMOVE
 
     # --- Installing Everything From the Launcher ---
