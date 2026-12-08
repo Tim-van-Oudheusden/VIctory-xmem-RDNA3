@@ -2125,7 +2125,8 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
             stores: false, writes_uav: false, stores_by_address: false, ps_vrs_unsafe: true,
         };
         let stage = |name, normal, quad| Arc::new(Shader {
-            stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
+            stage: name, hash: format!("b9-coverage-{name}"),
+            digest: *blake3::hash(&[]).as_bytes(), material_fields: None,
             container: Vec::new(), ambient: None, denoise_pass: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(normal)),
             quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
@@ -2300,7 +2301,8 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             stores: false, writes_uav: false, stores_by_address: false, ps_vrs_unsafe: true,
         };
         let stage = |name, normal, quad| Arc::new(Shader {
-            stage: name, hash: format!("b9-nonuniform-{name}"), material_fields: None,
+            stage: name, hash: format!("b9-nonuniform-{name}"),
+            digest: *blake3::hash(&[]).as_bytes(), material_fields: None,
             container: Vec::new(), ambient: None, denoise_pass: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(normal)),
             quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),

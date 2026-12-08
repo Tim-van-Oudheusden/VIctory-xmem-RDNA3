@@ -183,6 +183,16 @@ fn note_entry(
     quad_masked: bool,
 ) {
     let Some(recorder) = book() else { return };
+    note_into::<false>(&recorder.book, key, shaders, graphics, quad_masked);
+}
+
+fn note_into<const BASELINE: bool>(
+    target: &Mutex<Book>,
+    key: &str,
+    shaders: &[Arc<Shader>],
+    graphics: Option<&GraphicsState>,
+    quad_masked: bool,
+) {
     let mut id = [0u8; 16];
     for (at, b) in id.iter_mut().enumerate() {
         *b = key
@@ -190,7 +200,7 @@ fn note_entry(
             .and_then(|x| u8::from_str_radix(x, 16).ok())
             .unwrap_or(0);
     }
-    let mut book = recorder.book.lock().unwrap_or_else(|e| e.into_inner());
+    let mut book = target.lock().unwrap_or_else(|e| e.into_inner());
     if shaders.is_empty() || !book.keys.insert(id) {
         return;
     }
@@ -198,7 +208,11 @@ fn note_entry(
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        let hash = if BASELINE {
+            *blake3::hash(&s.container).as_bytes()
+        } else {
+            s.digest
+        };
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
@@ -963,6 +977,78 @@ mod tests {
         assert_eq!(super::bad_line_key(""), None);
     }
     use super::*;
+
+    #[test]
+    fn dr20_pipeline_book_digest_exact_elapsed() {
+        use std::{hint::black_box,time::Instant};
+        let tmp=tempfile::tempdir().unwrap();
+        let fresh=|dir:PathBuf|Mutex::new(Book {
+            dir,keys:HashSet::new(),shaders:HashSet::new(),new:Default::default(),added:0,
+        });
+        let mut failures=Vec::new();
+        for (size,repeat) in [(64usize,false),(4096,false),(65536,false),(1048576,false),(65536,true)] {
+            let vs=super::super::shader("vertex",&vec![0x31;size]);
+            let ps=super::super::shader("pixel",&vec![0x57;size]);
+            let shaders=[vs,ps];
+            let g=GraphicsState::default();
+            let keys:Vec<_>=(0..128).map(|i|format!("{:032x}",if repeat {0} else {i})).collect();
+            for shader in &shaders {
+                assert_eq!(shader.digest,*blake3::hash(&shader.container).as_bytes());
+            }
+            let run=|baseline:bool,book:&Mutex<Book>| {
+                let began=Instant::now();
+                for key in &keys {
+                    if baseline {note_into::<true>(book,black_box(key),&shaders,Some(&g),false);}
+                    else {note_into::<false>(book,black_box(key),&shaders,Some(&g),false);}
+                }
+                began.elapsed().as_nanos()
+            };
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let a=fresh(tmp.path().join("a"));
+                let b=fresh(tmp.path().join("b"));
+                let (baseline,candidate)=if pair%2==0 {
+                    (run(true,&a),run(false,&b))
+                } else {
+                    let candidate=run(false,&b);
+                    (run(true,&a),candidate)
+                };
+                let (a,b)=(a.lock().unwrap(),b.lock().unwrap());
+                assert_eq!(a.keys,b.keys);
+                assert_eq!(a.shaders,b.shaders);
+                assert_eq!(a.new,b.new);
+                assert_eq!(a.added,b.added);
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_BOOK_PAIR size={size} repeat={repeat} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            // Independently write and walk actual disk records from each arm.
+            for (legacy,name) in [(true,"a"),(false,"b")] {
+                let dir=tmp.path().join(name);
+                std::fs::create_dir_all(&dir).unwrap();
+                for file in [SHADERS,PIPELINES] {let _=std::fs::remove_file(dir.join(file));}
+                let book=fresh(dir.clone());
+                run(legacy,&book);
+                flush_book(&book);
+                let mut hashes=HashSet::new();
+                walk_shaders(&dir,|_,hash,_,_|{hashes.insert(hash);});
+                assert_eq!(hashes,shaders.iter().map(|s|s.digest).collect());
+                let mut count=0;
+                walk_pipelines(&dir,|_,_|{count+=1;});
+                assert_eq!(count,if repeat {1}else{128});
+            }
+            for file in [SHADERS,PIPELINES] {
+                assert_eq!(std::fs::read(tmp.path().join("a").join(file)).unwrap(),
+                    std::fs::read(tmp.path().join("b").join(file)).unwrap());
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_BOOK_GATE size={size} repeat={repeat} paired_pct={median:+.6}");
+            if !repeat && size >= 65536 && median > 0.0 {
+                failures.push((size, repeat, median));
+            }
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
 
     #[test]
     fn failed_open_retries_before_later_records() {
