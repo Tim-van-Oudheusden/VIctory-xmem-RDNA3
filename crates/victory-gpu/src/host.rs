@@ -6609,6 +6609,53 @@ impl HostList {
         self.deferred().writes.push((dst as usize, what, bytes));
     }
 
+    /// A contiguous resolved occlusion range, with the same individual
+    /// writes and ordering as defer_write, under a single list lock.
+    pub(crate) fn defer_query_values(&self,dst:*mut u8,what:crate::queue::Written,count:u32) {
+        Self::append_query_values(&mut self.deferred().writes,dst,what,count);
+    }
+
+    /// The translator has verified adjacent commands and their ranges.
+    /// Preserve each individual deferred write, including overlaps.
+    pub(crate) fn defer_query_ranges(&self,ranges:impl Iterator<Item=(*mut u8,crate::queue::Written,u32)>) {
+        let mut deferred=self.deferred();
+        // One contiguous copy for a run of singleton entries. Flush before
+        // every wider resolve so overlapping write order is unchanged.
+        let mut singles=[(0usize,crate::queue::Written::Value(0),8usize);64];
+        let mut used=0usize;
+        for (dst,what,count) in ranges {
+            if count==1 {
+                singles[used]=(dst as usize,what,8);
+                used+=1;
+                if used==singles.len() {
+                    deferred.writes.extend_from_slice(&singles);
+                    used=0;
+                }
+            } else {
+                if used!=0 {
+                    deferred.writes.extend_from_slice(&singles[..used]);
+                    used=0;
+                }
+                Self::append_query_values(&mut deferred.writes,dst,what,count);
+            }
+        }
+        if used!=0 {deferred.writes.extend_from_slice(&singles[..used]);}
+    }
+
+    fn append_query_values(writes:&mut Vec<(usize,crate::queue::Written,usize)>,dst:*mut u8,
+        what:crate::queue::Written,count:u32) {
+        if count==1 {
+            writes.push((dst as usize,what,8));
+        } else if count<=8 {
+            let at=dst as usize;
+            let entries:[(usize,crate::queue::Written,usize);8]=
+                std::array::from_fn(|i|(at+i*8,what,8));
+            writes.extend_from_slice(&entries[..count as usize]);
+        } else {
+            writes.extend((0..count).map(|i|(dst as usize+i as usize*8,what,8)));
+        }
+    }
+
     /// A mapped upload buffer of `size` bytes, alive until the list is
     /// reset.
     ///
