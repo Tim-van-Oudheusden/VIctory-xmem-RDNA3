@@ -440,9 +440,11 @@ VICTORY_PRESENT_TIMING=
 
 # group: Menu
 
-# Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
-# here apply at once). full: everything; compact: graph and a summary line;
-# fps: just the frame rate.
+# Performance panel (F3 hides it, Shift+F3 steps through modes, F3+Arrows moves
+# corner, F3+ +/-/0 resizes, F3+R resets rolling lows/hitches; changes here
+# apply at once). full: full diagnostics + frame-time graph and VRAM/RAM meters;
+# compact: compact telemetry card with graph and VRAM pool meter; fps: single-line
+# FPS / ms / 1% / 0.1% pill.
 # choices: full|compact|fps|off
 # label: Performance panel (F3)
 VICTORY_PANEL=full

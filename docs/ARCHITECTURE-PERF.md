@@ -5489,3 +5489,21 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
   - User confirmed personal playtest worked cleanly and approved immediate merge onto `main` + push to `origin main` and `fork main`.
 - **Verdict:** **MERGED** (PR #834 + RDNA 4 SQC fix) onto `main` and pushed to `origin main` + `fork main`.
 
+## Revised F3 Diagnostics HUD (`feat/revised-f3-diagnostics`)
+
+- **What changed (`crates/victory-gpu/src/host/panel.rs`, `README.md`, `run.conf.default`):**
+  - **Brand & Complementary Palette (`#000000` / `#FFFFFF` / `#D91A22` / `#F77502` + complementary accents):** Replaced the old cool blue-slate backdrop (`rgb(14, 16, 22)`) with a pure `#000000` canvas, warm obsidian 4-corner HLSL glass gradient (`84%` backdrop / `99%` foreground alpha), a top-edge `#D91A22` → `#F77502` brand racing stripe clipped cleanly by the analytical SDF rounded rect, and a warm-tinted hairline border. Paired pure `#FFFFFF` primary readouts, `#D91A22` crimson alerts/BVH/`xmem RT`, and `#F77502` orange section pips/keycaps/textures with harmonious complementary & split-complementary telemetry accents: Signal Teal (`#14C9B8`, `>= 58 FPS` / `RT` pool / `xmem`), Healthy Jade (`#2ED695`, `>= 29 FPS` / zero hitches / active FrameGen), Electric Azure (`#2EA3F2`, upscaler/render pill / `Buf` pool / process RAM share), and Warm Amber-Gold (`#FFB340`, mild caution ramp). Updated the `F1` settings menu and first-run notice to share the same palette and top accent bar.
+  - **`larp-xmem`-inspired diagnostics telemetry & layout:**
+    - Widened the rolling frame-time buffer from `240` to `1200` samples and added `frame_lows()` (`select_nth_unstable_by` + tail mean) for true rolling **1% low**, **0.1% low**, and **longest** frame time.
+    - Upgraded the frame-time bar graph with clean stepped ceilings (`33.4 / 50 / 66.7 / 100 / 150 / 250 ms`), dynamic `16.7 / 33.3 / 66.7 ms` reference lines, and median-relative spike coloring (`> 1.5× median` in `#F77502` orange, `>= 80 ms` or `> 2.2× median` in `#D91A22` crimson).
+    - Added a stacked multi-segment **VRAM pool meter** (`Tex` / `RT` / `Buf` / `BVH` / `Other`) with a `#FFFFFF` budget tick mark and matching color-swatch legend (in both `compact` and `full` modes), plus a dual-segment **System RAM meter** (process working set vs. OS RAM) in `full` mode.
+    - Upgraded `MODE_FPS` (`276 × 26` u) into a sleek single-line telemetry pill (`FPS | ms | 1% | 0.1%` or active `FG` tag), `MODE_COMPACT` (`450 × 110` u) into a full-featured corner telemetry card with graph + stacked VRAM meter, and `MODE_FULL` (`672 × 260` u) into a balanced 3-column diagnostics console with aligned section headers, `Render` scale readout, right-aligned secondary badges (`text_right`), and styled keycap footer.
+    - Added **`F3+R`** (`Chord::ResetStats`) to clear rolling lows, hitches, and peak frame time on demand without toggling HUD visibility.
+- **Offline verification (`0` warnings in `panel.rs`, zero shader/Mesa/vkd3d changes — no pipeline rewarm):**
+  - Built `victory` release binary and `victory-gpu` unit tests cleanly inside `development`.
+  - `victory-gpu` under Wine (`AMD Radeon AI PRO R9700`, `RADV GFX1201`): **566 passed; exact 6 known failed** (`indirect::tests::host_list_*` ×2, 4 in `watch`), including 4 new `host::panel::tests::*` tests (`frame_lows_match_sorted_tail_across_sizes`, `graph_ceiling_steps_cleanly`, `chords_update_corner_scale_and_reset_stats`, and `shader_compiles_with_d3dcompile` compiling `vs_5_1` + `ps_5_1` via `d3dcompiler_47.dll`).
+  - Rendered GDI previews via `panel::tests::preview --ignored` across `1080p`/`1440p`/`2160p` and `smooth`/`shot`/`stress`/`notice`/`menu`, composited through the exact HLSL SDF pixel shader math over a bright-sky/dark-road backdrop, and visually inspected all modes to confirm zero text overlap, zero clipping, crisp right-edge alignment, and strong contrast.
+- **Pre-run expectation:**
+  - HUD-only change on the presenter overlay (`EVERY = 250 ms` GDI paint, same `UPLOADS = 4` ring and single fullscreen triangle composite); expected live-play FPS, frame time, and GPU/VRAM usage unchanged within noise vs. `main` (`5c32461`), with clearer peripheral readability of frame pacing, `0.1%` lows, and VRAM pool pressure `[inference]`.
+
+
