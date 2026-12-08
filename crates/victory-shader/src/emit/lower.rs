@@ -13598,7 +13598,7 @@ impl<'a> Lower<'a> {
                 };
                 let h =
                     self.s
-                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), true);
+                        .heap_handle_at(c, slot, false, nonuniform, (11 | access, 0), false);
                 self.based.insert(h, (base, Some(len)));
                 Ok(h)
             }
@@ -13648,16 +13648,21 @@ impl<'a> Lower<'a> {
                 let slot = self.record_slot(locator, carried);
                 let twins = super::shader::record_twins();
                 if twins != 0 && props.0 & 0xFF == 10 && props.1 == 0x405 {
+                    let last = self.s.m.i32(twins - 1);
+                    let i32t = self.s.t.i32;
+                    let clamped = self
+                        .s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[slot, last]);
+                    self.s.m.tag(clamped, Tag::Clamp);
                     let plane = self.s.m.i32(twins);
-                    let twin = self.s.m.bin(c, Bin::Add, slot, plane);
+                    let twin = self.s.m.bin(c, Bin::Add, clamped, plane);
                     return Ok(self
                         .s
                         .heap_handle_at(c, twin, false, nonuniform, props, true));
                 }
-                let bounded = super::shader::records_copy();
                 Ok(self
                     .s
-                    .heap_handle_at(c, slot, false, nonuniform, props, bounded))
+                    .heap_handle_at(c, slot, false, nonuniform, props, false))
             }
         }
     }
@@ -22381,6 +22386,59 @@ mod tests {
             "records_tsharp DXIL ({}) must be smaller than records_vsharp-only ({})",
             tsharp.dxil.len(),
             vsharp_only.dxil.len()
+        );
+    }
+
+    /// Even with `records_copy()` enabled, `record_slot` and `record_carried`
+    /// fallback handles clamp their loaded slot against `VIEW_LIMIT` (and
+    /// typed-buffer integer twins clamp against `RECORD_TWINS - 1` before
+    /// adding `RECORD_TWINS`), so an out-of-range or unaligned `RECORDS_SELF`
+    /// load cannot escape `HostHeap` when `no_default_heap_robustness` is set.
+    #[test]
+    fn records_copy_fallback_and_twin_handles_stay_clamped() {
+        use super::super::shader::{
+            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORD_TWINS, RECORDS_COPY_HERE, RECORDS_HERE,
+            RECORDS_RESERVED, RECORDS_TSHARP_HERE, RECORDS_VSHARP_HERE, TWINS_HERE,
+            VIEW_LIMIT_HERE,
+        };
+        const WORDS: &[u32] = &[
+            0xBE820300, // s_mov_b32 s2, s0
+            0xBE830380, // s_mov_b32 s3, 0
+            0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+            0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+            0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+            0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15] dmask:0x1 dim:2D
+            0xE0701000, 0x80040200, // buffer_store_dword v2, v0, s[16:19], 0 offen
+            0xBF810000, // s_endpgm
+        ];
+        let run = |limit: u32| {
+            RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
+            CARRY_PLACES_HERE.set(Some(1));
+            CARRY_RANGES_HERE.set(Some(true));
+            RECORDS_COPY_HERE.set(Some(true));
+            RECORDS_VSHARP_HERE.set(Some(false));
+            RECORDS_TSHARP_HERE.set(Some(false));
+            VIEW_LIMIT_HERE.set(Some(limit));
+            TWINS_HERE.set(Some(RECORD_TWINS));
+            let (layout, used) = texture_and_uav_tables();
+            let l = lower_wave(WORDS, layout, used, false);
+            TWINS_HERE.set(None);
+            VIEW_LIMIT_HERE.set(None);
+            RECORDS_TSHARP_HERE.set(None);
+            RECORDS_VSHARP_HERE.set(None);
+            RECORDS_COPY_HERE.set(None);
+            CARRY_RANGES_HERE.set(None);
+            CARRY_PLACES_HERE.set(None);
+            RECORDS_HERE.set(None);
+            l.expect("translates")
+        };
+        let unclamped = run(0);
+        let clamped = run((1 << 21) - 1);
+        assert!(
+            clamped.dxil.len() > unclamped.dxil.len(),
+            "setting VIEW_LIMIT must emit UMin clamps for record_slot and record_carried ({} vs {})",
+            clamped.dxil.len(),
+            unclamped.dxil.len()
         );
     }
 

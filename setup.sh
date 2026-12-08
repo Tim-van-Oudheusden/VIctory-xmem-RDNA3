@@ -13,7 +13,7 @@ MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
 # the hash of the Mesa version and the patch's parts that reach a compiled
 # shader. step_mesa stops when the hash no longer matches: give a new id (any
 # 40 hex digits) with the hash it prints, and the pipelines are made again.
-RADV_BUILD_ID=(5ee99ab9e19bb2da2ea0bb5978bc4438f8334fab 5906d27644569075)
+RADV_BUILD_ID=(a19ed42147af4601279033db96860372bbd23e81 fcfd0d2d512d5819)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)

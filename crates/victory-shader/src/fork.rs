@@ -86,4 +86,7 @@
 //! `ds_write_b64/b96/b128`, 3-inst RDNA `nan_guard` on `Color16`, `Sqrt`
 //! `bounded()` propagation, and exact NaN-safe `med3` paired with RADV
 //! `nir_op_fmed3`/`imed3`/`umed3` (`v_med3_*`).
-pub const FORK_TRANSLATOR_REVISION: u32 = 14;
+//! 15: Clamp `record_slot` (incl. typed-buffer integer twins) and
+//! `record_carried` chunk handles against `VIEW_LIMIT` / `RECORD_TWINS - 1` so
+//! out-of-range or unaligned `RECORDS_SELF` loads cannot escape `HostHeap`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 15;

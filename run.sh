@@ -146,10 +146,11 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
   esac
 fi
-# Skip redundant vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on
-# every resource/sampler heap handle: victory-shader already bounds-checks all
-# heap indices in DXIL (and backs fixed V# tables with a 4,096-slot null guard).
-if [ "${VICTORY_HEAP_ROBUSTNESS:-0}" != 1 ]; then
+# Keep vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on by default
+# so third-party DXIL shaders (such as RDNA 4 FP8 FSR 4 and Frame Generation on
+# small descriptor heaps) stay bounds-checked; set VICTORY_HEAP_ROBUSTNESS=0 to
+# opt into `no_default_heap_robustness`.
+if [ "${VICTORY_HEAP_ROBUSTNESS:-1}" = 0 ]; then
   case ",${VKD3D_CONFIG:-}," in
     *,no_default_heap_robustness,*) ;;
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;

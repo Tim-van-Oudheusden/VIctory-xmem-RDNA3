@@ -5425,15 +5425,33 @@ Even after `ff0213a`, `b6bfb70`, `d50eae9`, and `cd7ed51`, driving still produce
 - **Additional telemetry (`220729`):** 64/64 programs lifted (`17.0` dispatches/f), `hardware RT losses` = **all `0`** (`67.89M` BLAS hits, `636,848` TLAS lookups), `REUSE=1` reclaimed `16,313` overwritten BLASes (`4,598 MB`, `0` check failures), `DEMOTE=1` demoted `26` idle updatable structures (`40 → 27 MB`), `structure buffers made 136 in 21 ms (longest 0.705 ms)`, `BLAS prep 15.1 s` / `TLAS prep 13.4 s` / `3,438 MB` decoded (targeted by Layers 2–4 `#833`/`#834`/`#842`), `hardware RT structure memory` reached `5,056 MB` (`83` 64-MiB blocks, `0` returned with `PACK=0`; texture manager shrunk textures `8.38 → 3.56 GB` to stay within DXGI budget), `0` errors / `0` HWRT warnings / `0` GPUVM faults / `0` clock gaps `> 1.4 s` (max `1.04 s`), spotless `screenshot.png`.
 - **Verdict:** **MERGED** onto `main` and pushed to `origin main` + `fork main`; proceeding next to rebase Layer 2 (`#833` HWRT Memory).
 
+## Fix: RDNA 4 (`#888` / `#891` / `#892`) `SQC (data)` GPUVM Faults & `#817` Upload Tail Slack (`fix/rdna4-sqc-faults`)
 
-
-
-
-
-
-
-
-
-
-
+- **Cross-issue root-cause evidence (5/5 faults across 3 RX 9070 XT / GFX1201 systems):**
+  - Every captured fault in `#888` (`willho01`, RT=1, FG=1, Gamescope=on, cache `232f3d500aa97de5`: `0x00008000a577f000`, `0x0000800046380000`, `0x00008000f2600000`), `#892` (`dramiz`, RT=0, FG=1, Gamescope=off, cache `232f3d500aa97de5`: `0x00008000f2600000`), and `#891` (`Esdeath79`, RT=0, FG=0, Gamescope=on, cache `562f2070cff46d43`: `0x00008000f0a00000`) reported `Faulty UTCL2 client ID: SQC (data) (0xa)`, `PERMISSION_FAULTS: 0x3`, `WALKER_ERROR: 0x0`, `MAPPING_ERROR: 0x0`, `RW: 0` inside RADV's 4 GiB `AMDGPU_VA_RANGE_32_BIT` (`0x00008000_0000_0000..0x00008000_FFFF_FFFF`).
+  - Jointly rules out Gamescope/HDR (`#892` off), Ray Tracing (`#891`/`#892` off), and Frame Generation (`#891` off). Auditing every `RADEON_FLAG_32BIT` allocation in RADV confirmed that the only `SQC (data)` read targets in `0x8000_xxxx_xxxx` are **descriptor heaps** (`HostHeap`, `SamplerDescriptorHeap`, and small third-party heaps such as RDNA 4 FP8 FSR 4 / FrameGen) and **command-buffer upload BOs** (`radv_cmd_buffer_resize_upload_buf`). `#888`'s `0x800046380000` (2.97 GiB below top-of-range) and `0x8000a577f000` (1.45 GiB below top) cannot fall inside normal top-down 32-bit allocations (< 1 GiB total), pointing directly to out-of-bounds/wrapped 32-bit descriptor-heap offsets or upload-BO tail over-reads.
+- **What changed (`fix/rdna4-sqc-faults` off `cad7816`):**
+  1. **Restored `RADV_UPLOAD_TAIL_SLACK 256` (`patches/mesa.patch` → `src/amd/vulkan/radv_cmd_buffer.c`, `#817` / PR `#890`, crediting `@t-jonesy`, `@arturbac`, `@tommiehansen`):**
+     - Kept `MAX2(min_needed + RADV_UPLOAD_TAIL_SLACK, 64 * 1024)` in `radv_cmd_buffer_resize_upload_buf` and `(uint64_t)offset + size + RADV_UPLOAD_TAIL_SLACK > cmd_buffer->upload.size` in `radv_cmd_buffer_upload_alloc_aligned`, preventing 8-dword widened push-constant SMEM loads (`radv_nir_lower_descriptors.c:541-542`, active on GFX12 too) from reading off the mapped end of a 4 KiB-aligned upload BO.
+  2. **Removed unsound RADV speculative descriptor hoisting & memory-load LICM (`patches/mesa.patch` → `radv_nir_lower_descriptors.c`, `radv_pipeline.c`, `setup.sh`):**
+     - Reverted `eaaf544`'s `radv_heap_scalar_can_speculate` / `radv_heap_offset_can_speculate` / `load_heap_smem_desc` / `get_sampler_desc` cross-branch hoisting (restoring upstream `radv_nir_lower_descriptors.c`). The previous predicate returned a bare `bool` without upper-bound tracking, accepted `umin`/`iand` up to 512 MiB (past 272 MiB `HostHeap`, 32 KiB sampler heap, and 4–64 KiB RDNA 4 FP8 FSR 4 heaps), propagated `true` across `ishl`/`imul`/`iadd`/`isub` (wrapping/scaling past heap bounds), accepted unchecked constants and `bcsel` clamps, and hoisted SMEM descriptor fetches past runtime `if` guards without verifying heap size or binding.
+     - Tightened `radv_licm_filter` (`radv_pipeline.c`) for `!block_dominates_exit` loops to non-memory SGPR intrinsics (`load_user_data_amd`, `load_scalar_arg_amd`) and pure integer ALU, removing speculative hoisting of `load_global`/`load_global_amd` (`ACCESS_SMEM_AMD | ACCESS_CAN_SPECULATE`) and `load_push_constant` out of conditional/terminate loops.
+     - Updated `RADV_BUILD_ID` in `setup.sh` to `(a19ed42147af4601279033db96860372bbd23e81 fcfd0d2d512d5819)`.
+  3. **Kept `nosmemmitigation` safe with runtime sparse-buffer guard (`patches/mesa.patch` → `src/amd/vulkan/radv_buffer.c`):**
+     - Retained `!RADV_DEBUG(..., NO_SMEM_MITIGATION)` gating (`b7d9a1d`; Victory only creates reserved tiled `VkImage`s, never `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` buffers, and `um` uses `zero_bo` rather than PRT), and added a one-time `stderr` warning if any caller creates an SMEM-capable sparse residency buffer while `nosmemmitigation` is active.
+  4. **Restored `vkd3d-proton` default descriptor-heap robustness (`run.sh`, `README.md`):**
+     - Flipped `VICTORY_HEAP_ROBUSTNESS` default from `0` to `1` (`run.sh` now passes `VKD3D_CONFIG=no_default_heap_robustness` only when `VICTORY_HEAP_ROBUSTNESS=0` is explicitly requested), restoring vkd3d-proton's runtime `s_min_u32` heap bounds clamp for third-party DXIL shaders (native RDNA 4 FP8 FSR 4 and FrameGen shaders running on small descriptor heaps) and avoiding `records_vsharp` redzone mismatches on un-rebuilt `vkd3d`.
+  5. **Clamped `record_slot` / `record_carried` fallback & integer-twin handles (`crates/victory-shader/src/emit/{lower.rs, shader.rs}`, `fork.rs`, `FORK_TRANSLATOR_REVISION` `14 -> 15`):**
+     - Changed `records_carry_ranges` fallback (`records_vsharp == false`) and `record_slot` non-twin fallback from `bounded = true` to `bounded = false` (clamping against `VIEW_LIMIT`), and clamped typed-buffer integer twins (`props.0 & 0xFF == 10 && props.1 == 0x405`) against `RECORD_TWINS - 1` (`UMin` + `Tag::Clamp`) before adding `RECORD_TWINS` (keeping `records_vsharp` at `bounded = true` since its slots live in `4M..6.5M`). Added unit test `records_copy_fallback_and_twin_handles_stay_clamped`.
+- **Offline verification (on local RDNA 4 / Navi 48 `AMD Radeon AI PRO R9700`, `RADV GFX1201`, Mesa `26.3.1`, Wine `11.23`, `0` compiler warnings):**
+  - `./setup.sh vkd3d` (`18 s`), `./setup.sh mesa` (`39 s`), `PKG=victory ./build.sh build`, and all three test binaries built cleanly with `0` warnings; `bash -n run.sh setup.sh tools/patch.sh` passed.
+  - `victory-shader`: **445 passed; 0 failed** (`7` ignored), including new `records_copy_fallback_and_twin_handles_stay_clamped` and all live GPU `valu_tests` on `GFX1201`.
+  - `victory-gpu`: **542 passed; exact 6 known failed** (`indirect::tests::host_list_*` ×2, 4 in `watch`); both `records_vsharp_probe_and_self_binding` and `records_tsharp_probe_and_null_descriptor_safe` passed under default heap robustness and under opt-in `VKD3D_CONFIG=no_default_heap_robustness` (`13 / 13` `records_*` tests passed).
+  - `victory-gpu` card test (`um::tests::pages_move_between_ram_and_card_with_their_bytes`): **1 passed; 0 failed** (`7.95 s`).
+  - `victory-hle` (under `xvfb-run -a`): **179 passed; exact 5 known failed** (3 in `gameinput::tests`, `net::tests::only_loopback_is_reachable`, `xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied`).
+  - Kernel log (`journalctl -k`): **`0` GPUVM page faults / ring timeouts / resets** across all Navi 48 GPU tests.
+- **Pre-run expectation (pending verification run on RX 7900 XT and RDNA 4 maintainer confirmation):**
+  - Prior runs in this record bound the performance cost of the two reverted optimizations: Stage 8 (which combined `no_default_heap_robustness` with `v_cmp_class`, `format_load`, `med3`, and `VSHARP_NULL` — the latter four remain intact) gained `-0.30 ms` (`+0.62 FPS` `@6.5k` draws); Stage 15 (which combined direct hardware `T#` — kept intact — with speculative descriptor hoisting / LICM) gained `-0.38 ms` (`+0.90 FPS` `@6.5k` draws).
+  - On RX 7900 XT (BuildWatch 1440p FSR 4 Quality `downtown`, RT off, vs Stage 19 `50.0 avg / 32.0 1% low` 6m and PR #825 non-HWRT check `49.0 avg / 31.5 1% low` 2m): expected frame time within `~0.0–0.6 ms` (`~48–50 FPS` avg, `~31–32 FPS` 1% low), with `0` errors, `0` GPUVM faults, `0` visual regressions, and full cache rebuild required (`RADV_BUILD_ID` + `FORK_TRANSLATOR_REVISION 14 -> 15`) `[inference]`.
+  - On RDNA 4 (RX 9070 XT / GFX1201, `#888`, `#891`, `#892`): expected elimination of the `0x8000_xxxx_xxxx` `SQC (data)` `PERMISSION_FAULTS: 0x3` `RW: 0` GPUVM faults across RT/FG/Gamescope combinations `[inference]`.
 

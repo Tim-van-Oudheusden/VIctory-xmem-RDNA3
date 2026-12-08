@@ -293,6 +293,8 @@ thread_local! {
     pub(crate) static RECORDS_COPY_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RECORDS_VSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(crate) static RECORDS_TSHARP_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static VIEW_LIMIT_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(crate) static TWINS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Number of reserved record slots at the end of the primary view heap:
@@ -336,6 +338,10 @@ pub fn set_record_twins(first: u32) {
 }
 
 pub fn record_twins() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = TWINS_HERE.get() {
+        return first;
+    }
     TWINS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -521,6 +527,10 @@ pub fn set_view_heap_limit(null_slot: u32) {
 
 /// See [`VIEW_LIMIT`]: the null slot shaders translated now clamp view indices to (0: none).
 pub fn view_heap_limit() -> u32 {
+    #[cfg(test)]
+    if let Some(limit) = VIEW_LIMIT_HERE.get() {
+        return limit;
+    }
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -1046,11 +1056,7 @@ impl Shader {
     ) -> V {
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         // (the raw twins of buffer views lie past it: such an index comes bounded)
-        let limit = if bounded {
-            0
-        } else {
-            VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
-        };
+        let limit = if bounded { 0 } else { view_heap_limit() };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
         let index = if !sampler && limit != 0 {
             let null = self.m.i32(limit);
