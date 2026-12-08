@@ -16,7 +16,12 @@ from victory_launcher.core.commands import profile_dir_path
 from victory_launcher.core.readiness import ReadinessReport, StepStatus
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
-from victory_launcher.core.version_control import VersionHistoryState, format_step_list
+from victory_launcher.core.version_control import (
+    BranchCatalogState,
+    BranchChannel,
+    VersionHistoryState,
+    format_step_list,
+)
 from victory_launcher.ui.markup import esc, make_action_row
 from victory_launcher.ui.responsive import ResponsivePage
 
@@ -44,6 +49,7 @@ class DashboardPage(Gtk.Box):
         on_open_profile_dir: Callable[[], None],
         on_check_updates: Callable[[], None],
         on_open_update_dialog: Callable[[], None],
+        on_switch_branch: Callable[[str], None],
         on_revert_commit: Callable[[], None],
         on_return_to_branch: Callable[[], None],
         on_open_prepare: Callable[[], None],
@@ -58,10 +64,14 @@ class DashboardPage(Gtk.Box):
         self._on_play = on_play
         self._on_stop = on_stop
         self._on_quick_step = on_quick_step
+        self._on_switch_branch = on_switch_branch
         self._running = False
         self._active_task_label = ""
         self._readiness: ReadinessReport | None = None
         self._version_history: VersionHistoryState | None = None
+        self._branch_catalog: BranchCatalogState | None = None
+        self._branch_choices: list[BranchChannel] = []
+        self._updating_branch_dropdown = False
         self._readiness_action_buttons: list[Gtk.Button] = []
 
         self._page = ResponsivePage()
@@ -188,6 +198,25 @@ class DashboardPage(Gtk.Box):
         self._open_profile_btn.connect("clicked", lambda _b: on_open_profile_dir())
         self._profile_dir_row.add_suffix(self._open_profile_btn)
         repo_group.add(self._profile_dir_row)
+
+        self._branch_row = make_action_row("Release Branch", "Checking available GitHub branches…")
+        branch_controls = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER)
+        self._branch_dropdown = Gtk.DropDown(model=Gtk.StringList.new(["Main (Stable)"]), valign=Gtk.Align.CENTER)
+        self._branch_dropdown.set_sensitive(False)
+        self._branch_dropdown.set_tooltip_text(
+            "Choose a GitHub release channel (Main, Test, and Unstable once published)"
+        )
+        self._branch_dropdown.connect("notify::selected", self._on_branch_selection_changed)
+        self._switch_branch_btn = Gtk.Button(label="Switch…", valign=Gtk.Align.CENTER)
+        self._switch_branch_btn.set_tooltip_text(
+            "Switch to the selected GitHub branch and automatically check whether setup steps need to run again"
+        )
+        self._switch_branch_btn.set_sensitive(False)
+        self._switch_branch_btn.connect("clicked", self._on_switch_branch_clicked)
+        branch_controls.append(self._branch_dropdown)
+        branch_controls.append(self._switch_branch_btn)
+        self._branch_row.add_suffix(branch_controls)
+        repo_group.add(self._branch_row)
 
         self._version_row = make_action_row("Version & Rollback", "Checking git history…")
         self._version_row.set_subtitle_selectable(True)
@@ -361,9 +390,95 @@ class DashboardPage(Gtk.Box):
             self._apply_readiness_to_hero()
         self._sync_action_sensitivity()
 
+    def _selected_branch_channel(self) -> BranchChannel | None:
+        if not self._branch_choices:
+            return None
+        idx = self._branch_dropdown.get_selected()
+        if 0 <= idx < len(self._branch_choices):
+            return self._branch_choices[idx]
+        return None
+
+    def _on_branch_selection_changed(self, *_args: object) -> None:
+        if self._updating_branch_dropdown:
+            return
+        self._refresh_branch_row_subtitle()
+        self._sync_action_sensitivity()
+
+    def _on_switch_branch_clicked(self, _btn: Gtk.Button) -> None:
+        ch = self._selected_branch_channel()
+        if ch is not None:
+            self._on_switch_branch(ch.branch)
+
+    def _refresh_branch_row_subtitle(self) -> None:
+        cat = self._branch_catalog
+        if cat is None or not self._branch_choices:
+            self._branch_row.set_subtitle("Repository not configured or no branches found")
+            return
+        selected = self._selected_branch_channel()
+        if selected is None:
+            return
+        is_same_active = (not cat.is_detached) and (selected.branch == cat.current_branch)
+        remote_ref = f"{selected.remote}/{selected.branch}" if selected.remote else selected.branch
+        if is_same_active:
+            sub = f"Active: {selected.title} ({remote_ref}) — {selected.description}"
+        else:
+            sha_note = f" · {selected.remote_short}" if selected.remote_short else ""
+            sub = f"Selected: {selected.title} ({remote_ref}{sha_note}) — {selected.description}"
+        self._branch_row.set_subtitle(esc(sub))
+
+    def update_branch_catalog(self, catalog: BranchCatalogState | None) -> None:
+        self._branch_catalog = catalog
+        self._updating_branch_dropdown = True
+        try:
+            if catalog is None or not catalog.channels:
+                self._branch_choices = []
+                self._branch_dropdown.set_model(Gtk.StringList.new(["(unavailable)"]))
+                self._branch_dropdown.set_selected(0)
+                self._branch_row.set_subtitle("Repository not configured or git branches unavailable")
+                return
+            prev_selected = self._selected_branch_channel()
+            prev_branch = prev_selected.branch if prev_selected is not None else ""
+            self._branch_choices = list(catalog.channels)
+            labels = [ch.title for ch in self._branch_choices]
+            self._branch_dropdown.set_model(Gtk.StringList.new(labels))
+            # Keep user's pending dropdown pick if still present and different from active, else match active branch.
+            target_idx = 0
+            branch_names = [ch.branch for ch in self._branch_choices]
+            if prev_branch and prev_branch in branch_names and prev_branch != catalog.current_branch:
+                target_idx = branch_names.index(prev_branch)
+            elif not catalog.is_detached and catalog.current_branch in branch_names:
+                target_idx = branch_names.index(catalog.current_branch)
+            self._branch_dropdown.set_selected(target_idx)
+            if catalog.future_channels:
+                future_list = ", ".join(catalog.future_channels)
+                self._branch_dropdown.set_tooltip_text(
+                    f"Choose a GitHub release branch. Future channels ({future_list}) appear automatically once published."
+                )
+            else:
+                self._branch_dropdown.set_tooltip_text("Choose a GitHub release branch.")
+            self._refresh_branch_row_subtitle()
+        finally:
+            self._updating_branch_dropdown = False
+        self._sync_action_sensitivity()
+
     def _sync_action_sensitivity(self) -> None:
         idle = not self._running
         h = self._version_history
+        cat = self._branch_catalog
+        has_branches = bool(self._branch_choices) and cat is not None
+        self._branch_dropdown.set_sensitive(idle and has_branches and len(self._branch_choices) > 1)
+        selected = self._selected_branch_channel()
+        can_switch_branch = (
+            idle
+            and has_branches
+            and selected is not None
+            and (cat.is_detached or selected.branch != cat.current_branch)
+        )
+        self._switch_branch_btn.set_sensitive(can_switch_branch)
+        if can_switch_branch:
+            self._switch_branch_btn.add_css_class("suggested-action")
+        else:
+            self._switch_branch_btn.remove_css_class("suggested-action")
         can_revert = idle and h is not None and h.can_revert
         self._revert_btn.set_sensitive(can_revert)
         if h is not None and not h.can_revert and h.revert_unavailable_reason:

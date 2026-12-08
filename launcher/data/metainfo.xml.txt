@@ -52,7 +52,7 @@
   <releases>
     <release version="@VERSION@" date="2026-12-08">
       <description>
-        <p>Add repeatable one-commit Revert to Previous Version and Return to Branch controls on the Play &amp; Status home screen, plus automatic setup freshness checks for patched Mesa, vkd3d-proton, core DLLs, Wine prefix, FSR 4, VIctory binary, shaders, and GPU pipelines with one-click Run Needed Steps.</p>
+        <p>Add Release Branch switching (Main, Test, and Unstable automatically once published on GitHub), repeatable one-commit Revert to Previous Version and Return to Branch controls on the Play &amp; Status home screen, plus automatic setup freshness checks for patched Mesa, vkd3d-proton, core DLLs, Wine prefix, FSR 4, VIctory binary, shaders, and GPU pipelines with one-click Run Needed Steps.</p>
       </description>
     </release>
     <release version="0.2.1" date="2026-12-08">

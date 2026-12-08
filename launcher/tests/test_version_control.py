@@ -11,11 +11,19 @@ from victory_launcher import host
 from victory_launcher.core.launcher_config import LauncherConfig
 from victory_launcher.core.updates import UpdateState
 from victory_launcher.core.version_control import (
+    build_branch_catalog,
+    checkout_new_tracking_branch_command,
     detect_changed_setup_steps,
+    fetch_branch_command,
+    ff_merge_remote_branch_command,
     parse_commit_line,
+    parse_ls_remote_heads,
+    resolve_channel_remote,
     return_to_branch_command,
     revert_one_commit_command,
+    set_upstream_command,
     validate_branch_name,
+    validate_remote_name,
 )
 
 
@@ -242,6 +250,144 @@ class VersionControlTests(unittest.TestCase):
             cfg.save(cfg_path)
             loaded = LauncherConfig.load(cfg_path)
             self.assertEqual(loaded.revert_origin_branches, {"/tmp/repo": "main"})
+
+    def test_branch_catalog_curated_channels_and_future_unstable_discovery(self) -> None:
+        sha_main = "1" * 40
+        sha_test = "2" * 40
+        sha_unstable = "3" * 40
+        ls_out = (
+            f"{sha_main}\trefs/heads/main\n"
+            f"{sha_test}\trefs/heads/test\n"
+            f"{'4' * 40}\trefs/heads/fix/some-pr\n"
+        )
+        heads = parse_ls_remote_heads(ls_out)
+        self.assertEqual(heads["main"], sha_main)
+        self.assertEqual(heads["test"], sha_test)
+        self.assertEqual(resolve_channel_remote(["fork", "origin"]), "origin")
+        self.assertEqual(resolve_channel_remote(["fork"]), "fork")
+        self.assertEqual(validate_remote_name("origin"), "origin")
+        with self.assertRaises(ValueError):
+            validate_remote_name("--upload-pack=bad")
+
+        cat_now = build_branch_catalog(
+            remote="origin",
+            current_branch="main",
+            is_detached=False,
+            remote_heads=heads,
+            local_branches=["main"],
+            remote_checked=True,
+        )
+        self.assertEqual([c.branch for c in cat_now.channels], ["main", "test"])
+        self.assertEqual(cat_now.future_channels, ("unstable",))
+        assert cat_now.active_channel is not None
+        self.assertEqual(cat_now.active_channel.title, "Main (Stable)")
+
+        # Once `unstable` is created on GitHub, it appears automatically with zero launcher edits.
+        heads_with_unstable = dict(heads, unstable=sha_unstable)
+        cat_later = build_branch_catalog(
+            remote="origin",
+            current_branch="fix/my-local",
+            is_detached=False,
+            remote_heads=heads_with_unstable,
+            local_branches=["main", "fix/my-local"],
+            remote_checked=True,
+        )
+        self.assertEqual([c.branch for c in cat_later.channels], ["main", "test", "unstable", "fix/my-local"])
+        self.assertEqual(cat_later.future_channels, ())
+        custom = cat_later.channel_for("fix/my-local")
+        assert custom is not None
+        self.assertFalse(custom.is_curated)
+
+    def test_end_to_end_branch_switch_to_test_and_unstable_on_real_git_repo(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote = root / "remote.git"
+            _git(root, "init", "--bare", "-b", "main", str(remote))
+
+            seed = root / "seed"
+            _git(root, "clone", str(remote), str(seed))
+            _git(seed, "config", "user.name", "Maintainer")
+            _git(seed, "config", "user.email", "maint@example.com")
+            (seed / "patches").mkdir()
+            (seed / "patches" / "mesa.patch").write_text("mesa main\n", encoding="utf-8")
+            (seed / "README.md").write_text("main\n", encoding="utf-8")
+            c_main = _commit_all(seed, "chore: main baseline")
+            _git(seed, "push", "-u", "origin", "main")
+
+            # Create `test` branch on origin with a Mesa patch change
+            _git(seed, "checkout", "-b", "test")
+            (seed / "patches" / "mesa.patch").write_text("mesa test v1\n", encoding="utf-8")
+            c_test1 = _commit_all(seed, "fix(radv): test branch fix")
+            _git(seed, "push", "-u", "origin", "test")
+
+            # User clones only default branch (`main`)
+            user = root / "user"
+            _git(root, "clone", "--single-branch", "-b", "main", str(remote), str(user))
+            (user / "run.conf").write_text("VICTORY_FSR=quality\n", encoding="utf-8")
+
+            # Live discovery sees `main` + `test` (and notes `unstable` as future)
+            cat1 = host.query_branch_catalog(user, check_remote=True)
+            self.assertEqual([c.branch for c in cat1.channels], ["main", "test"])
+            self.assertEqual(cat1.future_channels, ("unstable",))
+            test_ch = cat1.channel_for("test")
+            assert test_ch is not None
+            self.assertTrue(test_ch.available_on_remote)
+            self.assertFalse(test_ch.available_locally)
+
+            # Switch user from `main` -> `test`: fetch + ensure refspec + create tracking branch
+            self.assertEqual(host.run_sync(fetch_branch_command(user, "origin", "test")).returncode, 0)
+            host.ensure_remote_branch_refspec(user, "origin", "test")
+            self.assertEqual(
+                host.preview_checkout_impact(user, "refs/remotes/origin/test"),
+                ["mesa"],
+            )
+            self.assertEqual(
+                host.run_sync(checkout_new_tracking_branch_command(user, "origin", "test")).returncode,
+                0,
+            )
+            h_test = host.query_version_history(user)
+            self.assertEqual(h_test.current_branch, "test")
+            assert h_test.head is not None
+            self.assertEqual(h_test.head.sha, c_test1)
+            self.assertEqual((user / "run.conf").read_text(encoding="utf-8"), "VICTORY_FSR=quality\n")
+
+            # Maintainer advances `origin/test` and publishes `origin/unstable`
+            (seed / "README.md").write_text("test v2\n", encoding="utf-8")
+            c_test2 = _commit_all(seed, "docs: test v2")
+            _git(seed, "push", "origin", "test")
+            _git(seed, "checkout", "-b", "unstable")
+            (seed / "README.md").write_text("unstable v1\n", encoding="utf-8")
+            c_unstable = _commit_all(seed, "feat: experimental unstable")
+            _git(seed, "push", "-u", "origin", "unstable")
+
+            # User switches back to `main`, sees `unstable` automatically discovered
+            self.assertEqual(host.run_sync(return_to_branch_command(user, "main")).returncode, 0)
+            cat2 = host.query_branch_catalog(user, check_remote=True)
+            self.assertEqual([c.branch for c in cat2.channels], ["main", "test", "unstable"])
+            self.assertEqual(cat2.future_channels, ())
+
+            # Switching back to existing local `test` fetches and fast-forwards to c_test2
+            self.assertEqual(host.run_sync(fetch_branch_command(user, "origin", "test")).returncode, 0)
+            self.assertEqual(host.run_sync(return_to_branch_command(user, "test")).returncode, 0)
+            self.assertEqual(host.run_sync(set_upstream_command(user, "origin", "test")).returncode, 0)
+            self.assertTrue(host.can_fast_forward_to_ref(user, "refs/remotes/origin/test"))
+            self.assertEqual(host.run_sync(ff_merge_remote_branch_command(user, "origin", "test")).returncode, 0)
+            h_test2 = host.query_version_history(user)
+            assert h_test2.head is not None
+            self.assertEqual(h_test2.head.sha, c_test2)
+            self.assertEqual(c_main != c_test2, True)
+
+            # Switching to newly published `unstable` works identically
+            self.assertEqual(host.run_sync(fetch_branch_command(user, "origin", "unstable")).returncode, 0)
+            host.ensure_remote_branch_refspec(user, "origin", "unstable")
+            self.assertEqual(
+                host.run_sync(checkout_new_tracking_branch_command(user, "origin", "unstable")).returncode,
+                0,
+            )
+            h_unst = host.query_version_history(user)
+            self.assertEqual(h_unst.current_branch, "unstable")
+            assert h_unst.head is not None
+            self.assertEqual(h_unst.head.sha, c_unstable)
 
 
 if __name__ == "__main__":

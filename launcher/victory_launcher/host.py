@@ -42,10 +42,15 @@ from victory_launcher.core.updates import (
     parse_upstream_ref,
 )
 from victory_launcher.core.version_control import (
+    BranchCatalogState,
     CommitInfo,
     VersionHistoryState,
+    add_remote_branch_command,
+    build_branch_catalog,
     detect_changed_setup_steps,
     parse_commit_line,
+    parse_ls_remote_heads,
+    resolve_channel_remote,
 )
 
 log = logging.getLogger(__name__)
@@ -410,6 +415,120 @@ def query_version_history(repo: Path, *, saved_return_branch: str = "") -> Versi
         is_shallow=is_shallow,
         dirty_tracked=not clean,
         dirty_reason="" if clean else reason,
+    )
+
+
+def local_branch_exists(repo: Path, branch: str) -> bool:
+    """Return True if `refs/heads/<branch>` exists locally."""
+    res = run_sync(
+        git_command(repo, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"),
+        timeout=5.0,
+    )
+    return res.returncode == 0
+
+
+def remote_tracking_ref_exists(repo: Path, remote: str, branch: str) -> bool:
+    """Return True if `refs/remotes/<remote>/<branch>` exists locally."""
+    res = run_sync(
+        git_command(repo, "show-ref", "--verify", "--quiet", f"refs/remotes/{remote}/{branch}"),
+        timeout=5.0,
+    )
+    return res.returncode == 0
+
+
+def ensure_remote_branch_refspec(repo: Path, remote: str, branch: str) -> None:
+    """Ensure `<remote>`'s fetch refspec covers `<branch>` (needed on `--single-branch` clones)."""
+    cfg = run_sync(git_command(repo, "config", "--get-all", f"remote.{remote}.fetch"), timeout=5.0)
+    if cfg.returncode == 0:
+        for line in cfg.stdout.splitlines():
+            spec = line.strip()
+            if "refs/heads/*:" in spec or f"refs/heads/{branch}:" in spec:
+                return
+    try:
+        run_sync(add_remote_branch_command(repo, remote, branch), timeout=5.0)
+    except ValueError:
+        return
+
+
+def can_fast_forward_to_ref(repo: Path, target_ref: str) -> bool:
+    """Return True when `HEAD` is a strict ancestor of `target_ref` (safe `--ff-only`)."""
+    head_res = run_sync(git_command(repo, "rev-parse", "HEAD"), timeout=5.0)
+    tgt_res = run_sync(git_command(repo, "rev-parse", target_ref), timeout=5.0)
+    if head_res.returncode != 0 or tgt_res.returncode != 0:
+        return False
+    head_sha = head_res.stdout.strip()
+    tgt_sha = tgt_res.stdout.strip()
+    if not head_sha or not tgt_sha or head_sha == tgt_sha:
+        return False
+    anc = run_sync(
+        git_command(repo, "merge-base", "--is-ancestor", head_sha, tgt_sha),
+        timeout=5.0,
+    )
+    return anc.returncode == 0
+
+
+def query_branch_catalog(
+    repo: Path,
+    *,
+    check_remote: bool = True,
+    cached_remote_heads: dict[str, str] | None = None,
+) -> BranchCatalogState:
+    """Discover curated release channels (`main`, `test`, `unstable`) plus active branch."""
+    head_res = run_sync(git_command(repo, "rev-parse", "--verify", "--quiet", "HEAD"), timeout=5.0)
+    if head_res.returncode != 0:
+        return BranchCatalogState()
+
+    branch_res = run_sync(git_command(repo, "symbolic-ref", "--short", "HEAD"), timeout=5.0)
+    current_branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+    is_detached = not current_branch
+
+    local_res = run_sync(
+        git_command(repo, "for-each-ref", "--format=%(refname:short)", "refs/heads/"),
+        timeout=5.0,
+    )
+    local_branches = (
+        [b.strip() for b in local_res.stdout.splitlines() if b.strip()]
+        if local_res.returncode == 0
+        else []
+    )
+
+    remotes_res = run_sync(git_command(repo, "remote"), timeout=5.0)
+    remotes = (
+        [r.strip() for r in remotes_res.stdout.splitlines() if r.strip()]
+        if remotes_res.returncode == 0
+        else []
+    )
+    remote = resolve_channel_remote(remotes)
+
+    local_remote_refs: list[str] = []
+    if remote:
+        prefix = f"{remote}/"
+        rrefs_res = run_sync(
+            git_command(repo, "for-each-ref", "--format=%(refname:short)", f"refs/remotes/{remote}/"),
+            timeout=5.0,
+        )
+        if rrefs_res.returncode == 0:
+            for line in rrefs_res.stdout.splitlines():
+                ref = line.strip()
+                if ref.startswith(prefix) and ref != f"{prefix}HEAD":
+                    local_remote_refs.append(ref[len(prefix) :])
+
+    remote_heads: dict[str, str] = dict(cached_remote_heads) if cached_remote_heads else {}
+    remote_checked = bool(cached_remote_heads)
+    if check_remote and remote:
+        ls_res = run_sync(git_command(repo, "ls-remote", "--heads", remote), timeout=12.0)
+        if ls_res.returncode == 0:
+            remote_heads = parse_ls_remote_heads(ls_res.stdout)
+            remote_checked = True
+
+    return build_branch_catalog(
+        remote=remote,
+        current_branch=current_branch,
+        is_detached=is_detached,
+        remote_heads=remote_heads,
+        local_branches=local_branches,
+        local_remote_refs=local_remote_refs,
+        remote_checked=remote_checked,
     )
 
 

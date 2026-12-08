@@ -9,7 +9,7 @@ Never modifies `run.conf`, saves, or caches, and always refuses dirty tracked fi
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +17,16 @@ from victory_launcher.core.commands import HostCommand, git_command
 
 _UNIT_SEP = "\x1f"
 _BRANCH_NAME_SAFE_RE = re.compile(r"^[A-Za-z0-9._/@+\-]+$")
+_REMOTE_NAME_SAFE_RE = re.compile(r"^[A-Za-z0-9._\-]+$")
+
+# Curated release channels shown on the Play & Status homescreen when present on the
+# remote or locally. New channels (such as `unstable`) appear automatically once published
+# on GitHub without requiring a launcher update.
+CURATED_CHANNELS: tuple[tuple[str, str, str], ...] = (
+    ("main", "Main (Stable)", "Default stable branch recommended for everyday play."),
+    ("test", "Test", "Pre-release fixes and changes ready for testing before Main."),
+    ("unstable", "Unstable", "Experimental work-in-progress changes; expect rougher edges."),
+)
 
 
 @dataclass(frozen=True)
@@ -130,6 +140,148 @@ def validate_branch_name(branch: str) -> str:
     return cleaned
 
 
+def validate_remote_name(remote: str) -> str:
+    """Validate a git remote name before passing it to `git fetch` or `git merge`."""
+    cleaned = remote.strip()
+    if not cleaned or cleaned.startswith("-") or not _REMOTE_NAME_SAFE_RE.match(cleaned):
+        raise ValueError(f"Invalid remote name: {remote!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class BranchChannel:
+    """One selectable release channel / branch for the homescreen branch switcher."""
+
+    branch: str
+    title: str
+    description: str
+    remote: str = ""
+    available_on_remote: bool = False
+    available_locally: bool = False
+    remote_sha: str = ""
+    is_curated: bool = True
+
+    @property
+    def remote_short(self) -> str:
+        return self.remote_sha[:7] if self.remote_sha else ""
+
+    @property
+    def is_selectable(self) -> bool:
+        return self.available_on_remote or self.available_locally
+
+
+@dataclass(frozen=True)
+class BranchCatalogState:
+    """Discovered release channels (`main`, `test`, `unstable`, plus any active custom branch)."""
+
+    remote: str = ""
+    current_branch: str = ""
+    is_detached: bool = False
+    channels: tuple[BranchChannel, ...] = ()
+    remote_checked: bool = False
+    future_channels: tuple[str, ...] = ()
+
+    def channel_for(self, branch: str) -> BranchChannel | None:
+        for ch in self.channels:
+            if ch.branch == branch:
+                return ch
+        return None
+
+    @property
+    def active_channel(self) -> BranchChannel | None:
+        if self.is_detached or not self.current_branch:
+            return None
+        return self.channel_for(self.current_branch)
+
+
+def parse_ls_remote_heads(output: str) -> dict[str, str]:
+    """Parse `git ls-remote --heads <remote>` into `{branch_name: 40-hex-sha}`."""
+    heads: dict[str, str] = {}
+    prefix = "refs/heads/"
+    for raw_line in output.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) < 2:
+            continue
+        sha, ref = parts[0].lower(), parts[1]
+        if len(sha) != 40 or not all(c in "0123456789abcdef" for c in sha):
+            continue
+        if ref.startswith(prefix):
+            name = ref[len(prefix) :]
+            if name:
+                heads[name] = sha
+    return heads
+
+
+def resolve_channel_remote(remotes: Sequence[str], preferred_remote: str = "") -> str:
+    """Choose the git remote for release channels (prefers `origin`, then `preferred_remote`)."""
+    cleaned = [r.strip() for r in remotes if r.strip()]
+    if "origin" in cleaned:
+        return "origin"
+    if preferred_remote and preferred_remote in cleaned:
+        return preferred_remote
+    return cleaned[0] if cleaned else ""
+
+
+def build_branch_catalog(
+    *,
+    remote: str,
+    current_branch: str,
+    is_detached: bool,
+    remote_heads: Mapping[str, str],
+    local_branches: Sequence[str],
+    local_remote_refs: Sequence[str] = (),
+    remote_checked: bool = False,
+) -> BranchCatalogState:
+    """Build the ordered list of selectable homescreen branches from remote and local refs."""
+    local_set = {b.strip() for b in local_branches if b.strip()}
+    cached_remote_set = {b.strip() for b in local_remote_refs if b.strip()}
+    channels: list[BranchChannel] = []
+    future: list[str] = []
+
+    for branch, title, desc in CURATED_CHANNELS:
+        on_remote = branch in remote_heads or branch in cached_remote_set
+        on_local = branch in local_set
+        if on_remote or on_local or (not is_detached and branch == current_branch):
+            channels.append(
+                BranchChannel(
+                    branch=branch,
+                    title=title,
+                    description=desc,
+                    remote=remote,
+                    available_on_remote=on_remote,
+                    available_locally=on_local,
+                    remote_sha=remote_heads.get(branch, ""),
+                    is_curated=True,
+                )
+            )
+        else:
+            future.append(branch)
+
+    if current_branch and not is_detached and all(c.branch != current_branch for c in channels):
+        on_remote = current_branch in remote_heads or current_branch in cached_remote_set
+        channels.append(
+            BranchChannel(
+                branch=current_branch,
+                title=f"Custom ({current_branch})",
+                description="Custom local branch currently checked out in this repository.",
+                remote=remote,
+                available_on_remote=on_remote,
+                available_locally=True,
+                remote_sha=remote_heads.get(current_branch, ""),
+                is_curated=False,
+            )
+        )
+
+    return BranchCatalogState(
+        remote=remote,
+        current_branch=current_branch,
+        is_detached=is_detached,
+        channels=tuple(channels),
+        remote_checked=remote_checked,
+        future_channels=tuple(future),
+    )
+
+
 def revert_one_commit_command(repo: Path) -> HostCommand:
     """Build `git -C <repo> checkout --detach HEAD~1` (repeatable one-commit rollback)."""
     return git_command(repo, "checkout", "--detach", "HEAD~1")
@@ -139,6 +291,42 @@ def return_to_branch_command(repo: Path, branch: str) -> HostCommand:
     """Build `git -C <repo> checkout <branch>` to return from detached rollback state."""
     safe_branch = validate_branch_name(branch)
     return git_command(repo, "checkout", safe_branch)
+
+
+def fetch_branch_command(repo: Path, remote: str, branch: str) -> HostCommand:
+    """Build `git -C <repo> fetch --progress <remote> refs/heads/<branch>:refs/remotes/<remote>/<branch>`."""
+    safe_remote = validate_remote_name(remote)
+    safe_branch = validate_branch_name(branch)
+    refspec = f"refs/heads/{safe_branch}:refs/remotes/{safe_remote}/{safe_branch}"
+    return git_command(repo, "fetch", "--progress", safe_remote, refspec)
+
+
+def add_remote_branch_command(repo: Path, remote: str, branch: str) -> HostCommand:
+    """Build `git -C <repo> remote set-branches --add <remote> <branch>` for single-branch clones."""
+    safe_remote = validate_remote_name(remote)
+    safe_branch = validate_branch_name(branch)
+    return git_command(repo, "remote", "set-branches", "--add", safe_remote, safe_branch)
+
+
+def checkout_new_tracking_branch_command(repo: Path, remote: str, branch: str) -> HostCommand:
+    """Build `git -C <repo> checkout -b <branch> --track <remote>/<branch>`."""
+    safe_remote = validate_remote_name(remote)
+    safe_branch = validate_branch_name(branch)
+    return git_command(repo, "checkout", "-b", safe_branch, "--track", f"{safe_remote}/{safe_branch}")
+
+
+def set_upstream_command(repo: Path, remote: str, branch: str) -> HostCommand:
+    """Build `git -C <repo> branch --set-upstream-to=<remote>/<branch> <branch>`."""
+    safe_remote = validate_remote_name(remote)
+    safe_branch = validate_branch_name(branch)
+    return git_command(repo, "branch", f"--set-upstream-to={safe_remote}/{safe_branch}", safe_branch)
+
+
+def ff_merge_remote_branch_command(repo: Path, remote: str, branch: str) -> HostCommand:
+    """Build `git -C <repo> merge --ff-only <remote>/<branch>`."""
+    safe_remote = validate_remote_name(remote)
+    safe_branch = validate_branch_name(branch)
+    return git_command(repo, "merge", "--ff-only", f"{safe_remote}/{safe_branch}")
 
 
 _SETUP_VAR_CHANGE_RE = re.compile(r"^[+-]\s*([A-Z0-9_]+)=", re.MULTILINE)

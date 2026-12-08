@@ -38,9 +38,10 @@ flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher
 
 ## Features
 
-1. **Play, Stop, Version Rollback & Setup Checks (`Play & Status`)**
+1. **Play, Stop, Branch Switching, Version Rollback & Setup Checks (`Play & Status`)**
    - Starts the game with `./run.sh play` (with an optional **Run Stale Build** fallback if only `victory.exe` predates `HEAD` and drivers match).
    - Stops running sessions cleanly via `systemctl --user stop um-*.scope` with child termination fallback.
+   - **Release Branch Switcher (`Release Branch`)**: switch directly from the home screen between `Main (Stable)`, `Test` (GitHub `test` branch), and future channels such as `Unstable` (detected automatically from `origin` once published on GitHub). Fetches safely, handles `--single-branch` clones, fast-forwards without clobbering local commits or `run.conf`, and automatically re-runs setup freshness checks afterwards.
    - **Repeatable Version Rollback (`Revert 1 Commit`)**: steps back one commit at a time (`git checkout --detach HEAD~1`) without modifying your branch, `run.conf`, saves, or caches; previews affected setup/build steps before confirming, remembers your origin branch so **Return to `<branch>`** (or **Return & Pull**) brings you right back, and refuses dirty tracked edits.
    - **Automatic Setup & Readiness Check** right on the home screen (on startup, after Refresh, Pull, Revert, or Return): verifies `GAME=`, Windows SDK & core DLLs (`d3dcompiler_47.dll` SHA-256), patched Mesa RADV (`patches/mesa.patch`, Mesa ref, `RADV_BUILD_ID` vs build options), vkd3d-proton (`patches/vkd3d.patch`, prefix DLL sync), AMD FSR 4 & Frame Generation DLL hashes, `victory.exe` freshness (`victory.source`), shader translator revisions, and GPU pipeline cache keys — with one-click **Run Needed Steps** and per-step buttons directly on the home screen.
    - Detects sessions started outside Xmemlauncher (polling `um-*.scope`), provides a one-click **Open Folder** shortcut to the saves & profile directory (`local/data/7952987A/saves/...`), and streams live output or tails `local/run/last.log`.

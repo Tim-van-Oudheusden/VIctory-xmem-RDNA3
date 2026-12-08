@@ -60,10 +60,16 @@ from victory_launcher.core.recommendations import RecommendationPlan, generate_r
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.updates import UpdateState, UpdateStatus
 from victory_launcher.core.version_control import (
+    BranchCatalogState,
+    BranchChannel,
     VersionHistoryState,
+    checkout_new_tracking_branch_command,
+    fetch_branch_command,
+    ff_merge_remote_branch_command,
     format_step_list,
     return_to_branch_command,
     revert_one_commit_command,
+    set_upstream_command,
 )
 from victory_launcher.ui import dialogs
 from victory_launcher.ui.cache_page import CachePage
@@ -122,6 +128,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._hw_plan: RecommendationPlan | None = None
         self._update_status: UpdateStatus | None = None
         self._version_history: VersionHistoryState | None = None
+        self._branch_catalog: BranchCatalogState | None = None
+        self._remote_branch_heads: dict[str, dict[str, str]] = {}
         self._distroboxes: list[str] = []
         self._gamescope_installed: bool | None = None
         self._host_os_text = ""
@@ -168,6 +176,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_open_profile_dir=self.open_profile_dir,
             on_check_updates=self.trigger_update_check,
             on_open_update_dialog=self._open_update_dialog,
+            on_switch_branch=self._prompt_switch_branch,
             on_revert_commit=self._prompt_revert_commit,
             on_return_to_branch=self._prompt_return_to_branch,
             on_open_prepare=lambda: self.select_section("prepare"),
@@ -383,10 +392,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     # --- Refreshing Repository, run.conf, Readiness, and Cache ---
 
     def refresh_all(self, *, completed_step: str = "") -> None:
-        """Reload run.conf (read-only) and scan readiness, version history & cache off the main thread."""
+        """Reload run.conf (read-only) and scan readiness, version history, branches & cache off the main thread."""
         if self._repo is None:
             self._dashboard.update_repo_and_readiness(None, None, None)
             self._dashboard.update_version_history(None)
+            self._dashboard.update_branch_catalog(None)
             self._prepare.update_readiness(None)
             self._cache.update_status(None, None)
             return
@@ -396,6 +406,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._settings.load_document(self._doc)
         self._cache.set_scanning()
         saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
+        cached_heads = dict(self._remote_branch_heads.get(str(repo), {}))
 
         def _worker() -> None:
             expected_id = host.query_expected_source_id(repo)
@@ -404,8 +415,13 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 record_completed_step_stamp(repo, completed_step, cache=cache)
             readiness = inspect_readiness(repo, self._doc, expected_source_id=expected_id, cache=cache)
             history = host.query_version_history(repo, saved_return_branch=saved_branch)
+            catalog = host.query_branch_catalog(
+                repo,
+                check_remote=False,
+                cached_remote_heads=cached_heads or None,
+            )
             scopes = host.query_active_scopes()
-            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, scopes)
+            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, catalog, scopes)
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
 
@@ -416,6 +432,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         cache: CacheReport,
         readiness: ReadinessReport,
         history: VersionHistoryState,
+        catalog: BranchCatalogState,
         scopes: list[str],
     ) -> bool:
         if self._repo != repo:
@@ -424,6 +441,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cache_report = cache
         self._readiness = readiness
         self._version_history = history
+        self._branch_catalog = catalog
         self._external_scopes = scopes
 
         # If the user returned to a named branch (here or from a terminal), clear saved rollback origin.
@@ -433,6 +451,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         self._dashboard.update_repo_and_readiness(repo, self._doc, readiness)
         self._dashboard.update_version_history(history)
+        self._dashboard.update_branch_catalog(catalog)
         self._prepare.update_readiness(readiness)
         if self._doc is not None:
             output, _ = self._doc.effective_value("VICTORY_OUTPUT")
@@ -899,13 +918,28 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         def _worker() -> None:
             status = host.check_repo_updates(repo, saved_return_branch=saved_branch)
-            GLib.idle_add(self._apply_update_status, status, silent_if_ok)
+            catalog = host.query_branch_catalog(repo, check_remote=True)
+            GLib.idle_add(self._apply_update_status, repo, status, catalog, silent_if_ok)
 
         threading.Thread(target=_worker, name="check-updates", daemon=True).start()
 
-    def _apply_update_status(self, status: UpdateStatus, silent_if_ok: bool) -> bool:
+    def _apply_update_status(
+        self,
+        repo: Path,
+        status: UpdateStatus,
+        catalog: BranchCatalogState,
+        silent_if_ok: bool,
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
         self._update_status = status
+        self._branch_catalog = catalog
+        if catalog.remote_checked:
+            self._remote_branch_heads[str(repo)] = {
+                ch.branch: ch.remote_sha for ch in catalog.channels if ch.remote_sha
+            }
         self._dashboard.update_version_status(status)
+        self._dashboard.update_branch_catalog(catalog)
         if status.state is UpdateState.UPDATE_AVAILABLE:
             self.update_banner.set_title(status.message)
             self.update_banner.set_revealed(True)
@@ -914,6 +948,179 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             if not silent_if_ok:
                 self.toast(status.message)
         return GLib.SOURCE_REMOVE
+
+    # --- Release Branch / Channel Switcher ---
+
+    def _prompt_switch_branch(self, branch: str) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        if self._is_anything_running():
+            self.toast("Stop the running game or build task before switching branches.")
+            return
+        repo = self._repo
+        saved_branch = self._cfg.revert_origin_branches.get(str(repo), "")
+
+        def _worker() -> None:
+            clean, reason = host.check_clean_for_pull(repo)
+            history = host.query_version_history(repo, saved_return_branch=saved_branch)
+            catalog = host.query_branch_catalog(repo, check_remote=True)
+            target = catalog.channel_for(branch)
+            predicted: list[str] = []
+            if target is not None:
+                if target.remote and host.remote_tracking_ref_exists(repo, target.remote, target.branch):
+                    predicted = host.preview_checkout_impact(repo, f"refs/remotes/{target.remote}/{target.branch}")
+                elif host.local_branch_exists(repo, target.branch):
+                    predicted = host.preview_checkout_impact(repo, f"refs/heads/{target.branch}")
+            GLib.idle_add(self._present_switch_branch_dialog, repo, clean, reason, history, catalog, branch, predicted)
+
+        threading.Thread(target=_worker, name="check-switch-branch", daemon=True).start()
+
+    def _present_switch_branch_dialog(
+        self,
+        repo: Path,
+        clean: bool,
+        reason: str,
+        history: VersionHistoryState,
+        catalog: BranchCatalogState,
+        branch: str,
+        predicted: list[str],
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+        self._version_history = history
+        self._branch_catalog = catalog
+        if catalog.remote_checked:
+            self._remote_branch_heads[str(repo)] = {
+                ch.branch: ch.remote_sha for ch in catalog.channels if ch.remote_sha
+            }
+        self._dashboard.update_version_history(history)
+        self._dashboard.update_branch_catalog(catalog)
+
+        if not clean:
+            self.toast(reason or "Working tree has modified tracked files.")
+            return GLib.SOURCE_REMOVE
+        target = catalog.channel_for(branch)
+        if target is None:
+            self.toast(f"Branch '{branch}' is not available on this repository.")
+            return GLib.SOURCE_REMOVE
+        if not history.is_detached and history.current_branch == target.branch:
+            self.toast(f"Already on {target.title} ({target.branch}).")
+            return GLib.SOURCE_REMOVE
+
+        dialogs.show_switch_branch_dialog(
+            self,
+            current_label=history.summary_text,
+            target=target,
+            predicted_steps=predicted,
+            will_fetch=bool(target.available_on_remote and target.remote),
+            on_confirm=lambda: self._execute_switch_branch(repo, target),
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _execute_switch_branch(self, repo: Path, target: BranchChannel) -> None:
+        if self._repo != repo:
+            return
+
+        def _finish(code: int, err_detail: str = "") -> None:
+            if code == 0:
+                self._cfg.revert_origin_branches.pop(str(repo), None)
+                self._cfg.save()
+                self._pending_transition_toast = f"Switched to {target.title} ({target.branch})"
+                self.refresh_all()
+                self.trigger_update_check(silent_if_ok=True)
+            else:
+                self.toast(err_detail or f"Switching to {target.branch} exited with code {code} — see log.")
+                self.refresh_all()
+
+        def _maybe_ff_after_checkout() -> None:
+            def _ff_worker() -> None:
+                can_ff = False
+                if target.remote and host.remote_tracking_ref_exists(repo, target.remote, target.branch):
+                    try:
+                        host.run_sync(set_upstream_command(repo, target.remote, target.branch), timeout=5.0)
+                    except ValueError:
+                        pass
+                    can_ff = host.can_fast_forward_to_ref(repo, f"refs/remotes/{target.remote}/{target.branch}")
+                GLib.idle_add(_run_ff_if_needed, can_ff)
+
+            def _run_ff_if_needed(can_ff: bool) -> bool:
+                if not can_ff or not target.remote:
+                    _finish(0)
+                    return GLib.SOURCE_REMOVE
+                try:
+                    ff_cmd = ff_merge_remote_branch_command(repo, target.remote, target.branch)
+                except ValueError as exc:
+                    _finish(1, str(exc))
+                    return GLib.SOURCE_REMOVE
+                self._start_streaming_task(
+                    f"Fast-Forward {target.branch}",
+                    ff_cmd,
+                    on_finished=lambda c: _finish(c, f"git merge --ff-only exited with code {c} — see log."),
+                )
+                return GLib.SOURCE_REMOVE
+
+            threading.Thread(target=_ff_worker, name="branch-ff-check", daemon=True).start()
+
+        def _checkout_after_fetch() -> None:
+            def _prep_worker() -> None:
+                if target.remote:
+                    host.ensure_remote_branch_refspec(repo, target.remote, target.branch)
+                has_local = host.local_branch_exists(repo, target.branch)
+                has_remote = bool(target.remote and host.remote_tracking_ref_exists(repo, target.remote, target.branch))
+                ref = f"refs/remotes/{target.remote}/{target.branch}" if has_remote else f"refs/heads/{target.branch}"
+                predicted = host.preview_checkout_impact(repo, ref)
+                snapshot_stamps_before_checkout(repo, self._readiness, predicted_steps=predicted)
+                GLib.idle_add(_start_checkout, has_local, has_remote)
+
+            def _start_checkout(has_local: bool, has_remote: bool) -> bool:
+                try:
+                    if has_local:
+                        cmd = return_to_branch_command(repo, target.branch)
+                        after = lambda c: _maybe_ff_after_checkout() if c == 0 else _finish(
+                            c, f"git checkout {target.branch} exited with code {c} — see log."
+                        )
+                    elif has_remote and target.remote:
+                        cmd = checkout_new_tracking_branch_command(repo, target.remote, target.branch)
+                        after = lambda c: _finish(
+                            c, f"git checkout -b {target.branch} exited with code {c} — see log."
+                        )
+                    else:
+                        _finish(1, f"Branch '{target.branch}' was not found locally or on {target.remote or 'remote'}.")
+                        return GLib.SOURCE_REMOVE
+                except ValueError as exc:
+                    _finish(1, str(exc))
+                    return GLib.SOURCE_REMOVE
+
+                self._start_streaming_task(
+                    f"Switch to {target.branch}",
+                    cmd,
+                    on_finished=after,
+                )
+                return GLib.SOURCE_REMOVE
+
+            threading.Thread(target=_prep_worker, name="branch-checkout-prep", daemon=True).start()
+
+        if target.available_on_remote and target.remote:
+            try:
+                fetch_cmd = fetch_branch_command(repo, target.remote, target.branch)
+            except ValueError as exc:
+                self.toast(str(exc))
+                return
+
+            def _after_fetch(code: int) -> None:
+                if code == 0:
+                    _checkout_after_fetch()
+                else:
+                    _finish(code, f"Could not fetch {target.remote}/{target.branch} (exit {code}) — see log.")
+
+            self._start_streaming_task(
+                f"Fetch {target.remote}/{target.branch}",
+                fetch_cmd,
+                on_finished=_after_fetch,
+            )
+        else:
+            _checkout_after_fetch()
 
     @Gtk.Template.Callback()
     def on_update_banner_clicked(self, _banner: Adw.Banner) -> None:

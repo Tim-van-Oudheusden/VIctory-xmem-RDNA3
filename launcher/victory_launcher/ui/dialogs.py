@@ -16,7 +16,11 @@ from victory_launcher.core.cache_status import PipelineCacheFolder, format_bytes
 from victory_launcher.core.recommendations import RecommendationPlan
 from victory_launcher.core.settings_catalog import DisplaySetting, lookup_setting
 from victory_launcher.core.updates import UpdateState, UpdateStatus
-from victory_launcher.core.version_control import VersionHistoryState, format_step_list
+from victory_launcher.core.version_control import (
+    BranchChannel,
+    VersionHistoryState,
+    format_step_list,
+)
 from victory_launcher.ui.markup import esc, make_action_row
 from victory_launcher.ui.responsive import ResponsivePage
 
@@ -340,6 +344,61 @@ def show_return_to_branch_dialog(
 
     def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
         if resp == "return":
+            on_confirm()
+
+    dialog.connect("response", _on_resp)
+    dialog.present(parent)
+
+
+def show_switch_branch_dialog(
+    parent: Gtk.Window,
+    *,
+    current_label: str,
+    target: BranchChannel,
+    predicted_steps: list[str],
+    will_fetch: bool,
+    on_confirm: Callable[[], None],
+) -> None:
+    """Confirm switching the repository checkout to another GitHub release branch/channel."""
+    remote_ref = f"{target.remote}/{target.branch}" if target.remote else target.branch
+    sha_note = f" ({target.remote_short})" if target.remote_short else ""
+    lines = [
+        f"Current: {current_label}",
+        f"Target:  {target.title} · {remote_ref}{sha_note}",
+        "",
+        target.description,
+    ]
+    if target.branch in ("test", "unstable"):
+        lines.append("")
+        lines.append(
+            "Testing branches may require rebuilding patched Mesa, VIctory, shaders, or pipelines. "
+            "You can switch back to Main (Stable) anytime from the home screen."
+        )
+    if predicted_steps:
+        lines.append("")
+        lines.append("Setup / build steps touched by this switch:")
+        lines.append(f"• {format_step_list(predicted_steps)}")
+    elif will_fetch:
+        lines.append("")
+        lines.append(
+            f"Xmemlauncher will fetch the latest commits from {remote_ref}, switch safely, and "
+            "automatically check whether any setup, driver, build, or cache steps need to run again."
+        )
+    lines.append("")
+    lines.append("Your run.conf, saves, and caches are never modified.")
+
+    dialog = Adw.AlertDialog(
+        heading=f"Switch to {target.title}?",
+        body="\n".join(lines),
+    )
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("switch", f"Switch to {target.branch}")
+    dialog.set_response_appearance("switch", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("cancel")
+    dialog.set_close_response("cancel")
+
+    def _on_resp(_dlg: Adw.AlertDialog, resp: str) -> None:
+        if resp == "switch":
             on_confirm()
 
     dialog.connect("response", _on_resp)
