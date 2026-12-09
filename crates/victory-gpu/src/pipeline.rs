@@ -177,6 +177,11 @@ pub(crate) struct Translated {
     pub(crate) writes_uav: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether a pixel shader carries any mandatory `1x1` VRS safety flag
+    /// (`FixedPosition`, `oMask`, `SampleCoverage`, sample/pull barycentrics,
+    /// `discard`/`KILL_ENABLE`, UAV stores/atomics, or POPS ordered sections).
+    /// Pure in-memory warm-cache metadata (zero shader-cache key impact).
+    pub(crate) ps_vrs_unsafe: bool,
 }
 
 #[cfg(windows)]
@@ -300,6 +305,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores: false,
         writes_uav: false,
         stores_by_address: false,
+        ps_vrs_unsafe: true,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -349,6 +355,7 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let ps_vrs_unsafe = coverage || ps_vrs_unsafe(&programs);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -369,6 +376,7 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         stores,
         writes_uav,
         stores_by_address,
+        ps_vrs_unsafe,
     })
 }
 
@@ -577,6 +585,40 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             })
     })
+}
+
+/// Whether a pixel shader has any mandatory `1x1` VRS safety condition
+/// (evaluated purely from console stage metadata and GFX10 instructions without
+/// touching `victory-shader` or any shader cache key). Ambiguous/missing PS
+/// defaults conservatively to `true`.
+#[cfg(windows)]
+fn ps_vrs_unsafe(programs: &[victory_shader::NativeProgram]) -> bool {
+    use victory_shader::gfx10::{Fields, decode};
+    use victory_shader::{HwStage, native::StageIo};
+
+    let Some(ps) = programs.iter().find(|p| p.stage == HwStage::Ps) else {
+        return true;
+    };
+    let StageIo::Ps {
+        input_addr,
+        db_shader_control,
+        ..
+    } = &ps.io
+    else {
+        return true;
+    };
+    let writes_uav = stores_any_uav(ps);
+    let Ok(code) = decode(&ps.code) else {
+        return true;
+    };
+    let has_pops = code.iter().any(|i| {
+        i.name() == Some("s_setreg_b32")
+            && matches!(
+                i.fields(ps.wave64),
+                Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == crate::vrs::HW_REG_POPS_PACKER
+            )
+    });
+    crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, has_pops)
 }
 
 #[repr(C)]

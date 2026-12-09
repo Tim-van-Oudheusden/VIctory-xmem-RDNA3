@@ -30,6 +30,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list5: std::sync::OnceLock<Option<ID3D12GraphicsCommandList5>>,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Something is held: barriers, or an indirect execution.
     any: AtomicBool,
@@ -43,6 +44,7 @@ impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         Self {
             list,
+            list5: std::sync::OnceLock::new(),
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
@@ -80,6 +82,15 @@ impl Rec {
     /// The execution held back is dropped, not recorded: the list is reset.
     pub(crate) fn forget(&self) {
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn list5(&self) -> Option<&ID3D12GraphicsCommandList5> {
+        use windows::core::Interface;
+        let list = self.list5.get_or_init(|| self.list.cast().ok()).as_ref()?;
+        if self.any.load(Relaxed) {
+            self.flush();
+        }
+        Some(list)
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
