@@ -2184,13 +2184,14 @@ fn into_bound(
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     let coming = victory_gpu::title_memory_coming(&[(at, len)]);
-    let window = victory_gpu::um::lazy::linear(at, len)
-        .filter(|&window| !victory_gpu::um::window_on_card(window, len));
+    let window = victory_gpu::um::lazy::linear(at, len).and_then(|window| {
+        // Wait for pending moves and hold the final residency before
+        // choosing the direct path. A mixed RAM/VRAM span must bounce.
+        let held = victory_gpu::um::hold_window(window, len);
+        (!victory_gpu::um::window_on_card(window, len)).then_some((window, held))
+    });
     let filled = match window {
-        Some(window) => {
-            // The window's pages held while written: a move of them waits,
-            // and one under way is waited out (read-only meanwhile).
-            let _held = victory_gpu::um::hold_window(window, len);
+        Some((window, _held)) => {
             victory_gpu::um::window_written(window, len);
             fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) })
         }

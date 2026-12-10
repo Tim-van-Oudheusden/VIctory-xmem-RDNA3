@@ -292,9 +292,23 @@ pub(super) fn window_on_card(at: usize, len: usize) -> bool {
     else {
         return false;
     };
-    let first = (at - pool.window) >> pool.grain_shift;
-    let end = (at + len - pool.window).div_ceil(pool.grain).min(pool.chunks);
-    (first..end).all(|c| pool.state[c].load(Ordering::Acquire) == ON_CARD)
+    window_range_on_card(&pool.state, pool.grain, pool.grain_shift, at - pool.window, len)
+}
+
+// The caller holds a window when a stable classification is needed.
+fn window_range_on_card(
+    state: &[AtomicU8],
+    grain: usize,
+    grain_shift: u32,
+    offset: usize,
+    len: usize,
+) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let first = offset >> grain_shift;
+    let end = offset.saturating_add(len).div_ceil(grain).min(state.len());
+    (first..end).any(|c| state[c].load(Ordering::Acquire) == ON_CARD)
 }
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {
@@ -722,6 +736,59 @@ pub(super) fn line() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demand_window_detects_any_card_chunk() {
+        for grain in [64usize << 10, 2usize << 20] {
+            for mask in 0..81usize {
+                let mut n = mask;
+                let values: Vec<u8> = (0..4)
+                    .map(|_| {
+                        let state = [COLD, WANTED, ON_CARD][n % 3];
+                        n /= 3;
+                        state
+                    })
+                    .collect();
+                let state: Vec<AtomicU8> = values.iter().copied().map(AtomicU8::new).collect();
+                let boundaries = [
+                    0,
+                    1,
+                    grain - 1,
+                    grain,
+                    grain + 1,
+                    2 * grain - 1,
+                    2 * grain,
+                    3 * grain,
+                    4 * grain - 1,
+                    4 * grain,
+                ];
+                for &start in &boundaries {
+                    for &end in &boundaries {
+                        if end < start {
+                            continue;
+                        }
+                        let want = (0..4).any(|chunk| {
+                            end > start
+                                && values[chunk] == ON_CARD
+                                && start < (chunk + 1) * grain
+                                && end > chunk * grain
+                        });
+                        assert_eq!(
+                            window_range_on_card(
+                                &state,
+                                grain,
+                                grain.trailing_zeros(),
+                                start,
+                                end - start
+                            ),
+                            want,
+                            "grain={grain} state={values:?} range={start}..{end}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn demand_headroom_keeps_large_cards_unchanged_and_enables_8gb() {
