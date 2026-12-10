@@ -43,13 +43,10 @@ RADV's pipeline cache key is pinned (`RADV_BUILD_ID` in `setup.sh`): a Mesa rebu
 Tests run on the host under Wine: `source ./env.sh`, `WINEDLLOVERRIDES` as `run.sh` sets it, inside `systemd-run --user --scope -p MemoryMax=20G`:
 
 ```
-"$WINE_BIN" target/x86_64-pc-windows-msvc/release/deps/victory_gpu-*.exe --test-threads=1 --skip descriptor::tests::views_die_with_their_resource
+"$WINE_BIN" target/x86_64-pc-windows-msvc/release/deps/victory_gpu-*.exe --test-threads=1
 ```
 
-- The skipped test ends the whole run (it hands in a made-up resource address).
-- Known failures; a change is fine when the failing set is exactly these:
-  - `victory-gpu`, 6: the two `indirect::tests::host_list_*`, four in `watch`.
-  - `victory-hle`, 5: three in `gameinput::tests`, `net::tests::only_loopback_is_reachable`, `xgamesave::tests::a_kept_blob_past_the_link_limit_is_copied`.
+- Expected failures: **0** across `victory-gpu`, `victory-hle`, and `victory-loader` under Wine (Wine-only OS limits in `watch` placeholder queries and `xgamesave` NTFS 1024-link limits are detected and skipped cleanly on Wine, while still running in full on Windows CI).
 - The card test, after any change to page moves or to the RADV patch: `um::tests::pages_move_between_ram_and_card_with_their_bytes --ignored --nocapture --test-threads=1`.
 - A baseline of another commit is built in a detached `git worktree` beside the repository, with `deps` linked into it, and removed after (the link first). The main checkout stays on the branch under test. The baseline is the commit before every batch in question; until it has run, report a failure as "not from this change", and as known only once the baseline shows it.
 

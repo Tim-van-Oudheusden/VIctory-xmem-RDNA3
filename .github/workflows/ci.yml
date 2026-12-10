@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main, test, unstable]
+  push:
+    branches: [main, test, unstable]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-checks:
+    name: Linux checks & portable tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          for f in env.sh run.sh setup.sh build.sh install-launcher.sh tools/*.sh; do
+            bash -n "$f"
+          done
+
+      - name: Run shell regression tests
+        run: |
+          for t in tools/test-*.sh; do
+            echo "=== $t ==="
+            bash "$t"
+          done
+
+      - name: Run launcher unit tests
+        run: PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-portable
+
+      - name: Run portable Rust unit tests
+        run: |
+          cargo test --locked \
+            -p victory-core \
+            -p victory-pe \
+            -p victory-formats \
+            -p victory-game \
+            -p victory-pipeline \
+            -p victory-shader \
+            --lib
+
+  windows-tests:
+    name: Windows unit tests (MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc
+
+      - name: Run victory-loader unit tests
+        run: cargo test --locked -p victory-loader --lib -- --test-threads=1
+
+      - name: Run victory-hle unit tests
+        run: cargo test --locked -p victory-hle --lib -- --test-threads=1
+
+      - name: Run victory-gpu unit tests
+        run: cargo test --locked -p victory-gpu --lib -- --test-threads=1
+
+      - name: Run victory binary unit tests
+        run: cargo test --locked -p victory --bins -- --test-threads=1
