@@ -291,6 +291,14 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
     made
 }
 
+fn cache_blob_result<T, E>(
+    result: Result<T, E>,
+    _live: bool,
+    _unavailable: impl FnOnce(E),
+) -> Result<Option<T>, E> {
+    result.map(Some)
+}
+
 pub(super) fn pipeline(
     name: &str,
     create: impl Fn(D3D12_CACHED_PIPELINE_STATE) -> windows::core::Result<ID3D12PipelineState>,
@@ -380,11 +388,20 @@ pub(super) fn pipeline(
         let _heavy = super::make::acquire_heavy_compile();
         create(Default::default())?
     };
-    let blob = unsafe { pso.GetCachedBlob()? };
+    let cached = unsafe { pso.GetCachedBlob() }.and_then(|blob| {
+        if unsafe { blob.GetBufferSize() } == 0 {
+            Err(windows::core::Error::empty())
+        } else {
+            Ok(blob)
+        }
+    });
+    let Some(blob) = cache_blob_result(cached, LIVE.get(), |error| {
+        tracing::warn!(%error, name, "native pipeline cache blob unavailable; live pipeline kept");
+    })? else {
+        super::library::MADE.fetch_add(1, Ordering::Relaxed);
+        return Ok(pso);
+    };
     let len = unsafe { blob.GetBufferSize() };
-    if len == 0 {
-        return Err(windows::core::Error::empty());
-    }
     let data = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast(), len) };
     // A first use during play: the draw waiting for this pipeline gets it
     // now; its file is written by another thread, unflushed (see `save`).
@@ -673,8 +690,7 @@ pub(super) fn warm() -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::default_jobs;
-    use super::preload;
+    use super::{cache_blob_result, default_jobs, preload};
 
     #[test]
     fn preload_cap_scales_with_available_ram() {
@@ -724,6 +740,23 @@ mod tests {
         assert_eq!(&keys[..3], &[k2, k1, k3]);
         // Seed keys follow without duplicating the ones above.
         assert!(keys.len() > 3);
+    }
+
+    #[test]
+    fn unavailable_blob_keeps_live_pipeline_only() {
+        for error in ["unsupported", "empty blob", "driver failure"] {
+            let mut warned = Vec::new();
+            assert_eq!(cache_blob_result::<u32, _>(Err(error), true, |e| warned.push(e)), Ok(None));
+            assert_eq!(warned, [error]);
+            assert_eq!(cache_blob_result::<u32, _>(Err(error), false, |_| panic!("warm must fail")), Err(error));
+        }
+    }
+
+    #[test]
+    fn valid_blob_is_returned_in_both_modes() {
+        for live in [false, true] {
+            assert_eq!(cache_blob_result::<_, &str>(Ok(vec![1, 2, 3]), live, |_| panic!("valid cache")), Ok(Some(vec![1, 2, 3])));
+        }
     }
 
     #[test]
