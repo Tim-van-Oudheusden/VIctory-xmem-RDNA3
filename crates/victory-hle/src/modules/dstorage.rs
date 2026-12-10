@@ -981,7 +981,9 @@ impl Lanes {
             match command {
                 Command::Read(mut read) => {
                     read.note.submitted(&read.request, early);
-                    read.queued = queue_span(&read.request);
+                    if read.queued.is_none() {
+                        read.queued = queue_span(&read.request);
+                    }
                     lane.reads.push_back((seq, read));
                 }
                 Command::Status(status) => {
@@ -1403,7 +1405,13 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note, queued: None }));
+    // Register virtual-address destinations at enqueue so texture uploads do
+    // not race ahead of unsubmitted DirectStorage reads; physical page lists
+    // are finalized at Submit() and registered there.
+    let queued = (request.options & PAGE_DESTINATION == 0)
+        .then(|| queue_span(&request))
+        .flatten();
+    queue(this, Command::Read(Read { request, note, queued }));
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
