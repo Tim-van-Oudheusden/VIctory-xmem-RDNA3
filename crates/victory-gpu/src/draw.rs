@@ -1649,16 +1649,12 @@ impl State {
     }
 
     fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2])) {
-        if let Some(l5) = list.list.list5() {
-            let comb = [
-                D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
-                D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
-            ];
-            // SAFETY: an open list; comb points to 2 valid D3D12 combiners.
-            unsafe {
-                l5.RSSetShadingRate(D3D12_SHADING_RATE(rate.0 as i32), Some(comb.as_ptr()));
-            }
-        }
+        let comb = [
+            D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
+            D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
+        ];
+        list.list
+            .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), &comb);
     }
 
     fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
