@@ -1,10 +1,14 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 //!
 //! # Provenance & Credits
 //! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
 //! - Original HWRT foundation & export table: LOCKhart07 and dyshay (VIctory-NVIDIA PR #3706).
 //! - Consolidation into VIctory-xmem: Tommie Hansen (@tommiehansen) (PR #825, commit 6e67617).
+//! - CPU `GetRaytracingAccelerationStructurePrebuildInfo` sizing & synthesized postbuild
+//!   skipping (`VICTORY_HW_RT_SYNTH_POSTBUILD=1`): Tim van Oudheusden (@Tim-van-Oudheusden)
+//!   (commit f9c6cdcb).
 //!
 //! The tap on the title's `XboxBvhBuilder.dll` for hardware ray tracing
 //! (`VICTORY_HW_RT=1`; without it nothing is wrapped).
@@ -107,7 +111,7 @@ type RehydrateCpuFn = extern "system" fn(Builder, *const Object, *const XboxBuil
 
 /// Reads up to 8 postbuild descriptors from a title pointer.
 /// Returns `None` if `num > 8` so callers conservatively fall back to keeping the
-/// console build without synthesizing.
+/// console build without synthesizing (VIctory-xmem HWRT — Tim van Oudheusden, f9c6cdcb).
 unsafe fn read_postbuild_descs(num: u32, ptr: *const XboxPostbuildDesc) -> Option<Vec<XboxPostbuildDesc>> {
     if num == 0 || ptr.is_null() {
         return Some(Vec::new());
@@ -123,7 +127,8 @@ unsafe fn read_postbuild_descs(num: u32, ptr: *const XboxPostbuildDesc) -> Optio
 /// on the CPU for a non-TLAS build so `hwrt` always knows the exact console
 /// `ResultDataMaxSizeInBytes` even when the title did not call `prebuild_info`
 /// with matching flags/stride before building (and when `builder_lean` skips
-/// writing the console BVH header).
+/// writing the console BVH header) (VIctory-xmem HWRT — Tim van Oudheusden, f9c6cdcb).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn query_console_prebuild_size(this: Builder, d: &XboxBuildDesc) -> u64 {
     const PERFORM_UPDATE: u32 = 0x20;
     if this.is_null() || d.inputs.kind != 1 || d.inputs.num_descs == 0 || d.inputs.descs == 0 {

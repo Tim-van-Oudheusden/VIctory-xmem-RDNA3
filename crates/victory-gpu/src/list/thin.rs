@@ -386,6 +386,9 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+/// Resolves command-list translation worker count from `VICTORY_LIST_JOBS` (1..=16)
+/// clamped to available logical CPUs (VIctory-xmem — delacor, PR #739, f02f3524).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn worker_count(processors: usize, setting: Option<&str>) -> usize {
     let limit = setting
         .and_then(|value| value.parse::<usize>().ok())

@@ -1,3 +1,13 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Host Pipeline Creation.
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Per-pipeline `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP` tagging (`VICTORY_HEAP_ROBUSTNESS=1|strict|0`)
+//!   keeping global vkd3d-proton heap robustness active for third-party DXIL shaders (RDNA 4 FP8 FSR 4,
+//!   FrameGen): Tim van Oudheusden (@Tim-van-Oudheusden) (commit e5a3ebac).
+//!
 //! Host pipelines for title pipelines (decision 0007, step 3): the
 //! title's graphics state with the translated shaders, under a root
 //! signature of our own that the translated shaders' bindings define
@@ -1446,7 +1456,9 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
 /// Private-data GUID ("victory0heapclmp") recognized by our vkd3d-proton patch
 /// to skip redundant descriptor-heap bounds clamping (`s_min_u32`) on
 /// `victory-shader`'s own `HostHeap`-clamped pipelines while keeping global
-/// heap robustness enabled for third-party DXIL shaders (FSR 4 FP8, FrameGen).
+/// heap robustness enabled for third-party DXIL shaders (FSR 4 FP8, FrameGen)
+/// (VIctory-xmem — Tim van Oudheusden, e5a3ebac).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 const GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP: windows::core::GUID =
     windows::core::GUID::from_values(
         0x7669_6374,

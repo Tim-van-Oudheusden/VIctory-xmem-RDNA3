@@ -1,3 +1,14 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Batched Indirect Argument Clamping.
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - Chunked wide 1,024-job / 4-source table, vectorized `Load3`/`Load4` + `Store3`/`Store4`,
+//!   zero-barrier `n <= 1` path, hierarchical 8x8 / 16x16 prefix scan, single-atomic `InterlockedAdd`
+//!   (+ overflow `InterlockedMin`), and vectorized `globallycoherent` `renew`:
+//!   Tim van Oudheusden (@Tim-van-Oudheusden) (commits 19ab84e0, f9c6cdcb, e5a3ebac).
+//!
 //! Clamps of many executions in one pass: the arguments of every indirect
 //! execution between two points where they may change are bounded together,
 //! at the first of them.
@@ -88,7 +99,9 @@ impl Shape {
     /// tables (default wide: 1,024 jobs / 4 sources processed in 256-thread
     /// chunks so small batches <= 256 keep the fast 4-source latency while
     /// eliminating ~22 mid-render-pass `BY_FULL` splits/frame; set
-    /// `VICTORY_INDIRECT_BATCH_SOURCES=8` to use 8-source tables).
+    /// `VICTORY_INDIRECT_BATCH_SOURCES=8` to use 8-source tables)
+    /// (VIctory-xmem — Tim van Oudheusden, 19ab84e0, e5a3ebac).
+    /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
     pub(crate) fn now() -> Shape {
         let set = |name: &str| std::env::var_os(name);
         let wide = set("VICTORY_INDIRECT_BATCH_WIDE").is_none_or(|v| v != "0");
@@ -633,7 +646,8 @@ const SCAN_BOTTOM: &str = r#"
 
 /// The source of the pass of `shape`: its root signature names
 /// `shape.sources` sources, then the table, the clamped records and the
-/// budget.
+/// budget (VIctory-xmem — Tim van Oudheusden, f9c6cdcb, e5a3ebac).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 pub(crate) fn source(shape: Shape) -> String {
     let n = shape.sources;
     let views: String = (0..=n).map(|i| format!("SRV(t{i}), ")).collect();

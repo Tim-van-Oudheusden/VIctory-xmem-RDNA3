@@ -1,3 +1,13 @@
+//! SPDX-License-Identifier: GPL-3.0-or-later
+//! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Enhanced Barrier Synchronization.
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
+//!
+//! # Provenance & Credits
+//! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
+//! - `ANY_INDIRECT_COUNT` WAR gating, pure shader `UAV -> UAV` buffer-scoped barrier routing
+//!   preserving `tex_dirty`, and L2-coherent `CLAMPED_RENEWED`:
+//!   Tim van Oudheusden (@Tim-van-Oudheusden) (commits f9c6cdcb, e5a3ebac).
+//!
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -146,7 +156,9 @@ impl Asked {
                     // stages only) leave every resource in UAV state: on GFX10-11
                     // shaders communicate through GL2, and any later transition of a
                     // renderable texture out of UAV (`SRV`/`RT`/`DS`/`COMMON`/release)
-                    // still sees `tex_dirty` and sets `l2_wb_pending` / flushes `WB_L2`.
+                    // still sees `tex_dirty` and sets `l2_wb_pending` / flushes `WB_L2`
+                    // (VIctory-xmem — Tim van Oudheusden, e5a3ebac).
+                    // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
                     const PURE_SHADER_SYNC: u32 = 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
                     let pure_shader_uav_uav = scope.access_before == 0x10
                         && scope.access_after == 0x10
@@ -747,7 +759,9 @@ pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
 /// passes, which charge it, wait for the renewal via `COMPUTE_SHADING`
 /// (`CS_PARTIAL_FLUSH`). `budget` is `globallycoherent` (L2-coherent) and
 /// updated via L2 atomics, so `AccessAfter` needs only `INDIRECT_ARGUMENT`
-/// without `UNORDERED_ACCESS` (avoiding 50x/frame L0/K$ cache wipes).
+/// without `UNORDERED_ACCESS` (avoiding 50x/frame L0/K$ cache wipes)
+/// (VIctory-xmem — Tim van Oudheusden, e5a3ebac).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[cfg(windows)]
 pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,

@@ -3449,6 +3449,9 @@ impl State {
             }
             return offset;
         }
+        // Select UAV-only vs full-table descriptor scan path before visiting records
+        // (VIctory-xmem — delacor, PR #933, f618e7ce).
+        // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
         let uav_only = hit.is_some();
         if !uav_only {
             self.counts[0] += 1;

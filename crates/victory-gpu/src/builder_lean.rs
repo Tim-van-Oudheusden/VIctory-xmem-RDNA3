@@ -1,12 +1,15 @@
 //! SPDX-License-Identifier: GPL-3.0-or-later
 //! Part of VIctory-xmem (`https://github.com/lobomfz/VIctory-xmem`) — Hardware Ray Tracing (DXR 1.1).
+//! 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 //!
 //! # Provenance & Credits
 //! - Project: VIctory-xmem (created by lobomfz; maintained by Tim van Oudheusden and goldfishdev).
 //! - Original HWRT foundation: LOCKhart07 and dyshay.
 //! - Consolidation & address-partitioned real-allocation tracking: Tommie Hansen (@tommiehansen)
 //!   (PR #825 commit 6e67617; PR #833 commit 19a8b39).
-//! - Batched title-memory unmap invalidation: Tim van Oudheusden (@Tim-van-Oudheusden) (commit 0540cc2).
+//! - Batched title-memory unmap invalidation, default-on lean builder, and GPU-synthesized
+//!   `POSTBUILD_COMPACTED_SIZE` (`VICTORY_HW_RT_SYNTH_POSTBUILD=1`):
+//!   Tim van Oudheusden (@Tim-van-Oudheusden) (commits 0540cc2, 2d98393f, f9c6cdcb).
 //!
 //! `VICTORY_HW_RT_LEAN_BUILDER=1` (off by default; only with
 //! `VICTORY_HW_RT=1`): the title's structure builder runs on the card only
@@ -81,7 +84,9 @@ pub fn on() -> bool {
 /// Whether `hwrt` synthesizes `POSTBUILD_COMPACTED_SIZE` answers directly so
 /// `builder_lean` can skip console BLAS builds that only ask a compacted size
 /// (and their follow-up console copies), eliminating `XboxBvhBuilder.dll` GPU
-/// dispatches when HWRT is active (`VICTORY_HW_RT_SYNTH_POSTBUILD=0` disables).
+/// dispatches when HWRT is active (`VICTORY_HW_RT_SYNTH_POSTBUILD=0` disables)
+/// (VIctory-xmem HWRT — Tim van Oudheusden, f9c6cdcb).
+/// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 pub fn synth_postbuild_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

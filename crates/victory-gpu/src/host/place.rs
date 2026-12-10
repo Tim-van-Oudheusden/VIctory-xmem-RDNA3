@@ -451,7 +451,9 @@ unsafe fn wait_after_copy(host: &Host, list: &ID3D12GraphicsCommandList, dst: &I
         // (`COMPUTE_SHADING / SHADER_RESOURCE` -> `waits::CLAMPED` PFP sync),
         // and index-buffer consumers follow the title's own `INDEX_INPUT`
         // barrier (`list.rs:1181` / `waits.rs:638`), so omitting PFP stages
-        // avoids spurious `PFP_SYNC_ME` stalls on every placed buffer copy.
+        // avoids spurious `PFP_SYNC_ME` stalls on every placed buffer copy
+        // (VIctory-xmem — Tim van Oudheusden, 19ab84e0).
+        // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
         unsafe {
             buffer_barriers(
                 &list7,

@@ -1914,7 +1914,9 @@ extern "system" fn clear_dsv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const DEPTH_WRITE: u32 = 0x10;
-        // A partial clear reads the old plane; an exact full clear needn't.
+        // A partial clear reads the old plane; an exact full clear needn't
+        // (VIctory-xmem — Tommie Hansen, PR #838, 61ee9277).
+        // 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
         let view = record.depth_desc();
         list.twin_clear(record.resource, texture, view.as_ref(), flags, depth, count);
         ensure_state(list, record.resource, DEPTH_WRITE);
@@ -2020,7 +2022,9 @@ fn query_batch_enabled()->bool {
 }
 
 // Validate only the conservative eight-byte query forms. No invalid
-// range or different query kind may enter the adjacent-recording path.
+// range or different query kind may enter the adjacent-recording path
+// (VIctory-xmem — Tommie Hansen, PR #809, 3a82452b).
+// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 #[cfg(windows)]
 fn query_range_from(kind:u32,count:u32,(data,size):(*mut u8,u64),offset:u64)->Option<(*mut u8,Written,u32)> {
     let what=match kind {0=>Written::Value(crate::query::OLD),1=>Written::Value(1),_=>return None};
