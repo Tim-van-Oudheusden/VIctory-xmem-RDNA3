@@ -52,6 +52,7 @@ pub(super) mod ray_flag {
     pub const CULL_FRONT_FACING_TRIANGLES: u32 = 0x20;
     pub const CULL_OPAQUE: u32 = 0x40;
     pub const CULL_NON_OPAQUE: u32 = 0x80;
+    pub const SKIP_PROCEDURAL_PRIMITIVES: u32 = 0x200;
 }
 
 /// Whether diagnostic lifting logs are enabled (`VICTORY_HW_RT_WHY=1`).
@@ -241,7 +242,7 @@ pub(super) struct MergedQuery {
     pub pred_query: Vec<Option<usize>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum AttrKind {
     InstanceId,
     InstanceContribution,
@@ -257,6 +258,48 @@ pub(super) enum AttrKind {
     /// for shaders that fetch BLAS triangle vertices solely to compute a
     /// geometric normal (e.g. `CS_RaytraceVBuffer_*` screen-space normal test).
     SynthTriVertex(u8),
+}
+
+impl AttrKind {
+    /// Number of 32-bit words produced by this attribute getter.
+    pub(super) fn word_count(self) -> usize {
+        match self {
+            Self::ObjToWorldRow(_) => 4,
+            Self::SynthTriVertex(_) => 3,
+            _ => 1,
+        }
+    }
+
+    /// Whether RADV lowers this committed getter to global VRAM loads from
+    /// `closest.instance_addr` (guarding on `CommittedStatus == 1` skips
+    /// wasted loads on misses).
+    pub(super) fn loads_memory(self) -> bool {
+        matches!(
+            self,
+            Self::InstanceId
+                | Self::InstanceIndex
+                | Self::ObjToWorldRow(_)
+                | Self::SynthTriVertex(1 | 2)
+        )
+    }
+
+    /// Short unique identifier for internal DXIL private variable names.
+    pub(super) fn var_tag(self) -> &'static str {
+        match self {
+            Self::InstanceId => "iid",
+            Self::InstanceContribution => "ic",
+            Self::InstanceIndex => "iidx",
+            Self::GeometryIndexShl8 => "gi",
+            Self::PrimitiveIndex => "pi",
+            Self::ObjToWorldRow(0) => "otw0",
+            Self::ObjToWorldRow(1) => "otw1",
+            Self::ObjToWorldRow(_) => "otw2",
+            Self::ConstU32(_) => "c",
+            Self::SynthTriVertex(0) => "stv0",
+            Self::SynthTriVertex(1) => "stv1",
+            Self::SynthTriVertex(_) => "stv2",
+        }
+    }
 }
 
 /// One lifted BVH traversal loop.
@@ -328,6 +371,11 @@ pub(super) struct Plan {
     pub merged_queries: Vec<MergedQuery>,
     /// Lookup by IR merge block -> indices into `merged_queries`.
     pub merged_by_block: HashMap<usize, Vec<usize>>,
+    /// Distinct non-constant committed `AttrKind`s referenced downstream of
+    /// each query (directly or via `merged_queries`), materialized eagerly in
+    /// that query's `done_blk` so one shared `RayQuery` handle can be reused
+    /// across all queries in the shader.
+    pub eager_attrs: Vec<Vec<AttrKind>>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
     /// Traversal loops found (`bvh64` sites, `bvh32` outer loops and lone
@@ -351,6 +399,19 @@ impl Plan {
     /// (VIctory-xmem HWRT — dakisback2, Leslie-d-a, dyshay, LOCKhart07, Tommie Hansen, PR #825).
     pub(super) fn is_active(&self) -> bool {
         !self.query_list.is_empty()
+    }
+
+    /// Constant `RAY_FLAG_*` bits shared by every lifted query in this shader
+    /// (always includes `SKIP_PROCEDURAL_PRIMITIVES` since all BLASes are
+    /// triangle-only, letting RADV drop the AABB traversal branch and fold
+    /// `break_flag` on opaque queries).
+    pub(super) fn common_ray_flags(&self) -> u32 {
+        let common = self
+            .query_list
+            .iter()
+            .fold(u32::MAX, |acc, q| acc & q.const_ray_flags);
+        let base = if self.query_list.is_empty() { 0 } else { common };
+        base | ray_flag::SKIP_PROCEDURAL_PRIMITIVES
     }
 
     /// The counters of this plan.
@@ -1176,6 +1237,30 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         find_merged_attr_loads(parts, &ir, &surviving_meta, &mut plan, why);
     }
 
+    // Collect distinct committed attributes needed per query (both direct and
+    // cross-query merged loads) so each query materializes them eagerly right
+    // at `done_blk`, ending the `RayQuery` live range immediately.
+    let mut per_query_attrs: Vec<BTreeSet<AttrKind>> = vec![BTreeSet::new(); plan.query_list.len()];
+    for al in plan.attr_loads.values() {
+        if al.candidate || matches!(al.kind, AttrKind::ConstU32(_) | AttrKind::SynthTriVertex(0)) {
+            continue;
+        }
+        match al.source {
+            AttrSource::Single(qidx) => {
+                per_query_attrs[qidx].insert(al.kind);
+            }
+            AttrSource::Merged(midx) => {
+                for &qidx in &plan.merged_queries[midx].queries {
+                    per_query_attrs[qidx].insert(al.kind);
+                }
+            }
+        }
+    }
+    plan.eager_attrs = per_query_attrs
+        .into_iter()
+        .map(|s| s.into_iter().collect())
+        .collect();
+
     // Final cross-query pre-loop cleanup for Template B (`s_load_dword [TLAS+48]` -> 1,
     // plus pre-loop `v_writelane_b32` and `v_mbcnt` shared across multiple lifted queries!).
     for (_hdr, root_load, preloop_regs) in surviving_bvh32 {
@@ -1374,8 +1459,8 @@ fn analyze_bvh64_structure(
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    // Combine constant ray flags (always skip procedural AABBs: all BLASes are triangle-only).
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
@@ -1675,8 +1760,8 @@ fn analyze_bvh32_structure(
         &inst_block_info,
     )?;
 
-    // Combine constant ray flags.
-    let mut const_ray_flags = inst_block_info.cull_flags;
+    // Combine constant ray flags (always skip procedural AABBs: all BLASes are triangle-only).
+    let mut const_ray_flags = inst_block_info.cull_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES;
     if tri_info.callback.is_none() {
         const_ray_flags |= if tri_info.cull_non_opaque {
             ray_flag::CULL_NON_OPAQUE
@@ -7496,10 +7581,15 @@ impl<'a> Lower<'a> {
             }
         }
 
-        // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
-        //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
-        self.rq_handles.insert(qidx, rq);
+        // 2. Reuse a single shared `RayQuery` handle allocated in the entry block
+        //    across all lifted queries in the shader so RADV sees
+        //    `shader->info.ray_queries == 1` (16-entry hardware LDS BVH stack and
+        //    one merged traversal state instead of N simultaneous 8-entry stacks),
+        //    and obtain the TLAS SRV handle.
+        let common_flags = self.rq.common_ray_flags();
+        let rq = *self
+            .rq_shared_handle
+            .get_or_insert_with(|| self.s.allocate_ray_query(self.s.entry, common_flags));
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
             TlasSource::Heap { const_off, dynamic } => {
@@ -7603,9 +7693,21 @@ impl<'a> Lower<'a> {
         let trace_c = self.cur;
 
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
+        //    Per-query constant flags not already in `common_flags` are passed
+        //    in `ray_flags`, where dxil-spirv constant-folds `static | dyn`.
+        let extra_const_flags =
+            (q.const_ray_flags | ray_flag::SKIP_PROCEDURAL_PRIMITIVES) & !common_flags;
         let dyn_flags = match q.dyn_ray_flags {
-            Some(df) => self.i32_of(df).map_err(fail)?,
-            None => self.s.m.i32(0),
+            Some(df) => {
+                let v = self.i32_of(df).map_err(fail)?;
+                if extra_const_flags != 0 {
+                    let k = self.s.m.i32(extra_const_flags);
+                    self.s.m.bin(trace_c, Bin::Or, v, k)
+                } else {
+                    v
+                }
+            }
+            None => self.s.m.i32(extra_const_flags),
         };
         self.s.ray_query_trace_inline(
             trace_c,
@@ -7634,20 +7736,14 @@ impl<'a> Lower<'a> {
         let has_more = self.s.ray_query_proceed(proceed_hdr, rq);
 
         if let Some(cb) = &q.callback {
-            let cb_check = self.s.m.new_block();
             let cb_body = self.s.m.new_block();
             let cb_latch = self.s.m.new_block();
+            // `RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES` guarantees `Proceed()` only
+            // yields non-opaque triangle candidates (`CandidateType == 0`), so
+            // branch straight into `cb_body` without a redundant type check.
             self.s
                 .m
-                .terminate(proceed_hdr, Term::CondBr(has_more, cb_check, done_blk));
-
-            // Guard: only run triangle candidate callback if `CandidateType(rq) == 0` (non-opaque triangle).
-            let ctype = self.s.ray_query_state_i32(cb_check, rq, rq_op::CANDIDATE_TYPE);
-            let k0 = self.s.m.i32(0);
-            let is_tri = self.s.m.cmp(cb_check, pred::EQ, ctype, k0);
-            self.s
-                .m
-                .terminate(cb_check, Term::CondBr(is_tri, cb_body, cb_latch));
+                .terminate(proceed_hdr, Term::CondBr(has_more, cb_body, done_blk));
 
             // Inside `cb_body`: bind candidate inputs, committed-so-far inputs,
             // accumulator PHIs, and prebound pre-callback lane bits!
@@ -7906,36 +8002,16 @@ impl<'a> Lower<'a> {
                     self.s.ray_query_abort(do_commit, rq);
                 }
                 self.s.m.terminate(do_commit, Term::Br(cb_latch));
-                // Merge accumulator values at `cb_latch` from `cb_check` (non-tri), `cb_end_dxil`, `do_commit`.
-                for ((acc_phi, &init), &next_v) in
-                    acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
-                {
-                    let latch_phi = self.s.m.phi(cb_latch, i32t);
-                    self.s.m.set_phi(
-                        latch_phi,
-                        vec![
-                            (*acc_phi, cb_check),
-                            (next_v, cb_end_dxil),
-                            (next_v, do_commit),
-                        ],
-                    );
-                    self.s
-                        .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
-                }
             } else {
                 self.s.m.terminate(cb_end_dxil, Term::Br(cb_latch));
-                for ((acc_phi, &init), &next_v) in
-                    acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
-                {
-                    let latch_phi = self.s.m.phi(cb_latch, i32t);
-                    self.s
-                        .m
-                        .set_phi(latch_phi, vec![(*acc_phi, cb_check), (next_v, cb_end_dxil)]);
-                    self.s
-                        .m
-                        .set_phi(*acc_phi, vec![(init, trace_c), (latch_phi, cb_latch)]);
-                }
+            }
+            // `cb_end_dxil` strictly dominates `cb_latch`, so `next_v` feeds `acc_phi` directly.
+            for ((acc_phi, &init), &next_v) in
+                acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
+            {
+                self.s
+                    .m
+                    .set_phi(*acc_phi, vec![(init, trace_c), (next_v, cb_latch)]);
             }
             self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
         } else {
@@ -7945,9 +8021,12 @@ impl<'a> Lower<'a> {
                 .terminate(proceed_hdr, Term::CondBr(has_more, proceed_hdr, done_blk));
         }
 
-        // 6. Materialize all live-out committed values in `done_blk`!
+        // 6. Materialize all live-out committed values and eager committed
+        //    attributes in `done_blk` so the shared `RayQuery` handle is dead
+        //    the instant traversal finishes!
         self.cur = done_blk;
         let mut cached_t: Option<V> = None;
+        let mut cached_hit: Option<V> = None;
         let mut cached_sent: Option<V> = None;
         let mut cached_u: Option<V> = None;
         let mut cached_v: Option<V> = None;
@@ -7961,11 +8040,13 @@ impl<'a> Lower<'a> {
                     self.as_int(f)
                 }),
                 LiveOutKind::CommittedHitSentinel => *cached_sent.get_or_insert_with(|| {
-                    let st_i = self
-                        .s
-                        .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
-                    let k1 = self.s.m.i32(1);
-                    let hit = self.s.m.cmp(done_blk, pred::EQ, st_i, k1);
+                    let hit = *cached_hit.get_or_insert_with(|| {
+                        let st_i = self
+                            .s
+                            .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+                        let k1 = self.s.m.i32(1);
+                        self.s.m.cmp(done_blk, pred::EQ, st_i, k1)
+                    });
                     let k8 = self.s.m.i32(8);
                     self.s.m.select(done_blk, hit, k8, zero)
                 }),
@@ -8003,9 +8084,68 @@ impl<'a> Lower<'a> {
             rq_live_vals.push(v);
         }
 
-        // If `active_guard` wrapped the query, merge `done_blk` with `entry_blk` in `merge_blk`!
+        // Eagerly materialize committed attributes into private scalar globals
+        // (promoted by NIR `nir_lower_vars_to_ssa` into pure SSA registers/PHIs).
+        // Register-resident attrs are stored directly; VRAM-loading attrs are
+        // guarded by `CommittedStatus == 1` so misses issue zero memory loads.
+        let eager_kinds = self.rq.eager_attrs[qidx].clone();
+        let mut mem_kinds = Vec::new();
+        for kind in eager_kinds {
+            if kind.loads_memory() {
+                mem_kinds.push(kind);
+            } else {
+                let words = self.emit_rq_attr_words(rq, false, kind);
+                for (comp, w) in words.into_iter().enumerate() {
+                    let var = self.rq_attr_var(qidx, kind, comp);
+                    self.s.m.store(done_blk, var, w);
+                }
+            }
+        }
+        if !mem_kinds.is_empty() {
+            let is_hit = *cached_hit.get_or_insert_with(|| {
+                let st_i = self
+                    .s
+                    .ray_query_state_i32(done_blk, rq, rq_op::COMMITTED_STATUS);
+                let k1 = self.s.m.i32(1);
+                self.s.m.cmp(done_blk, pred::EQ, st_i, k1)
+            });
+            let attr_hit_blk = self.s.m.new_block();
+            let attr_done_blk = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(done_blk, Term::CondBr(is_hit, attr_hit_blk, attr_done_blk));
+
+            self.cur = attr_hit_blk;
+            let mut hit_words = Vec::with_capacity(mem_kinds.len());
+            for kind in mem_kinds {
+                let words = self.emit_rq_attr_words(rq, false, kind);
+                hit_words.push((kind, words));
+            }
+            let attr_hit_end = self.cur;
+            self.s.m.terminate(attr_hit_end, Term::Br(attr_done_blk));
+
+            self.cur = attr_done_blk;
+            // Emit all PHIs at the top of `attr_done_blk` before any stores.
+            let mut to_store = Vec::new();
+            for (kind, words) in hit_words {
+                for (comp, hw) in words.into_iter().enumerate() {
+                    let phi = self.s.m.phi(attr_done_blk, i32t);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(hw, attr_hit_end), (zero, done_blk)]);
+                    to_store.push((kind, comp, phi));
+                }
+            }
+            for (kind, comp, val) in to_store {
+                let var = self.rq_attr_var(qidx, kind, comp);
+                self.s.m.store(attr_done_blk, var, val);
+            }
+        }
+        let done_tail_blk = self.cur;
+
+        // If `active_guard` wrapped the query, merge `done_tail_blk` with `entry_blk` in `merge_blk`!
         let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
-            self.s.m.terminate(done_blk, Term::Br(merge_blk));
+            self.s.m.terminate(done_tail_blk, Term::Br(merge_blk));
             self.cur = merge_blk;
             for ((&(val, kind, init_phi), &rq_v), &init_v) in
                 q.live_outs.iter().zip(&rq_live_vals).zip(&live_inits)
@@ -8018,7 +8158,7 @@ impl<'a> Lower<'a> {
                     let phi = self.s.m.phi(merge_blk, i32t);
                     self.s
                         .m
-                        .set_phi(phi, vec![(rq_v, done_blk), (init_v, entry_blk)]);
+                        .set_phi(phi, vec![(rq_v, done_tail_blk), (init_v, entry_blk)]);
                     phi
                 };
                 self.vals.insert(val, Val::I32(merged));
@@ -8028,7 +8168,7 @@ impl<'a> Lower<'a> {
             for (&(val, _, _), &rq_v) in q.live_outs.iter().zip(&rq_live_vals) {
                 self.vals.insert(val, Val::I32(rq_v));
             }
-            done_blk
+            done_tail_blk
         };
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
@@ -8194,14 +8334,24 @@ impl<'a> Lower<'a> {
             _ => {}
         }
 
+        if al.candidate {
+            let rq = self
+                .rq_shared_handle
+                .ok_or("RayQuery handle not yet allocated for candidate attribute load")?;
+            let words = self.emit_rq_attr_words(rq, true, al.kind);
+            for (comp, w) in words.into_iter().enumerate() {
+                self.write(inst, Reg::V(reg + comp as u8), w, guard);
+            }
+            return Ok(());
+        }
+
+        let word_count = al.kind.word_count();
         match al.source {
             AttrSource::Single(qidx) => {
-                let rq = *self
-                    .rq_handles
-                    .get(&qidx)
-                    .ok_or("RayQuery handle not yet allocated for attribute load")?;
-                let words = self.emit_rq_attr_words(rq, al.candidate, al.kind);
-                for (comp, w) in words.into_iter().enumerate() {
+                let c = self.cur;
+                for comp in 0..word_count {
+                    let var = self.rq_attr_var(qidx, al.kind, comp);
+                    let w = self.s.m.load(c, var);
                     self.write(inst, Reg::V(reg + comp as u8), w, guard);
                 }
             }
@@ -8215,83 +8365,51 @@ impl<'a> Lower<'a> {
                     .pred_query
                     .iter()
                     .any(|x| x.is_none());
-                let word_count = match al.kind {
-                    AttrKind::ObjToWorldRow(_) => 4,
-                    AttrKind::SynthTriVertex(_) => 3,
-                    _ => 1,
-                };
                 let zero = self.s.m.i32(0);
-                let join_blk = self.s.m.new_block();
-                let mut incoming: Vec<Vec<(V, usize)>> = vec![Vec::new(); word_count];
-
-                // Guard the query-handle dispatch so inactive lanes never call
-                // `Committed*()` on a `RayQuery` handle that wasn't traced.
-                if let Some(g) = guard {
-                    let pre_blk = self.cur;
-                    let dispatch_blk = self.s.m.new_block();
-                    self.s
-                        .m
-                        .terminate(pre_blk, Term::CondBr(g, dispatch_blk, join_blk));
-                    for inc in &mut incoming {
-                        inc.push((zero, pre_blk));
-                    }
-                    self.cur = dispatch_blk;
-                }
-
-                for (pos, &qidx) in queries.iter().enumerate() {
-                    let rq = *self
-                        .rq_handles
-                        .get(&qidx)
-                        .ok_or("RayQuery handle not yet allocated for merged attribute load")?;
-                    let is_last = pos + 1 == queries.len() && !has_none;
-                    if is_last {
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
-                        let end_blk = self.cur;
-                        self.s.m.terminate(end_blk, Term::Br(join_blk));
-                        for (c, w) in words.into_iter().enumerate() {
-                            incoming[c].push((w, end_blk));
-                        }
-                    } else {
-                        let cur_blk = self.cur;
-                        let hit_blk = self.s.m.new_block();
-                        let next_blk = self.s.m.new_block();
+                let c = self.cur;
+                let iter_end = if has_none {
+                    queries.len()
+                } else {
+                    queries.len().saturating_sub(1)
+                };
+                let eqs: Vec<(usize, V)> = queries[..iter_end]
+                    .iter()
+                    .map(|&qidx| {
                         let tag = self.s.m.i32(qidx as u32);
-                        let eq = self.s.m.cmp(cur_blk, pred::EQ, sel_phi, tag);
-                        self.s
-                            .m
-                            .terminate(cur_blk, Term::CondBr(eq, hit_blk, next_blk));
-                        self.cur = hit_blk;
-                        let words = self.emit_rq_attr_words(rq, false, al.kind);
-                        let end_blk = self.cur;
-                        self.s.m.terminate(end_blk, Term::Br(join_blk));
-                        for (c, w) in words.into_iter().enumerate() {
-                            incoming[c].push((w, end_blk));
-                        }
-                        self.cur = next_blk;
+                        (qidx, self.s.m.cmp(c, pred::EQ, sel_phi, tag))
+                    })
+                    .collect();
+                // Branchless select over SSA-promoted eager attribute vars:
+                // zero live RayQuery handles past `done_blk`, zero CFG splits.
+                for comp in 0..word_count {
+                    let mut val = if has_none {
+                        zero
+                    } else {
+                        let last_q = *queries.last().unwrap();
+                        let var = self.rq_attr_var(last_q, al.kind, comp);
+                        self.s.m.load(c, var)
+                    };
+                    for &(qidx, eq) in eqs.iter().rev() {
+                        let var = self.rq_attr_var(qidx, al.kind, comp);
+                        let qv = self.s.m.load(c, var);
+                        val = self.s.m.select(c, eq, qv, val);
                     }
-                }
-                if has_none {
-                    let end_blk = self.cur;
-                    self.s.m.terminate(end_blk, Term::Br(join_blk));
-                    for inc in &mut incoming {
-                        inc.push((zero, end_blk));
-                    }
-                }
-
-                self.cur = join_blk;
-                // Emit ALL PHIs at the top of `join_blk` before any `select` from `self.write`.
-                let mut phis = Vec::with_capacity(word_count);
-                for inc in incoming {
-                    let phi = self.s.m.phi(join_blk, self.s.t.i32);
-                    self.s.m.set_phi(phi, inc);
-                    phis.push(phi);
-                }
-                for (comp, phi) in phis.into_iter().enumerate() {
-                    self.write(inst, Reg::V(reg + comp as u8), phi, guard);
+                    self.write(inst, Reg::V(reg + comp as u8), val, guard);
                 }
             }
         }
         Ok(())
+    }
+
+    fn rq_attr_var(&mut self, qidx: usize, kind: AttrKind, comp: usize) -> V {
+        if let Some(&v) = self.rq_attr_vars.get(&(qidx, kind, comp)) {
+            return v;
+        }
+        let zero = self.s.m.i32(0);
+        let name = format!("rq.q{qidx}.{}.{comp}", kind.var_tag());
+        let v = self.s.m.variable(&name, zero);
+        self.rq_attr_vars.insert((qidx, kind, comp), v);
+        v
     }
 }
 

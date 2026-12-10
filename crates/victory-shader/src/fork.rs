@@ -89,4 +89,11 @@
 //! 15: Clamp `record_slot` (incl. typed-buffer integer twins) and
 //! `record_carried` chunk handles against `VIEW_LIMIT` / `RECORD_TWINS - 1` so
 //! out-of-range or unaligned `RECORDS_SELF` loads cannot escape `HostHeap`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 15;
+//! 16: HWRT ray-query lifting optimizations: `SKIP_PROCEDURAL_PRIMITIVES` on
+//! triangle-only lifted queries (eliminating `CandidateType` branch and
+//! `cb_check`), single shared `allocateRayQuery` handle per shader (restoring
+//! 16-entry hardware BVH LDS stacks on multi-query shaders and collapsing LDS
+//! stacks to 2 KiB), eager committed-attribute materialization guarded by
+//! `CommittedStatus == 1` into private SSA-promotable vars, and exact
+//! zero-barrier Wave32 lowering for lifted HWRT shaders on RDNA 3.
+pub const FORK_TRANSLATOR_REVISION: u32 = 16;

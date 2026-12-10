@@ -972,8 +972,10 @@ struct Lower<'a> {
     sick_marks: HashMap<u8, V>,
     /// The lifted ray queries (`VICTORY_HW_RT=1`, [`rayquery`]); empty otherwise.
     rq: rayquery::Plan,
-    /// `RayQuery` handle per lifted query.
-    rq_handles: HashMap<usize, V>,
+    /// Single shared `RayQuery` handle reused across all lifted queries in the shader.
+    rq_shared_handle: Option<V>,
+    /// Eagerly materialized committed `RayQuery` attribute slots (`(qidx, kind, comp)` -> internal global `i32`).
+    rq_attr_vars: HashMap<(usize, rayquery::AttrKind, usize), V>,
     /// Selector join per merged query ([`rayquery::MergedQuery`]).
     rq_merge_phis: HashMap<usize, V>,
     /// `(tlas_root_slot, table_root_slot, table_dword)` of the lifted queries.
@@ -2816,7 +2818,7 @@ impl<'a> Lower<'a> {
             // lane-constant masks), nor when LDS may be shared within the console wave without
             // barriers (a group over 32 threads with LDS): those still need 64-lane waves.
             if wave == 64
-                && host_max_wave() == 32
+                && (host_max_wave() == 32 || rq_ref.is_active())
                 && (console_lanes || one_wave && s.lds_dwords > 0)
             {
                 let crosses = insts().any(|i| {
@@ -2830,7 +2832,7 @@ impl<'a> Lower<'a> {
                     || !x.st.wide.is_empty();
                 if !crosses && (s.lds_dwords == 0 || group <= 32) {
                     wave = 32;
-                } else {
+                } else if host_max_wave() == 32 {
                     // (Groups of several console waves too: each console wave is two host
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
@@ -3136,7 +3138,8 @@ impl<'a> Lower<'a> {
             sick_marks: HashMap::new(),
             tlas_srvs: rq.tlas_bindings.clone(),
             rq,
-            rq_handles: HashMap::new(),
+            rq_shared_handle: None,
+            rq_attr_vars: HashMap::new(),
             rq_merge_phis: HashMap::new(),
         }
     }
