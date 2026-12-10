@@ -2363,12 +2363,14 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
             access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
         }
         if !rt_ds_global {
-            // Native D3D12 rejects RT/DS access flags in a global barrier;
-            // COMMON (0) flushes/invalidates all accesses for the given sync scopes.
+            // Native D3D12 rejects RT/DS access flags in a global barrier and
+            // requires SYNC_ALL with ACCESS_COMMON to cover RT/DS scopes.
             if jb.before_draws {
+                sync_before = D3D12_BARRIER_SYNC_ALL.0;
                 access_before = D3D12_BARRIER_ACCESS_COMMON.0;
             }
             if jb.after_draws && (jb.before_draws || jb.before_rb_copies) {
+                sync_after = D3D12_BARRIER_SYNC_ALL.0;
                 access_after = D3D12_BARRIER_ACCESS_COMMON.0;
             }
         }
