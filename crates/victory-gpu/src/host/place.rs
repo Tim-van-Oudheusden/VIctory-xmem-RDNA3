@@ -447,21 +447,21 @@ unsafe fn wait_after_copy(host: &Host, list: &ID3D12GraphicsCommandList, dst: &I
         && crate::waits::precise()
         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
     {
+        // Indirect arguments always pass through our compute clamp shader
+        // (`COMPUTE_SHADING / SHADER_RESOURCE` -> `waits::CLAMPED` PFP sync),
+        // and index-buffer consumers follow the title's own `INDEX_INPUT`
+        // barrier (`list.rs:1181` / `waits.rs:638`), so omitting PFP stages
+        // avoids spurious `PFP_SYNC_ME` stalls on every placed buffer copy.
         unsafe {
             buffer_barriers(
                 &list7,
                 D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_SYNC_ALL_SHADING
-                    | D3D12_BARRIER_SYNC_INDEX_INPUT
-                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
-                    | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_COPY_DEST,
                 D3D12_BARRIER_ACCESS_VERTEX_BUFFER
                     | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
-                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
                     | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                     | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
                     | D3D12_BARRIER_ACCESS_COPY_SOURCE
                     | D3D12_BARRIER_ACCESS_COPY_DEST,
                 dst,
@@ -541,21 +541,18 @@ unsafe fn wait_after_compute_copy(
         && crate::waits::precise()
         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
     {
+        // Omit `EXECUTE_INDIRECT` / `INDEX_INPUT` here (see `wait_after_copy`)
+        // to avoid ~30-35 bogus `PFP_SYNC_ME` stalls/frame on placed copies.
         unsafe {
             buffer_barriers(
                 &list7,
                 D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                D3D12_BARRIER_SYNC_ALL_SHADING
-                    | D3D12_BARRIER_SYNC_INDEX_INPUT
-                    | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
-                    | D3D12_BARRIER_SYNC_COPY,
+                D3D12_BARRIER_SYNC_ALL_SHADING | D3D12_BARRIER_SYNC_COPY,
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
                 D3D12_BARRIER_ACCESS_VERTEX_BUFFER
                     | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER
-                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER
                     | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
                     | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
-                    | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT
                     | D3D12_BARRIER_ACCESS_COPY_SOURCE
                     | D3D12_BARRIER_ACCESS_COPY_DEST,
                 dst,

@@ -1,3 +1,102 @@
+diff --git a/libs/vkd3d/acceleration_structure.c b/libs/vkd3d/acceleration_structure.c
+index 8894a6e..27f4aa3 100644
+--- a/libs/vkd3d/acceleration_structure.c
++++ b/libs/vkd3d/acceleration_structure.c
+@@ -474,25 +474,74 @@ static void vkd3d_acceleration_structure_begin_query_barrier(struct d3d12_comman
+     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+ }
+ 
+-static void vkd3d_acceleration_structure_end_query_barrier(struct d3d12_command_list *list)
++static void vkd3d_acceleration_structure_end_query_barrier(struct d3d12_command_list *list,
++        const struct vk_acceleration_structure_postbuild_info *infos, size_t count)
+ {
+-    /* We resolve the query in TRANSFER, but DXR expects UNORDERED_ACCESS. */
++    /* We resolve the query in TRANSFER, but DXR expects UNORDERED_ACCESS.
++     * Scope to destination VkBuffers when possible so RADV does not treat a
++     * global TRANSFER_WRITE memory barrier as a renderable CB/DB + L2 flush. */
+     const struct vkd3d_vk_device_procs *vk_procs = &list->device->vk_procs;
++    VkBufferMemoryBarrier2 buf_barriers[16];
+     VkDependencyInfo dep_info;
+     VkMemoryBarrier2 barrier;
++    size_t i, j, buf_count = 0;
++    bool use_buffers = count > 0;
+ 
+-    memset(&barrier, 0, sizeof(barrier));
+-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+-    barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+-    barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+-
+-    /* If there is a future UAV barrier, make sure it picks up transient sync from COPY stage. */
+-    barrier.dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags);
++    for (i = 0; i < count && use_buffers; i++)
++    {
++        const struct vkd3d_unique_resource *resource =
++                vkd3d_va_map_deref(&list->device->memory_allocator.va_map, infos[i].desc.DestBuffer);
++        if (!resource || resource->vk_buffer == VK_NULL_HANDLE)
++        {
++            use_buffers = false;
++            break;
++        }
++        for (j = 0; j < buf_count; j++)
++        {
++            if (buf_barriers[j].buffer == resource->vk_buffer)
++                break;
++        }
++        if (j == buf_count)
++        {
++            if (buf_count >= ARRAY_SIZE(buf_barriers))
++            {
++                use_buffers = false;
++                break;
++            }
++            memset(&buf_barriers[buf_count], 0, sizeof(buf_barriers[buf_count]));
++            buf_barriers[buf_count].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
++            buf_barriers[buf_count].srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++            buf_barriers[buf_count].srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++            buf_barriers[buf_count].dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags);
++            buf_barriers[buf_count].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            buf_barriers[buf_count].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++            buf_barriers[buf_count].buffer = resource->vk_buffer;
++            buf_barriers[buf_count].offset = 0;
++            buf_barriers[buf_count].size = VK_WHOLE_SIZE;
++            buf_count++;
++        }
++    }
+ 
+     memset(&dep_info, 0, sizeof(dep_info));
+     dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+-    dep_info.memoryBarrierCount = 1;
+-    dep_info.pMemoryBarriers = &barrier;
++    if (use_buffers && buf_count > 0)
++    {
++        dep_info.bufferMemoryBarrierCount = buf_count;
++        dep_info.pBufferMemoryBarriers = buf_barriers;
++    }
++    else
++    {
++        memset(&barrier, 0, sizeof(barrier));
++        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++        barrier.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
++        barrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
++
++        /* If there is a future UAV barrier, make sure it picks up transient sync from COPY stage. */
++        barrier.dstStageMask = vk_queue_shader_stages(list->device, list->vk_queue_flags);
++
++        dep_info.memoryBarrierCount = 1;
++        dep_info.pMemoryBarriers = &barrier;
++    }
+ 
+     VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
+ }
+@@ -686,7 +735,7 @@ void vkd3d_acceleration_structure_flush_postbuild_batch(struct d3d12_command_lis
+                     list, &info->desc, info->rtas_vk, info->rtas_va, info->rtas_kind);
+         }
+     }
+-    vkd3d_acceleration_structure_end_query_barrier(list);
++    vkd3d_acceleration_structure_end_query_barrier(list, infos, count);
+ }
+ 
+ static bool convert_copy_mode(
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
 index 2fa163c..f3ac3c7 100644
 --- a/libs/vkd3d/command.c
