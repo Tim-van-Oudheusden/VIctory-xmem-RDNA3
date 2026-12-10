@@ -1631,6 +1631,8 @@ pub(crate) struct HostList {
     had_indexed: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any indirect execution since reset.
     had_indirect: std::sync::atomic::AtomicBool,
+    /// Whether this list recorded any host HWRT acceleration-structure build or copy since reset.
+    had_hwrt_build: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
     title_kind: std::sync::atomic::AtomicU8,
     /// Bitmasks of `VsharpRing` segments (8 segments) referenced by this list's
@@ -2198,9 +2200,11 @@ struct JointBefore {
     before_draws: bool,
     before_rb_copies: bool,
     before_buf_copies: bool,
+    before_hwrt_build: bool,
     after_draws: bool,
     after_copies: bool,
     after_indexed: bool,
+    after_hwrt_build: bool,
 }
 
 impl JointBefore {
@@ -2209,9 +2213,11 @@ impl JointBefore {
         before_draws: true,
         before_rb_copies: true,
         before_buf_copies: true,
+        before_hwrt_build: true,
         after_draws: true,
         after_copies: true,
         after_indexed: true,
+        after_hwrt_build: true,
     };
 
     fn between(before: &[&HostList], after: &[&HostList]) -> Self {
@@ -2220,14 +2226,17 @@ impl JointBefore {
                 before_draws: true,
                 before_rb_copies: true,
                 before_buf_copies: true,
+                before_hwrt_build: true,
                 after_draws: true,
                 after_copies: true,
                 after_indexed: true,
+                after_hwrt_build: true,
             };
         }
         let before_draws = before.iter().any(|l| l.had_draws());
         let before_rb_copies = before.iter().any(|l| l.had_rb_copies());
         let before_buf_copies = !before_rb_copies && before.iter().any(|l| l.had_copies());
+        let before_hwrt_build = before.iter().any(|l| l.had_hwrt_build());
         let after_draws = after.iter().any(|l| l.had_draws() || l.has_twins());
         let after_copies = after.iter().any(|l| l.had_copies() || l.has_prelude_copies());
         // Indirect argument buffers are read by our compute clamp shaders
@@ -2236,13 +2245,16 @@ impl JointBefore {
         // index buffers; joints only need `INDEX_INPUT` PFP sync when a
         // subsequent list actually binds/reads an index buffer.
         let after_indexed = after.iter().any(|l| l.had_indexed());
+        let after_hwrt_build = after.iter().any(|l| l.had_hwrt_build());
         Self {
             before_draws,
             before_rb_copies,
             before_buf_copies,
+            before_hwrt_build,
             after_draws,
             after_copies,
             after_indexed,
+            after_hwrt_build,
         }
     }
 }
@@ -2299,7 +2311,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         let rt_ds_global = global_rt_ds_access_supported(host);
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
-        if crate::hwrt::rt_active() {
+        if crate::hwrt::rt_active() && jb.before_hwrt_build {
             sync_before |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
             access_before |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
@@ -2327,9 +2339,17 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
             | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
             | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0;
         if crate::hwrt::rt_active() {
-            sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
-            access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+            if jb.after_hwrt_build {
+                sync_after |= D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
+                access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0;
+            } else if jb.before_hwrt_build {
+                // Subsequent lifted RayQuery dispatches read freshly built
+                // BLAS/TLAS structures via COMPUTE/ALL_SHADING without
+                // triggering BUILD_RTAS's front-end `PFP_SYNC_ME` stall.
+                access_after |= D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0;
+            }
         }
         if jb.after_draws {
             access_after |= D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0;
@@ -4901,6 +4921,7 @@ impl Host {
                 had_draws: std::sync::atomic::AtomicBool::new(false),
                 had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
+                had_hwrt_build: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 uav_ring_segs: std::sync::atomic::AtomicU8::new(0),
                 uav_ring_unsub: std::sync::atomic::AtomicU8::new(0),
@@ -6156,6 +6177,7 @@ impl HostList {
         self.had_draws.store(false, Ordering::Relaxed);
         self.had_indexed.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
+        self.had_hwrt_build.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
         *self.indirect_run() = None;
@@ -6397,6 +6419,16 @@ impl HostList {
     #[allow(dead_code)]
     pub(crate) fn had_indirect(&self) -> bool {
         self.had_indirect.load(Ordering::Relaxed)
+    }
+
+    /// Notes that this list recorded a host HWRT acceleration-structure build or copy.
+    pub(crate) fn mark_hwrt_build(&self) {
+        self.had_hwrt_build.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether this list recorded any host HWRT acceleration-structure build or copy since reset.
+    pub(crate) fn had_hwrt_build(&self) -> bool {
+        self.had_hwrt_build.load(Ordering::Relaxed)
     }
 
     /// Something changed in this list that bringing a draw's textures and

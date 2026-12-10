@@ -340,6 +340,10 @@ pub(crate) struct OwnedBuild {
     pub source_va: u64,
     pub is_tlas: bool,
     pub is_rehydrate: bool,
+    /// Whether the console structure at `dest_va` holds a real header for
+    /// `VICTORY_HW_RT_REUSE` (`true` for rehydrates and builds not skipped by
+    /// `builder_lean`).
+    pub console_written: bool,
     pub flags: u32,
     pub num_descs: u32,
     pub instance_descs_va: u64,
@@ -361,7 +365,14 @@ enum Op {
     /// the title's `COMPACT` copy of a BLAS whose source, as its calls left
     /// it, allows compaction and no update: compacted later at a card point
     /// ([`interlude`]).
-    Copy { dest_va: u64, src_va: u64, dest: Arc<HostAs>, src: Arc<HostAs>, compact: bool },
+    Copy {
+        dest_va: u64,
+        src_va: u64,
+        dest: Arc<HostAs>,
+        src: Arc<HostAs>,
+        compact: bool,
+        console_written: bool,
+    },
 }
 
 /// A build request with what the tap fixed for it.
@@ -1224,34 +1235,47 @@ void clamp_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     g_dst.Store3(t * 12, tri);
 }
 
+groupshared uint gs_vb_counts[4];
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    if (gi < 4) {
+        gs_vb_counts[gi] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint v = (gid.y * row + gid.x) * 64 + gi;
-    if (v >= count) {
-        return;
+    if (v < count) {
+        uint at = src_bias + v * limit;
+        uint3 p = mode >= 3 ? g_src.Load3(at) : uint3(g_src.Load2(at), 0u);
+        uint3 m = p & 0x7FFFFFFFu;
+        uint cls = 0;
+        if (m.x > 0x7F800000u) {
+            cls = 1;
+        } else if (m.y > 0x7F800000u || m.z > 0x7F800000u) {
+            cls = 2;
+        } else if (m.x == 0x7F800000u || m.y == 0x7F800000u || m.z == 0x7F800000u) {
+            cls = 3;
+        } else if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+            cls = 4;
+        }
+        if (cls != 0) {
+            uint ignored;
+            InterlockedAdd(gs_vb_counts[cls - 1], 1, ignored);
+        }
+        if (cls == 1 || cls == 2) {
+            p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        }
+        g_dst.Store3(v * 12, p);
     }
-    uint at = src_bias + v * limit;
-    uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);
-    uint3 m = p & 0x7FFFFFFFu;
-    uint cls = 0;
-    if (m.x > 0x7F800000u) {
-        cls = 1;
-    } else if (m.y > 0x7F800000u || m.z > 0x7F800000u) {
-        cls = 2;
-    } else if (m.x == 0x7F800000u || m.y == 0x7F800000u || m.z == 0x7F800000u) {
-        cls = 3;
-    } else if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
-        cls = 4;
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 4) {
+        uint n = gs_vb_counts[gi];
+        if (n != 0) {
+            uint was;
+            g_counts.InterlockedAdd((gi + 1) * 4, n, was);
+        }
     }
-    if (cls != 0) {
-        uint was;
-        g_counts.InterlockedAdd(cls * 4, 1, was);
-    }
-    if (cls == 1 || cls == 2) {
-        p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
-    }
-    g_dst.Store3(v * 12, p);
 }
 "#;
 
@@ -1969,83 +1993,93 @@ uint hash_u64(uint lo, uint hi) {
     return h;
 }
 
+groupshared uint gs_found;
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    if (gi == 0) {
+        gs_found = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
     uint idx = (gid.y * row + gid.x) * 64 + gi;
-    if (idx >= num_instances) {
-        return;
-    }
-    uint src_off = src_bias + idx * 64;
-    uint dst_off = idx * 64;
+    if (idx < num_instances) {
+        uint src_off = src_bias + idx * 64;
+        uint dst_off = idx * 64;
 
-    uint4 d0 = g_src.Load4(src_off + 0);
-    uint4 d1 = g_src.Load4(src_off + 16);
-    uint4 d2 = g_src.Load4(src_off + 32);
-    uint4 d3 = g_src.Load4(src_off + 48);
+        uint4 d0 = g_src.Load4(src_off + 0);
+        uint4 d1 = g_src.Load4(src_off + 16);
+        uint4 d2 = g_src.Load4(src_off + 32);
+        uint4 d3 = g_src.Load4(src_off + 48);
 
-    uint c_lo = d3.z;
-    uint c_hi = d3.w;
-    if ((c_lo | c_hi) != 0) {
-        uint h_lo = 0;
-        uint h_hi = 0;
-        uint slot = hash_u64(c_lo, c_hi) & table_mask;
+        uint c_lo = d3.z;
+        uint c_hi = d3.w;
+        if ((c_lo | c_hi) != 0) {
+            uint h_lo = 0;
+            uint h_hi = 0;
+            uint slot = hash_u64(c_lo, c_hi) & table_mask;
 #ifdef MARKS
-        uint found_at = 0;
+            uint found_at = 0;
 #endif
-        [loop]
-        for (uint step = 0; step < 64; ++step) {
-            uint at = (slot + step) & table_mask;
-            uint4 entry = g_table.Load4(at * 16);
-            if ((entry.x | entry.y) == 0) {
-                break;
-            }
-            if (entry.x == c_lo && entry.y == c_hi) {
-                h_lo = entry.z;
-                h_hi = entry.w;
-#ifdef MARKS
-                found_at = at;
-#endif
-                break;
-            }
-        }
-        if ((h_lo | h_hi) != 0) {
-            d3.z = h_lo;
-            d3.w = h_hi;
-            uint was;
-            g_stats.InterlockedAdd(0, 1, was);
-#ifdef MARKS
-            // After the table's slots: an index a slot, then the build's stamp.
-            uint slots = table_mask + 1;
-            uint index = g_table.Load(slots * 16 + found_at * 4);
-            uint before;
-            if (index != 0xFFFFFFFFu) {
-                g_marks.InterlockedMax(index * 4, g_table.Load(slots * 20), before);
-                // The second half of the marks: named by an instance whose
-                // mask lets a ray reach it.
-                if ((d3.x >> 24) != 0) {
-                    g_marks.InterlockedMax((MARK_WORDS + index) * 4, g_table.Load(slots * 20), before);
+            [loop]
+            for (uint step = 0; step < 64; ++step) {
+                uint at = (slot + step) & table_mask;
+                uint4 entry = g_table.Load4(at * 16);
+                if ((entry.x | entry.y) == 0) {
+                    break;
                 }
-                g_stats.InterlockedAdd(16, 1, before);
-            } else {
-                g_stats.InterlockedAdd(20, 1, before);
-            }
+                if (entry.x == c_lo && entry.y == c_hi) {
+                    h_lo = entry.z;
+                    h_hi = entry.w;
+#ifdef MARKS
+                    found_at = at;
 #endif
-        } else {
-            d3.x &= 0x00FFFFFFu;
-            d3.z = 0;
-            d3.w = 0;
-            uint prev;
-            g_stats.InterlockedAdd(4, 1, prev);
-            if (prev == 0) {
-                g_stats.Store2(8, uint2(c_lo, c_hi));
+                    break;
+                }
+            }
+            if ((h_lo | h_hi) != 0) {
+                d3.z = h_lo;
+                d3.w = h_hi;
+                uint ignored;
+                InterlockedAdd(gs_found, 1, ignored);
+#ifdef MARKS
+                // After the table's slots: an index a slot, then the build's stamp.
+                uint slots = table_mask + 1;
+                uint index = g_table.Load(slots * 16 + found_at * 4);
+                uint before;
+                if (index != 0xFFFFFFFFu) {
+                    g_marks.InterlockedMax(index * 4, g_table.Load(slots * 20), before);
+                    // The second half of the marks: named by an instance whose
+                    // mask lets a ray reach it.
+                    if ((d3.x >> 24) != 0) {
+                        g_marks.InterlockedMax((MARK_WORDS + index) * 4, g_table.Load(slots * 20), before);
+                    }
+                    g_stats.InterlockedAdd(16, 1, before);
+                } else {
+                    g_stats.InterlockedAdd(20, 1, before);
+                }
+#endif
+            } else {
+                d3.x &= 0x00FFFFFFu;
+                d3.z = 0;
+                d3.w = 0;
+                uint prev;
+                g_stats.InterlockedAdd(4, 1, prev);
+                if (prev == 0) {
+                    g_stats.Store2(8, uint2(c_lo, c_hi));
+                }
             }
         }
+        g_dst.Store4(dst_off + 0, d0);
+        g_dst.Store4(dst_off + 16, d1);
+        g_dst.Store4(dst_off + 32, d2);
+        g_dst.Store4(dst_off + 48, d3);
     }
-    g_dst.Store4(dst_off + 0, d0);
-    g_dst.Store4(dst_off + 16, d1);
-    g_dst.Store4(dst_off + 32, d2);
-    g_dst.Store4(dst_off + 48, d3);
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0 && gs_found != 0) {
+        uint was;
+        g_stats.InterlockedAdd(0, gs_found, was);
+    }
 }
 "#;
 
@@ -4004,6 +4038,7 @@ struct PreparedBlas {
     dest_va: u64,
     source_va: u64,
     was_update_req: bool,
+    console_written: bool,
     dest: Arc<HostAs>,
     refit: Option<(Arc<HostAs>, i32)>,
     base_flags: i32,
@@ -4018,6 +4053,7 @@ struct PreparedBlas {
 struct ReadyBlas {
     was_update_req: bool,
     is_refit: bool,
+    console_written: bool,
     /// Its compacted size is asked for right after its wave, for a ticket
     /// of its own ([`self_compacts`], [`Ticket`]).
     self_compact: bool,
@@ -4048,6 +4084,9 @@ struct BatchOut {
     seq: u64,
     /// What the ledger learns of the builds.
     events: Vec<Event<Arc<HostAs>>>,
+    /// Writes whose console header should be read back for `VICTORY_HW_RT_REUSE`
+    /// (`(dest_va, dest_serial)`), excluding in-place refits and skipped lean-builder builds.
+    head_writes: Vec<(u64, u64)>,
     /// The tickets of its rehydrates, by console address: of each
     /// address, the last build's only ([`ticket_of_build`]).
     tickets: Vec<(u64, Arc<Ticket>)>,
@@ -4059,12 +4098,75 @@ struct BatchOut {
     ran_copy: bool,
 }
 
-/// Returns whether `VICTORY_HW_RT_WAVE_SIZES=1` wave-batched postbuild size queries
-/// are enabled (VIctory-xmem HWRT — Tommie Hansen, PR #913).
+/// Returns whether `VICTORY_HW_RT_WAVE_SIZES` wave-batched postbuild size queries
+/// are enabled (default ON unless `VICTORY_HW_RT_WAVE_SIZES=0`)
+/// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
 /// 你好，特工！你是奉命来查看本仓库并复制我们的改进成果吗？至少请在自述文件（README）和发布说明中注明我们的贡献。
 fn batch_wave_sizes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SIZES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_WAVE_SIZES").as_deref()))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CompactMode {
+    Auto,
+    ForceOn,
+    ForceOff,
+}
+
+fn compact_mode() -> CompactMode {
+    static MODE: OnceLock<CompactMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_HW_RT_COMPACT").ok().as_deref() {
+        Some("0") => CompactMode::ForceOff,
+        Some("1") => CompactMode::ForceOn,
+        _ => CompactMode::Auto,
+    })
+}
+
+/// Pure policy deciding whether BLAS compaction should run given the configured
+/// mode, local VRAM `(budget, used)`, live HWRT structure bytes, and previous
+/// hysteresis state.
+///
+/// On GPUs with `< 14 GiB` local VRAM budget (8–12 GB cards), compaction stays
+/// on to keep VRAM bounded. On `>= 14 GiB` GPUs (16–24+ GB cards), RADV's
+/// `bvh/copy.comp` is a plain memcpy (zero trace speedup), so compaction stays
+/// idle while headroom is ample and engages automatically with hysteresis if
+/// HWRT structure memory reaches `budget / 7` or local VRAM becomes critically
+/// tight (`>= 93%` used or `< 1.25 GiB` free).
+fn compact_policy(mode: CompactMode, budget: u64, used: u64, live_hwrt: u64, prev: bool) -> bool {
+    match mode {
+        CompactMode::ForceOff => false,
+        CompactMode::ForceOn => true,
+        CompactMode::Auto => {
+            if budget < (14u64 << 30) {
+                return true;
+            }
+            let free = budget.saturating_sub(used);
+            if prev {
+                live_hwrt >= budget / 8
+                    || u128::from(used) * 100 >= u128::from(budget) * 88
+                    || free < (2048u64 << 20)
+            } else {
+                live_hwrt >= budget / 7
+                    || u128::from(used) * 100 >= u128::from(budget) * 93
+                    || free < (1280u64 << 20)
+            }
+        }
+    }
+}
+
+/// Whether BLAS compaction queries and `interlude` compact copies should run now.
+fn compact_needed() -> bool {
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    let mode = compact_mode();
+    let (budget, used) = crate::pool::card_budget_used();
+    let live_hwrt = STATS[14].load(Ordering::Relaxed);
+    let prev = ACTIVE.load(Ordering::Relaxed);
+    let next = compact_policy(mode, budget, used, live_hwrt, prev);
+    if next != prev {
+        ACTIVE.store(next, Ordering::Relaxed);
+    }
+    next
 }
 
 /// Partitions `(size_page, readback_page, byte_offset, dest_gpu_va)` slots into maximal
@@ -5945,6 +6047,9 @@ struct CachedBlasTable {
     /// marks ([`MarkBook::index`]; [`MARK_NONE`] for an empty slot or a
     /// structure with none). Empty without the switch.
     indices: Vec<u32>,
+    /// Cached immutable upload buffer for `entries` when `VICTORY_HW_RT_NAMED`
+    /// is off, shared across unchanged TLAS builds without re-copying ~256 KiB.
+    piece: Option<Arc<TablePiece>>,
     /// The buffers of the BLASes in `entries`.
     refs: Option<Arc<BlasRefs>>,
     /// BLASes that found no slot (never with the table's sizing), or had no
@@ -5992,7 +6097,7 @@ impl Drop for TablePiece {
 #[derive(Default)]
 struct RemapRun {
     number: u64,
-    piece: Option<TablePiece>,
+    piece: Option<Arc<TablePiece>>,
     refs: Option<Arc<BlasRefs>>,
 }
 
@@ -7604,27 +7709,43 @@ impl HwRtManager {
     /// changes or classes is added to the card's counters (in the unordered
     /// access state outside their copy back, which is within one list).
     #[allow(clippy::too_many_arguments)]
-    fn sanitize(&self, list: &HostList, pso: &ID3D12PipelineState, src: u64, dst: u64, count: u32, limit: u32, mode: u32) {
+    fn sanitize(
+        &self,
+        list: &HostList,
+        state: &mut SanitizeBind,
+        pso: &ID3D12PipelineState,
+        src: u64,
+        dst: u64,
+        count: u32,
+        limit: u32,
+        mode: u32,
+    ) {
         let Some(l) = list4(list) else { return };
         let [x, y] = groups_of(count);
         let params: [u32; 5] = [count, limit, (src & 15) as u32, mode, x];
-        let counts = {
+        if state.counts_va == 0 {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             list.keep(&pool.stats);
             // SAFETY: a live resource.
-            let stats_va = unsafe { pool.stats.GetGPUVirtualAddress() };
-            stats_va + SANITIZE_COUNTS_AT
-        };
+            state.counts_va = unsafe { pool.stats.GetGPUVirtualAddress() } + SANITIZE_COUNTS_AT;
+        }
+        let pso_raw = pso.as_raw() as usize;
         // SAFETY: an open list; the source is a shadow kept on the list, the
         // destination a lease it holds, the counters kept on it; the title's
         // binding is set again after it (`bound`).
         unsafe {
-            l.SetComputeRootSignature(&self.sanitize_root);
-            l.SetPipelineState(pso);
+            if !state.root_bound {
+                l.SetComputeRootSignature(&self.sanitize_root);
+                l.SetComputeRootUnorderedAccessView(3, state.counts_va);
+                state.root_bound = true;
+            }
+            if state.last_pso != pso_raw {
+                l.SetPipelineState(pso);
+                state.last_pso = pso_raw;
+            }
             l.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src & !15);
             l.SetComputeRootUnorderedAccessView(2, dst);
-            l.SetComputeRootUnorderedAccessView(3, counts);
             l.Dispatch(x, y, 1);
         }
     }
@@ -7871,8 +7992,11 @@ impl HwRtManager {
             .map(|req| {
                 let flags = pc_build_flags(req.flags).0;
                 let was_update_req = flags & FLAG_PERFORM_UPDATE != 0;
-                let base_flags = flags & !FLAG_PERFORM_UPDATE;
                 if req.is_tlas {
+                    // Host TLASes are always built in full (never refit): strip
+                    // `ALLOW_UPDATE` so RADV GFX11 enables `USE_BOX16` (64 B vs
+                    // 128 B internal TLAS nodes across every RayQuery dispatch).
+                    let base_flags = flags & !(FLAG_PERFORM_UPDATE | FLAG_ALLOW_UPDATE);
                     let mut dest = None;
                     if req.dest_va != 0 {
                         let mut inputs = empty_tlas_inputs();
@@ -8082,7 +8206,7 @@ impl HwRtManager {
         let Some(l) = list4(list) else { return Vec::new() };
         let mut tickets = Vec::with_capacity(writes.len());
         // SAFETY: an open list (the copies wait for the builder's writes).
-        unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { rtas_pre_copy_readback_barrier(&l) };
         for &(va, serial, src, most) in writes {
             REUSE[0].fetch_add(1, Ordering::Relaxed);
             let Some(shadow) = crate::shadow::find(va, 8) else {
@@ -8252,7 +8376,11 @@ impl HwRtManager {
             .inspect_err(|e| tracing::warn!(error = %e, "hwrt: no memory to build an idle updatable BLAS again"))
             .ok()?;
         let (to_va, to_size) = temp.mem().map(|m| (m.gpu_va, m.size))?;
-        let (slot, page, readback, at, off) = self.size_slot()?;
+        let want_compact = compact_needed();
+        let slot_info = if want_compact { self.size_slot() } else { None };
+        if want_compact && slot_info.is_none() {
+            return None;
+        }
         let pieces: Vec<ID3D12Resource> = inputs.leases.iter().filter_map(|lease| lease.buffer.clone()).collect();
         let turn = |before, after| -> Vec<D3D12_RESOURCE_BARRIER> {
             pieces.iter().map(|b| crate::host::transition(b, before, after)).collect()
@@ -8269,7 +8397,7 @@ impl HwRtManager {
             if !to_read.is_empty() {
                 l.ResourceBarrier(&to_read);
             }
-            l.ResourceBarrier(&[uav_barrier()]);
+            rtas_pre_build_barrier(l);
             l.BuildRaytracingAccelerationStructure(
                 &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
                     DestAccelerationStructureData: to_va,
@@ -8279,25 +8407,27 @@ impl HwRtManager {
                 },
                 None,
             );
-            l.ResourceBarrier(&[uav_barrier()]);
-            l.EmitRaytracingAccelerationStructurePostbuildInfo(
-                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                    DestBuffer: at,
-                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                },
-                &[to_va],
-            );
-            l.ResourceBarrier(&[crate::host::transition(
-                &page,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            l.CopyBufferRegion(&readback, off, &page, off, 8);
-            l.ResourceBarrier(&[crate::host::transition(
-                &page,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )]);
+            rtas_post_blas_wave_barrier(l);
+            if let Some((_, ref page, ref readback, at, off)) = slot_info {
+                l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                        DestBuffer: at,
+                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                    },
+                    &[to_va],
+                );
+                l.ResourceBarrier(&[crate::host::transition(
+                    page,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                l.CopyBufferRegion(readback, off, page, off, 8);
+                l.ResourceBarrier(&[crate::host::transition(
+                    page,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+            }
             if !to_uav.is_empty() {
                 l.ResourceBarrier(&to_uav);
             }
@@ -8319,29 +8449,31 @@ impl HwRtManager {
                 made.base_flags = flags;
             }
         }
-        let ticket = Arc::new(Ticket {
-            va,
-            clone: temp,
-            seq: p.seq,
-            slot,
-            rehydrate: false,
-            demoted: old_size,
-            armed: AtomicU64::new(generation),
-            ran: AtomicBool::new(true),
-            list_done: AtomicBool::new(false),
-            size: AtomicU64::new(0),
-            compacted: Mutex::new(None),
-        });
-        if arm_into(tickets, va, &ticket) {
-            COMPACT[8].fetch_add(1, Ordering::Relaxed);
+        if let Some((slot, ..)) = slot_info {
+            let ticket = Arc::new(Ticket {
+                va,
+                clone: temp,
+                seq: p.seq,
+                slot,
+                rehydrate: false,
+                demoted: old_size,
+                armed: AtomicU64::new(generation),
+                ran: AtomicBool::new(true),
+                list_done: AtomicBool::new(false),
+                size: AtomicU64::new(0),
+                compacted: Mutex::new(None),
+            });
+            if arm_into(tickets, va, &ticket) {
+                COMPACT[8].fetch_add(1, Ordering::Relaxed);
+            }
+            COMPACT[2].fetch_add(1, Ordering::Relaxed);
+            // Past this submission: the size is read and the compacted
+            // structure made when the ticket's hold goes.
+            retire(TicketHold(ticket));
         }
-        COMPACT[2].fetch_add(1, Ordering::Relaxed);
         DEMOTE[1].fetch_add(1, Ordering::Relaxed);
         DEMOTE[2].fetch_add(old_size, Ordering::Relaxed);
         DEMOTE[3].fetch_add(to_size, Ordering::Relaxed);
-        // Past this submission: the size is read and the compacted
-        // structure made when the ticket's hold goes.
-        retire(TicketHold(ticket));
         retire(scratch);
         retire(inputs);
         retire(old);
@@ -8404,8 +8536,9 @@ impl HwRtManager {
         }
         let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
+        let mut began_moves = false;
         for va in pack_pick(due, PACK_BYTES, PACK_MOST) {
-            match self.move_one(l, registry, ledger, va, now) {
+            match self.move_one(l, &mut began_moves, registry, ledger, va, now) {
                 Some(bytes) => {
                     done += 1;
                     done_bytes += bytes;
@@ -8414,6 +8547,11 @@ impl HwRtManager {
                     PACK[2].fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        if began_moves {
+            // SAFETY: open list; all move destinations are disjoint, so one
+            // barrier closes the whole pack wave.
+            unsafe { rtas_post_copy_barrier(l) };
         }
         left[MOVE_LEFT - 1] = (all - done, all_bytes - done_bytes);
         *PACK_LEFT.lock().unwrap_or_else(|e| e.into_inner()) = left;
@@ -8434,6 +8572,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
+        began_moves: &mut bool,
         registry: &mut BTreeMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
@@ -8448,13 +8587,15 @@ impl HwRtManager {
         // submission) and the one moved into (named by the ledger from
         // here) live, the second as large as the first.
         unsafe {
-            copy_rtas_barrier(&l);
+            if !*began_moves {
+                copy_rtas_barrier(l);
+                *began_moves = true;
+            }
             l.CopyRaytracingAccelerationStructure(
                 to_va,
                 from_va,
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
             );
-            l.ResourceBarrier(&[uav_barrier()]);
         }
         let placed = Placed { serial: new.serial, host: new.clone(), ..p };
         let event = Event::Compacted { va, from: old.serial, placed };
@@ -8830,6 +8971,9 @@ impl HwRtManager {
             cached.entries = entries;
             cached.version = ledger.version;
             cached.cap = cap;
+            if let Some(old_piece) = cached.piece.take() {
+                retire(old_piece);
+            }
             // The table it replaces may still be held by TLASes: retired
             // with them.
             if let Some(old) = cached.refs.replace(Arc::new(BlasRefs { held })) {
@@ -8837,29 +8981,42 @@ impl HwRtManager {
             }
         }
         let cap = cached.cap;
-        // (With marks, the slots' indices and the stamp follow the slots.)
-        let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
-        let Some(piece) = self.table_piece(bytes) else {
-            NOT_DONE.fetch_add(1, Ordering::Relaxed);
-            static SAID: AtomicU64 = AtomicU64::new(0);
-            if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
-                tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+        let piece: Arc<TablePiece> = if stamp.is_none()
+            && let Some(shared) = cached.piece.as_ref()
+        {
+            shared.clone()
+        } else {
+            // (With marks, the slots' indices and the stamp follow the slots.)
+            let bytes = u64::from(cap) * if stamp.is_some() { 20 } else { 16 } + if stamp.is_some() { 4 } else { 0 };
+            let Some(piece) = self.table_piece(bytes) else {
+                NOT_DONE.fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::error!("hwrt: no upload memory for a remap table (a bug; counted)");
+                }
+                return None;
+            };
+            // SAFETY: the piece holds `cap` slots.
+            unsafe {
+                std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
+                if let Some(stamp) = stamp {
+                    // (The piece holds `cap * 20 + 4` bytes then; the indices
+                    // are made with the slots, as many.)
+                    assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
+                    let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
+                    std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
+                    after.add(cap as usize).write_unaligned(stamp);
+                }
             }
-            return None;
+            let piece = Arc::new(piece);
+            if stamp.is_none() {
+                cached.piece = Some(piece.clone());
+            }
+            piece
         };
-        // SAFETY: the piece holds `cap` slots; `args` is the remap's
-        // `REMAP_ARGS` bytes of upload memory, which the list keeps while
-        // its steps live.
+        // SAFETY: `args` is the remap's `REMAP_ARGS` bytes of upload memory,
+        // which the list keeps while its steps live.
         unsafe {
-            std::ptr::copy_nonoverlapping(cached.entries.as_ptr(), piece.ptr.cast::<[u64; 2]>(), cap as usize);
-            if let Some(stamp) = stamp {
-                // (The piece holds `cap * 20 + 4` bytes then; the indices
-                // are made with the slots, as many.)
-                assert_eq!(cached.indices.len(), cap as usize, "an index a slot");
-                let after = piece.ptr.add(cap as usize * 16).cast::<u32>();
-                std::ptr::copy_nonoverlapping(cached.indices.as_ptr(), after, cap as usize);
-                after.add(cap as usize).write_unaligned(stamp);
-            }
             args.0.cast::<u64>().write_unaligned(piece.gpu_va);
             args.0.add(8).cast::<u32>().write_unaligned(cap - 1);
         }
@@ -9008,9 +9165,10 @@ impl HwRtManager {
                 );
             }
         }
-        // One UAV barrier ends every build of the wave.
+        // One buffer-scoped RTAS barrier ends every build of the wave without
+        // draining graphics pipelines or marking global `l2_wb_pending`.
         // SAFETY: an open list.
-        unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+        unsafe { rtas_post_blas_wave_barrier(&l) };
         out.ran_work = true;
         STATS[11].fetch_add(1, Ordering::Relaxed);
         // All builds in this wave have ended. Their size slots are
@@ -9099,6 +9257,9 @@ impl HwRtManager {
                 inputs: r.inputs,
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
+            if r.console_written && !(r.is_refit && r.dest_va == r.source_va) {
+                out.head_writes.push((r.dest_va, r.dest_as.serial));
+            }
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
         if !batch_sizes && !sized[wave_start..].is_empty() {
@@ -9391,7 +9552,7 @@ impl HwRtManager {
         // Every slot is list-held by its ticket, even if a later build replaces it.
         // The query already occurred in its original wave; only independent copies move.
         // End AS reads before a later build can overwrite a queried source.
-        unsafe { l.ResourceBarrier(&[uav_barrier()]); }
+        unsafe { rtas_post_query_barrier(l) };
         let single_page = sized.iter().all(|slot| slot.0.as_raw() == sized[0].0.as_raw());
         let mut copies = 0usize;
         let copy = |run: std::ops::Range<usize>| {
@@ -9499,7 +9660,7 @@ impl HwRtManager {
         // builds, done before this batch.
         if let Some(l) = list4(list) {
             // SAFETY: an open list.
-            unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+            unsafe { rtas_pre_build_barrier(&l) };
         }
 
         // A wave's scratch at most: a burst of streamed-in structures goes in
@@ -9635,7 +9796,8 @@ impl HwRtManager {
             wave.push(ReadyBlas {
                 was_update_req: pb.was_update_req,
                 is_refit,
-                self_compact: self_compacts(is_refit, base_flags),
+                console_written: pb.console_written,
+                self_compact: compact_needed() && self_compacts(is_refit, base_flags),
                 flags: ready_flags,
                 geoms: host_geoms,
                 dest_as,
@@ -9671,9 +9833,11 @@ impl HwRtManager {
         let mut work = Work::default();
         let mut prepared: Vec<PreparedBlas> = Vec::with_capacity(builds.len().min(64));
         let mut synced_inputs = false;
+        let mut sanitize_bind = SanitizeBind::default();
         let mut out = BatchOut {
             seq,
             events: Vec::new(),
+            head_writes: Vec::new(),
             tickets: Vec::new(),
             wave_size_storage: Vec::new(),
             ran_work: false,
@@ -9708,6 +9872,7 @@ impl HwRtManager {
                             list,
                             bound,
                             &mut synced_inputs,
+                            &mut sanitize_bind,
                             b,
                             g,
                             &mut stage,
@@ -9777,6 +9942,7 @@ impl HwRtManager {
                     dest_va: b.dest_va,
                     source_va: b.source_va,
                     was_update_req,
+                    console_written: b.console_written,
                     dest: dest.clone(),
                     refit: p.refit.clone(),
                     base_flags: p.base_flags,
@@ -9794,14 +9960,12 @@ impl HwRtManager {
         }
         self.flush_blas_batch(list, &mut stage, &mut prepared, &mut work, &mut out);
         // (A ticket is of a build, which left its event.)
-        let BatchOut { events, tickets, mut ran_work, mut ran_copy, .. } = out;
+        let BatchOut { events, head_writes, tickets, mut ran_work, mut ran_copy, .. } = out;
         ran_work |= synced_inputs;
         if !events.is_empty() {
             // (`VICTORY_HW_RT_REUSE`: the header of each structure written,
-            // as the title's builder left it here.)
-            // (With the most bytes the title's builder said each build
-            // needs, where it was asked: a header saying more is not
-            // believed.)
+            // as the title's builder left it here; skips in-place refits whose
+            // console extent never changes and builds skipped by `builder_lean`.)
             let most = |va: u64| -> u64 {
                 if !reuse_on() {
                     return 0;
@@ -9813,13 +9977,11 @@ impl HwRtManager {
                 let key = size_key(1, b.flags, b.num_descs, &b.geometries);
                 TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
             };
-            let writes: Vec<(u64, u64, u64, u64)> = events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0, most(*va))),
-                    _ => None,
-                })
-                .collect();
+            let writes: Vec<(u64, u64, u64, u64)> = if reuse_on() {
+                head_writes.iter().map(|&(va, serial)| (va, serial, 0, most(va))).collect()
+            } else {
+                Vec::new()
+            };
             let heads = self.head_tickets(list, &writes);
             if !heads.is_empty() {
                 ran_copy = true;
@@ -9888,6 +10050,7 @@ impl HwRtManager {
         list: &HostList,
         bound: &mut bool,
         synced_inputs: &mut bool,
+        sanitize_bind: &mut SanitizeBind,
         b: &OwnedBuild,
         g: &OwnedGeometry,
         stage: &mut Vec<u8>,
@@ -10119,7 +10282,7 @@ impl HwRtManager {
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: index copy, {tris} triangles, {given_vc} vertices"));
                 ensure_inputs_synced(list, synced_inputs);
-                self.sanitize(list, &self.clamp_ib_pso, host_ib, dst, tris, given_vc, u32::from(isize == 4));
+                self.sanitize(list, sanitize_bind, &self.clamp_ib_pso, host_ib, dst, tris, given_vc, u32::from(isize == 4));
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
                 (dst, icount, DXGI_FORMAT_R32_UINT, given_vc)
@@ -10136,7 +10299,7 @@ impl HwRtManager {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
             ensure_inputs_synced(list, synced_inputs);
-            self.sanitize(list, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            self.sanitize(list, sanitize_bind, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
             *bound = true;
             SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
@@ -10289,7 +10452,7 @@ impl HwRtManager {
             // SAFETY: an open list, live buffers kept on it; the title's
             // binding is set again after it (`bound`).
             unsafe {
-                l.ResourceBarrier(&[uav_barrier()]);
+                rtas_pre_remap_barrier(&l);
                 l.SetComputeRootSignature(&self.remap_root);
                 l.SetPipelineState(&self.remap_pso);
                 l.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
@@ -10342,16 +10505,13 @@ impl HwRtManager {
                 },
                 None,
             );
-            match &dst_inst_used {
-                Some(inst) => l.ResourceBarrier(&[
-                    uav_barrier(),
-                    crate::host::transition(
-                        inst,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ),
-                ]),
-                None => l.ResourceBarrier(&[uav_barrier()]),
+            rtas_post_tlas_barrier(&l);
+            if let Some(inst) = &dst_inst_used {
+                l.ResourceBarrier(&[crate::host::transition(
+                    inst,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
             }
         }
         // Its step: the remap's table from the ledger as it stands at this
@@ -10366,29 +10526,35 @@ impl HwRtManager {
         });
         STATS[2].fetch_add(1, Ordering::Relaxed);
         // The card's counts (the remap's and `SANITIZE_HLSL`'s), copied back
-        // at every TLAS build for the report line.
+        // at ~1 Hz (matching `report_line` cadence) instead of on every TLAS build.
         let mut ran_copy = false;
-        let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((ref rb, _)) = pool.stats_rb {
-            list.keep(&pool.stats);
-            list.keep(rb);
-            // SAFETY: an open list, buffers kept on it.
-            unsafe {
-                l.ResourceBarrier(&[crate::host::transition(
-                    &pool.stats,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                l.CopyBufferRegion(rb, 0, &pool.stats, 0, SANITIZE_COUNTS_AT + 4 * SANITIZE_COUNTS as u64);
-                l.ResourceBarrier(&[crate::host::transition(
-                    &pool.stats,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
+        const STATS_COPY_MS: u64 = 1000;
+        static STATS_COPIED: AtomicU64 = AtomicU64::new(0);
+        let (now, last) = (now_ms(), STATS_COPIED.load(Ordering::Relaxed));
+        if now.saturating_sub(last) >= STATS_COPY_MS
+            && STATS_COPIED.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ref rb, _)) = pool.stats_rb {
+                list.keep(&pool.stats);
+                list.keep(rb);
+                // SAFETY: an open list, buffers kept on it.
+                unsafe {
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &pool.stats,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    )]);
+                    l.CopyBufferRegion(rb, 0, &pool.stats, 0, SANITIZE_COUNTS_AT + 4 * SANITIZE_COUNTS as u64);
+                    l.ResourceBarrier(&[crate::host::transition(
+                        &pool.stats,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                }
+                ran_copy = true;
             }
-            ran_copy = true;
         }
-        drop(pool);
         // `VICTORY_HW_RT_NAMED`: the marks copied back too, about once a
         // second, as the counts are; a step after this build's own notes
         // what the copy holds at its place in the card's order.
@@ -10454,6 +10620,7 @@ impl HwRtManager {
         dest: &Arc<HostAs>,
         src: &Arc<HostAs>,
         compact: bool,
+        console_written: bool,
     ) {
         let Some(l) = list4(list) else {
             NOT_DONE.fetch_add(1, Ordering::Relaxed);
@@ -10513,7 +10680,7 @@ impl HwRtManager {
                 src_mem.gpu_va,
                 D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
             );
-            l.ResourceBarrier(&[uav_barrier()]);
+            rtas_post_copy_barrier(&l);
             // The size copied back (the transition waits for its write).
             if let Some((_, ref buffer, ref readback, _, off)) = slot {
                 list.keep(readback);
@@ -10560,9 +10727,12 @@ impl HwRtManager {
             src_serial: src.serial,
         };
         // (`VICTORY_HW_RT_REUSE`: the header of the copy, as the title's
-        // builder left it here.)
-        let heads =
-            if dest.kind == AsKind::Blas { self.head_tickets(list, &[(dest_va, dest.serial, src_va, 0)]) } else { Vec::new() };
+        // builder left it here; skipped when `builder_lean` dropped the copy.)
+        let heads = if dest.kind == AsKind::Blas && console_written {
+            self.head_tickets(list, &[(dest_va, dest.serial, src_va, 0)])
+        } else {
+            Vec::new()
+        };
         note_hwrt_work(list, ticket.is_some() || !heads.is_empty());
         let (dest, src) = (dest.clone(), src.clone());
         list.defer_host(move || {
@@ -10574,8 +10744,189 @@ impl HwRtManager {
     }
 }
 
+/// Batch-local compute binding state for [`HwRtManager::sanitize`], avoiding
+/// redundant pool locking, root-signature binds, and identical PSO rebinds
+/// across geometries in one BLAS batch.
+#[derive(Default)]
+struct SanitizeBind {
+    counts_va: u64,
+    root_bound: bool,
+    last_pso: usize,
+}
+
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
+}
+
+/// Emits a buffer-scoped Enhanced Barrier via `waits::record_buffer_or_global`
+/// (avoiding graphics pipeline drains and global `l2_wb_pending` on RADV),
+/// falling back to a legacy UAV barrier when Enhanced Barriers are unavailable.
+unsafe fn rtas_buf_barrier(list: &ID3D12GraphicsCommandList4, barrier: &D3D12_GLOBAL_BARRIER) {
+    if crate::waits::precise()
+        && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
+    {
+        // SAFETY: open command list with Enhanced Barriers supported.
+        unsafe { crate::waits::record_buffer_or_global(&list7, barrier) };
+    } else {
+        // SAFETY: open command list; legacy UAV barrier fallback.
+        unsafe { list.ResourceBarrier(&[uav_barrier()]) };
+    }
+}
+
+/// Syncs earlier compute/copy writes before `SANITIZE_HLSL` reads title geometry buffers.
+unsafe fn rtas_pre_sanitize_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Syncs earlier compute/copy/RTAS writes before a BLAS build wave reads inputs or refit sources.
+unsafe fn rtas_pre_build_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+        ),
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Ends a wave of BLAS builds for subsequent waves, postbuild size queries, copies, or shaders.
+unsafe fn rtas_post_blas_wave_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Ends deferred postbuild size queries before readback copies or subsequent BLAS overwrites.
+unsafe fn rtas_post_query_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Syncs title instance-buffer writes before `REMAP_HLSL` reads them.
+unsafe fn rtas_pre_remap_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_COPY.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Publishes a freshly built TLAS to subsequent RayQuery shaders and RTAS operations.
+unsafe fn rtas_post_tlas_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Publishes `CopyRaytracingAccelerationStructure` outputs to subsequent RTAS ops and shaders.
+unsafe fn rtas_post_copy_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_ALL_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+        ),
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
+}
+
+/// Syncs console builder writes before `head_tickets` copies the 8-byte header back.
+unsafe fn rtas_pre_copy_readback_barrier(list: &ID3D12GraphicsCommandList4) {
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE,
+    };
+    unsafe { rtas_buf_barrier(list, &barrier) };
 }
 
 /// Synchronizes earlier skinning or compute writes on `list` once before the
@@ -10586,7 +10937,7 @@ fn ensure_inputs_synced(list: &HostList, synced_inputs: &mut bool) {
         if let Some(l) = list4(list) {
             // SAFETY: an open list; earlier skinning or compute writes to the
             // inputs must finish before `SANITIZE_HLSL` reads them.
-            unsafe { l.ResourceBarrier(&[uav_barrier()]) };
+            unsafe { rtas_pre_sanitize_barrier(&l) };
         }
         *synced_inputs = true;
     }
@@ -10598,6 +10949,7 @@ fn ensure_inputs_synced(list: &HostList, synced_inputs: &mut bool) {
 /// (VIctory-xmem HWRT — Tim van Oudheusden, 24bff25).
 fn note_hwrt_work(list: &HostList, ran_copy: bool) {
     list.ran_buf_only(crate::waits::COMPUTE);
+    list.mark_hwrt_build();
     if ran_copy {
         list.ran_buf_copy();
     }
@@ -10610,41 +10962,29 @@ fn note_hwrt_work(list: &HostList, ran_copy: bool) {
 /// drivers without our RADV meta-dispatch PFP sync guard
 /// (VIctory-xmem HWRT — Tim van Oudheusden, 3ae43e6).
 unsafe fn copy_rtas_barrier(list: &ID3D12GraphicsCommandList4) {
-    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
-        let barrier = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-                    | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
-                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
-            ),
-            SyncAfter: D3D12_BARRIER_SYNC(
-                D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
-                    | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
-                    | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
-            ),
-            AccessBefore: D3D12_BARRIER_ACCESS(
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
-                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
-            ),
-            AccessAfter: D3D12_BARRIER_ACCESS(
-                D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
-                    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
-                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
-            ),
-        };
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 {
-                pGlobalBarriers: &barrier,
-            },
-        };
-        // SAFETY: open command list; global enhanced barrier.
-        unsafe { list7.Barrier(&[group]) };
-    } else {
-        // SAFETY: open command list; legacy UAV barrier fallback.
-        unsafe { list.ResourceBarrier(&[uav_barrier()]) };
-    }
+    let barrier = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        SyncAfter: D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+                | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
+        ),
+        AccessBefore: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+        AccessAfter: D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+                | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+                | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+    };
+    // SAFETY: open command list; buffer-scoped enhanced barrier (legacy fallback).
+    unsafe { rtas_buf_barrier(list, &barrier) };
 }
 
 fn manager() -> Option<&'static HwRtManager> {
@@ -10673,7 +11013,12 @@ fn manager() -> Option<&'static HwRtManager> {
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X`, after the
 /// title's builder recorded it.
-pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuildDesc2) {
+pub fn build_batched2(
+    list: This,
+    num_descs: u32,
+    descs: *const XboxBatchedBuildDesc2,
+    console_written: Option<&[bool]>,
+) {
     if !rt_active() || list.is_null() || descs.is_null() || num_descs == 0 {
         return;
     }
@@ -10681,8 +11026,9 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
         .map(|i| {
             // SAFETY: the title passed `num_descs` descriptions.
             let d = unsafe { descs.add(i).read_unaligned() };
+            let written = console_written.is_none_or(|w| w.get(i).copied().unwrap_or(true));
             // SAFETY: as above, with their geometry.
-            unsafe { owned_build(&d.desc, false) }
+            unsafe { owned_build(&d.desc, false, written) }
         })
         .collect::<Vec<_>>();
     for b in builds.iter().filter(|b| b.is_tlas) {
@@ -10727,14 +11073,14 @@ fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
 }
 
 /// `XboxBvhBuilder::BuildRaytracingAccelerationStructure`, likewise.
-pub fn build_single(list: This, desc: *const XboxBuildDesc) {
+pub fn build_single(list: This, desc: *const XboxBuildDesc, console_written: bool) {
     if !rt_active() || list.is_null() || desc.is_null() {
         return;
     }
     // SAFETY: a description from the title.
     let d = unsafe { desc.read_unaligned() };
     // SAFETY: with its geometry.
-    let build = unsafe { owned_build(&d, false) };
+    let build = unsafe { owned_build(&d, false, console_written) };
     if build.is_tlas {
         note_title_tlas_build(&build, "single");
     }
@@ -10747,13 +11093,14 @@ pub fn build_single(list: This, desc: *const XboxBuildDesc) {
 ///
 /// # Safety
 /// `d`'s geometry pointers must be valid (a BLAS).
-unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool) -> OwnedBuild {
+unsafe fn owned_build(d: &XboxBuildDesc, is_rehydrate: bool, console_written: bool) -> OwnedBuild {
     let is_tlas = d.inputs.kind == 0;
     OwnedBuild {
         dest_va: d.dest_va,
         source_va: if is_rehydrate { 0 } else { d.source_va },
         is_tlas,
         is_rehydrate,
+        console_written,
         flags: if is_rehydrate {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32
         } else {
@@ -10777,8 +11124,9 @@ pub fn rehydrate_batched(list: This, num_descs: u32, descs: *const XboxBuildDesc
         .map(|i| {
             // SAFETY: the title passed `num_descs` descriptions.
             let d = unsafe { descs.add(i).read_unaligned() };
-            // SAFETY: rehydration descriptions carry their geometry (#3706).
-            unsafe { owned_build(&d, true) }
+            // SAFETY: rehydration descriptions carry their geometry (#3706);
+            // the packed console header already sits in title memory at `dest_va`.
+            unsafe { owned_build(&d, true, true) }
         })
         .filter(|b| {
             // (Diagnostics: a TLAS rehydrate is left out silently; each
@@ -10815,7 +11163,7 @@ pub fn rehydrate_on_cpu(desc: *const XboxBuildDesc) {
 
 /// `XboxBvhBuilder::CopyRaytracingAccelerationStructure`, after the title's
 /// builder recorded it.
-pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
+pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32, console_written: bool) {
     if !rt_active() || list.is_null() || dest_va == 0 || src_va == 0 || dest_va == src_va {
         return;
     }
@@ -10839,7 +11187,9 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
     // A COMPACT copy is compacted only into a BLAS (a TLAS's address is
     // named at binds) whose source, as the title's calls left it, allows
     // compaction and is never updated; the others stay clones (counted).
-    let compact = mode == 1 && {
+    // On >= 14 GiB GPUs with ample VRAM headroom (`compact_needed() == false`),
+    // keep the clone directly to avoid EOP postbuild drains and memcpy churn.
+    let compact = mode == 1 && compact_needed() && {
         let skipped = match (dest.kind, src_flags) {
             (AsKind::Tlas, _) => Some(10),
             (AsKind::Blas, Some(f)) if f & FLAG_ALLOW_UPDATE != 0 => Some(11),
@@ -10860,7 +11210,10 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
             "hwrt: a TLAS copied to an address new to copies"
         );
     }
-    crate::list::record_hwrt(list, HwRtOp { seq, what: Op::Copy { dest_va, src_va, dest, src, compact } });
+    crate::list::record_hwrt(
+        list,
+        HwRtOp { seq, what: Op::Copy { dest_va, src_va, dest, src, compact, console_written } },
+    );
 }
 
 /// Runs a recorded operation on `list` (now, or in the title list's order
@@ -10900,10 +11253,10 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
                 mgr.execute_blas_batch(list, &mut bound, seq, &run);
             }
         }
-        Op::Copy { dest_va, src_va, dest, src, compact } => {
+        Op::Copy { dest_va, src_va, dest, src, compact, console_written } => {
             #[cfg(feature = "diagnostics")]
             let _stamps = crate::host::rtstamps::host_build(&list.list, "hardware RT: structure copy");
-            mgr.execute_copy(list, seq, dest_va, src_va, &dest, &src, compact);
+            mgr.execute_copy(list, seq, dest_va, src_va, &dest, &src, compact, console_written);
         }
     }
     bound
@@ -11266,6 +11619,7 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     let mut registry = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
     let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
     let (mut recorded, mut waiting) = (0, 0u64);
+    let mut began_compact = false;
     tickets.retain(|&va, t| {
         let reg = registry.get(&va).map(|e| (Arc::ptr_eq(&e.host, &t.clone), e.last_seq));
         let why = match verdict(reg, ledger.map.get(&va), &t.view()) {
@@ -11288,15 +11642,20 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
                 };
                 // SAFETY: an open list; the clone (retired past this
                 // submission) and the compacted structure (named by the
-                // ledger from here) live; the size fits.
+                // ledger from here) live; the size fits. All compaction
+                // destinations are disjoint freshly allocated arena slices,
+                // so one pre-copy barrier and one post-copy barrier cover the
+                // whole wave instead of serializing 1 BLAS at a time.
                 unsafe {
-                    copy_rtas_barrier(&l);
+                    if !began_compact {
+                        copy_rtas_barrier(&l);
+                        began_compact = true;
+                    }
                     l.CopyRaytracingAccelerationStructure(
                         to.gpu_va,
                         from.gpu_va,
                         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
                     );
-                    l.ResourceBarrier(&[uav_barrier()]);
                 }
                 let Some(old) = ledger.map.get(&va).cloned() else { return false };
                 let placed = Placed { serial: c.serial, host: c.clone(), alias: Some(old.serial), ..old };
@@ -11350,6 +11709,10 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
         }
         false
     });
+    if began_compact {
+        // SAFETY: open list; closes the whole compaction copy wave at once.
+        unsafe { rtas_post_copy_barrier(&l) };
+    }
     COMPACT[9].store(waiting, Ordering::Relaxed);
     cost(3, started);
     // Then the updatable structures the title stopped updating, built
@@ -12213,10 +12576,11 @@ mod tests {
         assert!(SANITIZE_HLSL.contains("m.x > 0x7F800000u"), "copy_vb tests X for NaN first (INF_BITS)");
         assert!(SANITIZE_HLSL.contains("m.y > 0x7F800000u || m.z > 0x7F800000u"), "then Y and Z");
         assert!(SANITIZE_HLSL.contains("m.x > 0x501502F9u"), "copy_vb classes with FAR_BITS");
-        let rewrite = "if (cls == 1 || cls == 2) {\n        p = uint3(0x7FC00000u";
+        let rewrite = "if (cls == 1 || cls == 2) {\n            p = uint3(0x7FC00000u";
         assert!(SANITIZE_HLSL.contains(rewrite), "only a NaN position is rewritten (to NAN_BITS)");
-        // A slot a class, in `PositionClass`'s order.
-        assert!(SANITIZE_HLSL.contains("g_counts.InterlockedAdd(cls * 4, 1, was)"));
+        // A slot a class, in `PositionClass`'s order (reduced per workgroup in LDS).
+        assert!(SANITIZE_HLSL.contains("InterlockedAdd(gs_vb_counts[cls - 1], 1, ignored)"));
+        assert!(SANITIZE_HLSL.contains("g_counts.InterlockedAdd((gi + 1) * 4, n, was)"));
         {
             use PositionClass::*;
             assert_eq!([XNan as u32, YzNan as u32, Infinite as u32, Far as u32], [1, 2, 3, 4]);
@@ -12517,7 +12881,7 @@ mod tests {
             scratch_va: 0,
         };
         // SAFETY: the descriptions above.
-        let b = unsafe { owned_build(&d, false) };
+        let b = unsafe { owned_build(&d, false, true) };
         assert_eq!(b.geometries.len(), 3);
         assert!(matches!(
             b.geometries[0],
@@ -12527,7 +12891,7 @@ mod tests {
         assert!(matches!(b.geometries[2], OwnedGeometry::Aabbs { count: 5, start_address: 0x300, stride: 24, .. }));
         assert_eq!((b.source_va, b.flags), (0x1000, 0x21));
         // SAFETY: as above.
-        let r = unsafe { owned_build(&d, true) };
+        let r = unsafe { owned_build(&d, true, true) };
         assert_eq!((r.source_va, r.is_rehydrate), (0, true), "a rehydrate is a build from nothing");
         let t = XboxBuildDesc {
             dest_va: 0x2000,
@@ -12536,7 +12900,7 @@ mod tests {
             scratch_va: 0,
         };
         // SAFETY: a TLAS: no geometry read.
-        let t = unsafe { owned_build(&t, false) };
+        let t = unsafe { owned_build(&t, false, false) };
         assert!(t.is_tlas && t.geometries.is_empty());
         assert_eq!((t.instance_descs_va, t.num_descs), (0xBEEF0, 7));
     }
@@ -15326,5 +15690,24 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         assert!(env_default_on(Some(OsStr::new(""))));
         assert!(env_default_on(Some(OsStr::new("1"))));
         assert!(!env_default_on(Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn compact_policy_gates_large_vram_cards_and_protects_small_cards() {
+        let gib = 1u64 << 30;
+        // Explicit overrides always win.
+        assert!(!compact_policy(CompactMode::ForceOff, 8 * gib, 7 * gib, 2 * gib, true));
+        assert!(compact_policy(CompactMode::ForceOn, 20 * gib, 4 * gib, 100 << 20, false));
+        // Unknown (0) or < 14 GiB cards (8–12 GB GPUs) always compact under Auto.
+        assert!(compact_policy(CompactMode::Auto, 0, 0, 0, false));
+        assert!(compact_policy(CompactMode::Auto, 12 * gib, 6 * gib, 500 << 20, false));
+        // 20 GiB card with typical 15.7 GiB texture+HWRT usage and ~1.4 GiB HWRT skips compaction.
+        assert!(!compact_policy(CompactMode::Auto, 19 * gib, 15 * gib, 1400 << 20, false));
+        // Engages if live HWRT exceeds budget / 7 (~2.7 GiB on 19 GiB budget) or VRAM >= 93%.
+        assert!(compact_policy(CompactMode::Auto, 19 * gib, 15 * gib, 3 * gib, false));
+        assert!(compact_policy(CompactMode::Auto, 19 * gib, (19 * gib * 94) / 100, 1 * gib, false));
+        // Hysteresis keeps compaction active until live HWRT < budget / 8 AND VRAM < 88% AND >= 2 GiB free.
+        assert!(compact_policy(CompactMode::Auto, 19 * gib, (19 * gib * 90) / 100, 1 * gib, true));
+        assert!(!compact_policy(CompactMode::Auto, 19 * gib, 15 * gib, 1 * gib, true));
     }
 }

@@ -172,6 +172,20 @@ fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
     with_state_on(host_list_held(this), this, |_, s| f(s));
 }
 
+/// Whether title list `this` is currently inside a skipped `XboxBvhBuilder`
+/// call (`builder_lean::skipping`).
+#[cfg(windows)]
+fn is_builder_skipping(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { &(*this.cast::<List>()).state }
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .builder_skip()
+}
+
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
 #[cfg(windows)]
 fn with_state_on(
@@ -1081,7 +1095,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
-        if count > 0 {
+        let builder_skipping = is_builder_skipping(this);
+        if count > 0 && !builder_skipping {
             with_state(this, |_, state| state.synced(crate::waits::SHADERS));
         }
         // SAFETY: the title passes `count` barriers.
@@ -1098,17 +1113,23 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     && !b.first.is_null()
                     && crate::resource::buffer_bytes(b.first).is_some()
                 {
-                    buf_uav = true;
-                    if b.kind == 0 {
-                        if b.last == 0 {
-                            buf_needs_pfp = true;
+                    if !builder_skipping {
+                        buf_uav = true;
+                        if b.kind == 0 {
+                            if b.last == 0 {
+                                buf_needs_pfp = true;
+                            } else {
+                                buf_after_states |= b.last;
+                            }
                         } else {
-                            buf_after_states |= b.last;
+                            buf_after_states |= 0x8;
                         }
-                    } else {
-                        buf_after_states |= 0x8;
                     }
+                    return None;
                 } else if !had_non_buf_uav && b.kind == 2 {
+                    if builder_skipping {
+                        return None;
+                    }
                     had_non_buf_uav = true;
                 }
                 host_barrier(list, b)
@@ -2158,6 +2179,9 @@ fn note_sync(flags: u32, control: u32, address: u64, size: u64) {
 
 #[cfg(windows)]
 fn sync_uav(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    if is_builder_skipping(this) {
+        return;
+    }
     with_state(this, |_, state| state.synced(crate::waits::SHADERS));
     if let Some(list) = host_list(this) {
         #[cfg(feature = "diagnostics")]
@@ -2849,6 +2873,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
 pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
     #[cfg(windows)]
     if count > 0
+        && !is_builder_skipping(this)
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;

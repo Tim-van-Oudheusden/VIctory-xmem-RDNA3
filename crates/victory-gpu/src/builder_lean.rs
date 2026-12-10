@@ -50,26 +50,31 @@ use std::sync::{Mutex, OnceLock};
 use crate::hwrt::XboxBuildDesc;
 use crate::object::This;
 
-/// Whether the switch is on (and hardware ray tracing with it)
+/// Whether the switch is on (default ON whenever hardware ray tracing is
+/// active unless `VICTORY_HW_RT_LEAN_BUILDER=0`)
 /// (VIctory-xmem HWRT — LOCKhart07, dyshay, Tommie Hansen, PR #825).
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let asked = std::env::var_os("VICTORY_HW_RT_LEAN_BUILDER").is_some_and(|v| v == "1");
-        if asked && !crate::hwrt::rt_active() {
-            tracing::error!(
-                "VICTORY_HW_RT_LEAN_BUILDER=1 without active hardware RT (VICTORY_HW_RT=1 and VICTORY_BVH_BUILDER=1): \
-                 ignored (the software walks read every structure the title's builder makes)"
-            );
+        let env = std::env::var_os("VICTORY_HW_RT_LEAN_BUILDER");
+        if env.as_deref() == Some(std::ffi::OsStr::new("0")) {
             return false;
         }
-        if asked {
-            tracing::info!(
-                "VICTORY_HW_RT_LEAN_BUILDER=1: the title's structure builder runs on the card only for builds that \
-                 ask a postbuild size, and for copies of those"
-            );
+        let explicit = env.as_deref() == Some(std::ffi::OsStr::new("1"));
+        if !crate::hwrt::rt_active() {
+            if explicit {
+                tracing::error!(
+                    "VICTORY_HW_RT_LEAN_BUILDER=1 without active hardware RT (VICTORY_HW_RT=1 and VICTORY_BVH_BUILDER=1): \
+                     ignored (the software walks read every structure the title's builder makes)"
+                );
+            }
+            return false;
         }
-        asked
+        tracing::info!(
+            "VICTORY_HW_RT_LEAN_BUILDER=1: the title's structure builder runs on the card only for builds that \
+             ask a postbuild size, and for copies of those"
+        );
+        true
     })
 }
 

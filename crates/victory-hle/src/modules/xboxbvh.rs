@@ -118,18 +118,25 @@ extern "system" fn build(
     // SAFETY: export 0's type; bound only once stored.
     let title = unsafe { original::<BuildFn>(0) };
     let call = || title(this, list, desc, num_postbuild, postbuild);
-    if lean::on() && !desc.is_null() {
+    let console_written = if lean::on() && !desc.is_null() {
         // SAFETY: a description from the title.
         let d = unsafe { desc.read_unaligned() };
         let asks = num_postbuild != 0 && !postbuild.is_null();
         match lean::plan(&[lean::Request::of(&d, asks)])[..] {
-            [lean::Run { keep: true, .. }] => call(),
-            _ => lean::skipping(list, call),
+            [lean::Run { keep: true, .. }] => {
+                call();
+                true
+            }
+            _ => {
+                lean::skipping(list, call);
+                false
+            }
         }
     } else {
         call();
-    }
-    victory_gpu::hwrt::build_single(list, desc);
+        true
+    };
+    victory_gpu::hwrt::build_single(list, desc, console_written);
 }
 
 /// Tapped `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X` forwarding through
@@ -143,14 +150,15 @@ extern "system" fn build_batched2(
 ) {
     // SAFETY: as above, export 1.
     let title = unsafe { original::<BuildBatched2Fn>(1) };
-    title_builds(lean::on(), title, this, list, num_descs, descs);
-    victory_gpu::hwrt::build_batched2(list, num_descs, descs);
+    let written = title_builds(lean::on(), title, this, list, num_descs, descs);
+    victory_gpu::hwrt::build_batched2(list, num_descs, descs, written.as_deref());
 }
 
 /// The title's batched build export for a call's requests: all at once, or
 /// (`lean`, `victory_gpu::builder_lean`) in their order as runs, those that
 /// ask a postbuild size as ever and the others with the builder's dispatches
-/// dropped.
+/// dropped. Returns `Some(kept)` per descriptor when `lean` ran so `hwrt`
+/// knows which console headers were actually written on the GPU.
 fn title_builds(
     lean: bool,
     title: BuildBatched2Fn,
@@ -158,10 +166,10 @@ fn title_builds(
     list: List,
     num_descs: u32,
     descs: *const XboxBatchedBuildDesc2,
-) {
+) -> Option<Vec<bool>> {
     if !lean || descs.is_null() || num_descs == 0 {
         title(this, list, num_descs, descs);
-        return;
+        return None;
     }
     let requests = (0..num_descs as usize)
         .map(|i| {
@@ -171,15 +179,18 @@ fn title_builds(
             lean::Request::of(&d.desc, asks)
         })
         .collect::<Vec<_>>();
+    let mut kept = vec![false; requests.len()];
     for run in lean::plan(&requests) {
         // SAFETY: a run lies inside the title's `num_descs` descriptions.
         let call = || title(this, list, run.len as u32, unsafe { descs.add(run.start) });
         if run.keep {
+            kept[run.start..run.start + run.len].fill(true);
             call();
         } else {
             lean::skipping(list, call);
         }
     }
+    Some(kept)
 }
 
 /// Tapped `XboxBvhBuilder::CopyRaytracingAccelerationStructure` forwarding to the title's
@@ -189,12 +200,14 @@ extern "system" fn copy(this: Builder, list: List, dest_va: u64, src_va: u64, mo
     // SAFETY: as above, export 2.
     let title = unsafe { original::<CopyFn>(2) };
     let call = || title(this, list, dest_va, src_va, mode);
-    if lean::on() && !lean::copy(dest_va, src_va) {
+    let console_written = if lean::on() && !lean::copy(dest_va, src_va) {
         lean::skipping(list, call);
+        false
     } else {
         call();
-    }
-    victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode);
+        true
+    };
+    victory_gpu::hwrt::copy_as(list, dest_va, src_va, mode, console_written);
 }
 
 /// The destinations of `num_descs` rehydrate descriptions, told as skipped.
@@ -466,9 +479,12 @@ mod tests {
             desc(0x7e57_0400, false),
         ];
         let null = std::ptr::null_mut();
-        title_builds(false, title_batched2, null, std::ptr::null(), 4, descs.as_ptr());
+        assert_eq!(title_builds(false, title_batched2, null, std::ptr::null(), 4, descs.as_ptr()), None);
         assert_eq!(std::mem::take(&mut *BATCHES.lock().unwrap()), [(4, 0x7e57_0100)]);
-        title_builds(true, title_batched2, null, std::ptr::null(), 4, descs.as_ptr());
+        assert_eq!(
+            title_builds(true, title_batched2, null, std::ptr::null(), 4, descs.as_ptr()),
+            Some(vec![false, false, true, false])
+        );
         assert_eq!(
             std::mem::take(&mut *BATCHES.lock().unwrap()),
             [(2, 0x7e57_0100), (1, 0x7e57_0300), (1, 0x7e57_0400)]

@@ -1622,6 +1622,11 @@ impl State {
         self.builder_skip = on;
     }
 
+    /// Whether the list is currently inside a skipped `XboxBvhBuilder` call.
+    pub(crate) fn builder_skip(&self) -> bool {
+        self.builder_skip
+    }
+
     /// Console quad sample mask (slot 142, vt+0x470): 16 sample-enable bits
     /// per pixel of a 2x2 quad, active until the next pipeline set.
     pub(crate) fn set_quad_mask(&mut self, mask: u64) {
