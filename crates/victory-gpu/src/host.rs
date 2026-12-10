@@ -1772,12 +1772,20 @@ pub(crate) fn card_over_budget_lately() -> bool {
     over
 }
 
-/// Whether shared (NonLocal / GTT) memory usage is at or above 80% of its
-/// reported budget.
-pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+/// Whether shared (NonLocal / GTT) memory usage is at or above the pressure
+/// threshold (`80%` normally, `96%` when unified memory is active because UM
+/// holds a fixed multi-GiB share of GTT permanently).
+pub(crate) fn shared_memory_pressed_for(memory: Option<[u64; 4]>, um_active: bool) -> bool {
+    let pct: u128 = if um_active { 96 } else { 80 };
     memory.is_some_and(|[_, _, shared_budget, shared_used]| {
-        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 80
+        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * pct
     })
+}
+
+/// Whether shared (NonLocal / GTT) memory usage is at or above its pressure
+/// threshold for the current memory mode.
+pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+    shared_memory_pressed_for(memory, crate::um::active())
 }
 
 /// Cached check (100 ms window, matching [`card_over_budget_lately`]) for
@@ -12022,6 +12030,30 @@ mod batch {
         assert_eq!(ram_idle_for_pressure(Some(16 * gib), true), 5_000);
         // Very low physical RAM (< 2 GiB) keeps its tighter 2s limit.
         assert_eq!(ram_idle_for_pressure(Some(gib), true), 2_000);
+    }
+
+    #[test]
+    fn shared_memory_pressure_threshold_accounts_for_um_gtt_occupancy() {
+        use super::shared_memory_pressed_for;
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Without UM: 80% threshold (7.8 GiB / 8 GiB is pressed).
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 8 * gib, 6 * gib]), false));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            false
+        ));
+        // With UM active: 96% threshold (~95.3% baseline UM GTT is not pressed, >= 96% is).
+        assert!(!shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_865 * mib]),
+            true
+        ));
+        assert!(!shared_memory_pressed_for(None, true));
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 0, 8 * gib]), true));
     }
 
     #[test]

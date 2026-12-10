@@ -877,7 +877,6 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
-#[cfg(test)]
 pub(crate) fn active() -> bool {
     get().is_some()
 }
