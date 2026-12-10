@@ -6460,10 +6460,6 @@ mod tests {
             extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
         slot::<Copy>(list, 0x80)(list, &to, 0, 0, 0, &from, null.cast());
         slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
-        // The upload list holds the texture until it is reset (checked before
-        // submitting, because async flight completion resets the detached
-        // HostList as soon as the GPU finishes).
-        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > 2);
         slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
 
         // Read the host texture back into a readback buffer.
@@ -6550,6 +6546,18 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+        // A host list holds any texture it touches until the list is reset or
+        // dropped (tested on a synchronous HostList so async thin-list flight
+        // completion cannot race the refcount check).
+        let holder = host.new_list().unwrap();
+        let before_keep = std::sync::Arc::strong_count(&host_copy(image).unwrap());
+        let _ = holder.transition(image, 0x800);
+        assert!(std::sync::Arc::strong_count(&host_copy(image).unwrap()) > before_keep);
+        drop(holder);
+        assert_eq!(
+            std::sync::Arc::strong_count(&host_copy(image).unwrap()),
+            before_keep
+        );
     }
 
     /// What the host GPU copied into a texture stays, level by level, when

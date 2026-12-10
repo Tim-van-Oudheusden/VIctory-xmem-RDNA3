@@ -664,6 +664,14 @@ pub(crate) fn pipeline(
                 tracing::warn!(n, "pipeline cache writer full; live pipeline kept");
             }
         }
+    } else {
+        // No cache directory configured (e.g. unit tests): store directly in
+        // the in-memory library so subsequent loads find it.
+        let _call = call("store", name);
+        // SAFETY: live library, NUL-terminated wide name, and live PSO.
+        if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
     }
     Ok(pso)
 }

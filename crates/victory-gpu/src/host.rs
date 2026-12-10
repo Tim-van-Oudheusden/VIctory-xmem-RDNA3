@@ -1243,13 +1243,113 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
                 rtstamps::close(&taken.list);
             }
             let close = unsafe { taken.list.Close() };
-            assert!(
-                close.is_ok(),
-                "joint Close failed: {close:?} (precise={}, list7={}, msgs={:?})",
-                crate::waits::precise(),
-                taken.list.cast::<ID3D12GraphicsCommandList7>().is_ok(),
-                host.log_messages()
-            );
+            if close.is_err() {
+                let probe = |label: &str, b: D3D12_GLOBAL_BARRIER| -> String {
+                    let a: ID3D12CommandAllocator = unsafe {
+                        host.device
+                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                            .unwrap()
+                    };
+                    let l: ID3D12GraphicsCommandList = unsafe {
+                        host.device
+                            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
+                            .unwrap()
+                    };
+                    let l7: ID3D12GraphicsCommandList7 = l.cast().unwrap();
+                    unsafe { crate::waits::record(&l7, &b) };
+                    let r = unsafe { l.Close() };
+                    format!("{label}={:?}", r.err().map(|e| e.code()))
+                };
+                let full_sb = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                    | D3D12_BARRIER_SYNC_DRAW.0
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_RESOLVE.0
+                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
+                let full_ab = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
+                let full_sa = D3D12_BARRIER_SYNC_ALL_SHADING.0
+                    | D3D12_BARRIER_SYNC_RENDER_TARGET.0
+                    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
+                    | D3D12_BARRIER_SYNC_COPY.0
+                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+                    | D3D12_BARRIER_SYNC_RESOLVE.0
+                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0;
+                let full_aa = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
+                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
+                    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
+                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
+                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
+                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+                let mk = |sb, sa, ab, aa| D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC(sb),
+                    SyncAfter: D3D12_BARRIER_SYNC(sa),
+                    AccessBefore: D3D12_BARRIER_ACCESS(ab),
+                    AccessAfter: D3D12_BARRIER_ACCESS(aa),
+                };
+                let probes = [
+                    probe("all_common", mk(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0, 0, 0)),
+                    probe("before_only", mk(full_sb, D3D12_BARRIER_SYNC_ALL.0, full_ab, 0)),
+                    probe("after_only", mk(D3D12_BARRIER_SYNC_ALL.0, full_sa, 0, full_aa)),
+                    probe(
+                        "no_clear_uav",
+                        mk(
+                            full_sb & !D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+                            full_sa & !D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
+                            full_ab,
+                            full_aa,
+                        ),
+                    ),
+                    probe(
+                        "no_resolve",
+                        mk(
+                            full_sb & !D3D12_BARRIER_SYNC_RESOLVE.0,
+                            full_sa & !D3D12_BARRIER_SYNC_RESOLVE.0,
+                            full_ab & !D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
+                            full_aa & !(D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0),
+                        ),
+                    ),
+                    probe(
+                        "no_rt_ds",
+                        mk(
+                            full_sb & !D3D12_BARRIER_SYNC_DRAW.0,
+                            full_sa & !(D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0),
+                            full_ab & !(D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0),
+                            full_aa & !(D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0),
+                        ),
+                    ),
+                    probe(
+                        "no_vb_ib",
+                        mk(
+                            full_sb,
+                            full_sa & !D3D12_BARRIER_SYNC_INDEX_INPUT.0,
+                            full_ab,
+                            full_aa & !(D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0),
+                        ),
+                    ),
+                    probe(
+                        "no_copy",
+                        mk(
+                            full_sb & !D3D12_BARRIER_SYNC_COPY.0,
+                            full_sa & !D3D12_BARRIER_SYNC_COPY.0,
+                            full_ab & !D3D12_BARRIER_ACCESS_COPY_DEST.0,
+                            full_aa & !(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
+                        ),
+                    ),
+                ];
+                panic!(
+                    "joint Close failed: {close:?} (precise={}, probes={probes:?})",
+                    crate::waits::precise()
+                );
+            }
             let out = taken.list.cast().ok();
             pooled.push(taken);
             out
