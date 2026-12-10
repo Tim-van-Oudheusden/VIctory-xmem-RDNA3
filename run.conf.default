@@ -62,7 +62,8 @@ VICTORY_FSR_HOST=
 VICTORY_FSR_SHARPNESS=0.0
 
 # Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
-# (0.5 to 1.0; unset is 2/3, 1.0 renders at true native VICTORY_OUTPUT).
+# (0.5 to 1.0; unset is 2/3, 1.0 renders native at 2560x1440 and below; at 3840x2160
+# scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3).
 # choices: 0.5|0.67|0.75|0.85|1.0
 # label: Built-in render scale
 VICTORY_RENDER_SCALE=

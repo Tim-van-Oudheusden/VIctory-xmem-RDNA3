@@ -297,16 +297,17 @@ _CURATED: dict[str, SettingMeta] = {
         group="Upscaling & Display",
         summary=(
             "Sets the internal render scale for the game's built-in console upscaler on Series X when "
-            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p); "
-            "set to 1.0 for true native output resolution with no upscaling."
+            "FSR 4 Upscaling is Off. Unset uses the console default (2/3, e.g. 1706×960 for 1440p, "
+            "2560×1440 for 4K); 1.0 renders true native at 1440p and below. At 4K (3840×2160), "
+            "scales above 0.67 exceed the title's 2,199 MiB render-target heap and fall back to 2/3."
         ),
         default_label="Default (2/3 — Console built-in upscaler)",
         choice_labels={
             "0.5": "0.50 (50%) — Half resolution",
-            "0.67": "0.67 (67%) — Default console 2/3 scale",
-            "0.75": "0.75 (75%) — Higher internal resolution",
-            "0.85": "0.85 (85%) — Near-native resolution",
-            "1.0": "1.00 (100%) — True native resolution (no upscaling)",
+            "0.67": "0.67 (67%) — Default console 2/3 scale (max at 4K)",
+            "0.75": "0.75 (75%) — Higher internal resolution (1440p and below)",
+            "0.85": "0.85 (85%) — Near-native resolution (1440p and below)",
+            "1.0": "1.00 (100%) — True native resolution (1440p and below)",
         },
         impacts=("FPS: High", "Requires FSR 4 Upscaling = Off"),
     ),

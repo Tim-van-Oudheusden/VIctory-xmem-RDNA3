@@ -12,7 +12,10 @@ gi.require_version("Pango", "1.0")
 
 from gi.repository import Adw, Gio, GObject, Gtk, Pango
 
-from victory_launcher.core.recommendations import needs_ui_plane_for_scaling
+from victory_launcher.core.recommendations import (
+    needs_ui_plane_for_scaling,
+    render_scale_exceeds_4k_budget,
+)
 from victory_launcher.core.run_conf import RunConfDocument
 from victory_launcher.core.settings_catalog import (
     GROUP_DESCRIPTIONS,
@@ -164,6 +167,17 @@ class SettingsPage(Gtk.Box):
         self._ui_plane_banner.connect("button-clicked", self._on_enable_ui_plane)
         self.append(self._ui_plane_banner)
 
+        self._render_scale_banner = Adw.Banner(
+            title=(
+                "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's "
+                "2,199 MiB render-target heap — startup will use default 2/3 (2560×1440 internal)."
+            ),
+            button_label="Reset Render Scale",
+            revealed=False,
+        )
+        self._render_scale_banner.connect("button-clicked", self._on_reset_render_scale)
+        self.append(self._render_scale_banner)
+
         self._hdr_banner = Adw.Banner(
             title="Warning: HDR10 Output is currently broken — it prevents the game from booting and does not work.",
             button_label="Turn Off HDR",
@@ -276,6 +290,12 @@ class SettingsPage(Gtk.Box):
         self._refresh_banners()
         self._refresh_unsaved_bar()
 
+    def _on_reset_render_scale(self, _banner: Adw.Banner) -> None:
+        self._record_edit("VICTORY_RENDER_SCALE", None)
+        self._rebuild_ui()
+        self._refresh_banners()
+        self._refresh_unsaved_bar()
+
     def _on_disable_hdr(self, _banner: Adw.Banner) -> None:
         self._record_edit("VICTORY_HDR", None)
         self._rebuild_ui()
@@ -293,6 +313,7 @@ class SettingsPage(Gtk.Box):
             self._attention_banner.set_revealed(False)
             self._fg_banner.set_revealed(False)
             self._ui_plane_banner.set_revealed(False)
+            self._render_scale_banner.set_revealed(False)
             self._hdr_banner.set_revealed(False)
             self._hwrt_banner.set_revealed(False)
             return
@@ -311,6 +332,7 @@ class SettingsPage(Gtk.Box):
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
         console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
         fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
+        render_scale_val, _ = self._doc.effective_value("VICTORY_RENDER_SCALE", pending=self._pending)
         hdr_val, _ = self._doc.effective_value("VICTORY_HDR", pending=self._pending)
         hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
         hwrt_reuse_val, _ = self._doc.effective_value("VICTORY_HW_RT_REUSE", pending=self._pending)
@@ -324,6 +346,24 @@ class SettingsPage(Gtk.Box):
             ui_plane=ui_plane,
         )
         self._ui_plane_banner.set_revealed(need_ui_hint)
+        need_scale_hint = render_scale_exceeds_4k_budget(
+            output=output_val,
+            console=console_val,
+            render_scale=render_scale_val,
+        )
+        if need_scale_hint:
+            fsr_on = (fsr_val or "").strip().lower() not in ("", "0", "off", "false", "none")
+            if fsr_on:
+                self._render_scale_banner.set_title(
+                    "Built-in Render Scale above 0.67 has no effect while FSR 4 is active, and exceeds "
+                    "the 4K (3840×2160) render-target heap if FSR 4 DLLs are missing — reset to Default (2/3)."
+                )
+            else:
+                self._render_scale_banner.set_title(
+                    "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's 2,199 MiB "
+                    "render-target heap — startup will fall back to default 2/3 (2560×1440 internal)."
+                )
+        self._render_scale_banner.set_revealed(need_scale_hint)
         self._hdr_banner.set_revealed(hdr_val == "1")
 
         if hwrt_val == "1":

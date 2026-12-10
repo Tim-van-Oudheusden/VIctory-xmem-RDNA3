@@ -115,6 +115,51 @@ def needs_ui_plane_for_scaling(
     return True
 
 
+SERIES_X_4K_MAX_RENDER_SCALE = 0.67
+
+
+def render_scale_exceeds_4k_budget(
+    *,
+    output: str | None,
+    console: str | None,
+    render_scale: str | None,
+) -> bool:
+    """Return True when `VICTORY_RENDER_SCALE` exceeds 0.67 at 4K on Series X.
+
+    Series X's fixed 2,199 MiB write-combined GPU heap is sized for 2560x1440
+    internal render targets (3840x2160 * 2/3). Above 0.67 at 4K without active
+    FSR 4 (including when deps/fsr4/ DLLs are missing), startup clears the
+    scale back to default 2/3 instead of letting the title hit +0x2219650 (#1017).
+    """
+    cons = (console or "").strip().lower()
+    if cons == "series-s":
+        return False
+
+    raw_scale = (render_scale or "").strip()
+    if not raw_scale:
+        return False
+    try:
+        scale = float(raw_scale)
+    except ValueError:
+        return False
+    if not (0.5 <= scale <= 1.0) or scale <= SERIES_X_4K_MAX_RENDER_SCALE:
+        return False
+
+    out = (output or "").strip().lower()
+    if not out:
+        return False
+    if out == "native":
+        return True
+    if "x" not in out:
+        return True
+    try:
+        w_str, h_str = out.split("x", 1)
+        w, h = int(w_str.strip()), int(h_str.strip())
+    except ValueError:
+        return True
+    return w > 2560 or h > 1440
+
+
 def normalize_output_resolution(detected: str, *, max_height: int = 2160) -> str:
     """Map an arbitrary display resolution (e.g. 3440x1440) to the best supported 16:9 choice."""
     if not detected or "x" not in detected:

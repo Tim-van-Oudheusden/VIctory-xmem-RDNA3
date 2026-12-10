@@ -16,6 +16,7 @@ from victory_launcher.core.hardware import (
 from victory_launcher.core.recommendations import (
     generate_recommendations,
     needs_ui_plane_for_scaling,
+    render_scale_exceeds_4k_budget,
 )
 from victory_launcher.core.run_conf import RunConfDocument
 
@@ -218,6 +219,29 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertFalse(needs_ui_plane_for_scaling(output="2560x1440", console="series-x", fsr="quality", ui_plane="3840x2160"))
         self.assertFalse(needs_ui_plane_for_scaling(output="3840x2160", console="series-x", fsr="quality", ui_plane=None))
         self.assertFalse(needs_ui_plane_for_scaling(output="1920x1080", console="series-x", fsr="", ui_plane=None))
+
+    def test_render_scale_4k_budget_warning(self) -> None:
+        # 4K + Series X + scale > 0.67 triggers the banner warning (#1017).
+        for output in ("3840x2160", "3840X2160", "native"):
+            for scale in ("0.75", "0.85", "1.0"):
+                self.assertTrue(
+                    render_scale_exceeds_4k_budget(output=output, console="series-x", render_scale=scale)
+                )
+                self.assertTrue(
+                    render_scale_exceeds_4k_budget(output=output, console=None, render_scale=scale)
+                )
+            for safe in (None, "", "0.5", "0.67", "1.5", "bad"):
+                self.assertFalse(
+                    render_scale_exceeds_4k_budget(output=output, console="series-x", render_scale=safe)
+                )
+        # 1440p and below allow native 1.0 cleanly; Series S is handled separately.
+        for output in (None, "", "2560x1440", "1920x1080", "1280x720"):
+            self.assertFalse(
+                render_scale_exceeds_4k_budget(output=output, console="series-x", render_scale="1.0")
+            )
+        self.assertFalse(
+            render_scale_exceeds_4k_budget(output="3840x2160", console="series-s", render_scale="1.0")
+        )
 
 
 if __name__ == "__main__":

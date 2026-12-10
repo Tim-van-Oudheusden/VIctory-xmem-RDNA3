@@ -43,6 +43,58 @@ fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
+/// The largest built-in render scale that fits in Series X's fixed 2,199 MiB
+/// write-combined GPU heap (image `+0x61862b8`, allocator `0x1471c2808`) at
+/// `3840x2160` output. Stock Series X uses `2/3` (`2560x1440` internal);
+/// `0.67` (`2572x1447`) boots, while `0.75`, `0.85`, and `1.0` overflow the
+/// heap and hit the title's allocator OOM `int3` at `+0x2219650` during init
+/// (#1017).
+#[cfg(any(windows, test))]
+const SERIES_X_4K_MAX_RENDER_SCALE: f32 = 0.67;
+
+/// Returns `Some(scale)` when `VICTORY_RENDER_SCALE` would make the Series X
+/// built-in upscaler exceed the title's 2,199 MiB GPU render-target heap
+/// (`3840x2160` output with scale > `0.67`), so startup can clear it back to
+/// stock `2/3` (`2560x1440` internal) instead of crashing at `+0x2219650`
+/// (#1017).
+#[cfg(any(windows, test))]
+fn ignore_4k_render_scale(
+    console: Console,
+    fsr_active: bool,
+    output: Option<&str>,
+    asked_scale: Option<&str>,
+) -> Option<f32> {
+    if !matches!(console, Console::SeriesX) || fsr_active {
+        return None;
+    }
+    let scale = asked_scale
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|s| (0.5..=1.0).contains(s))?;
+    if scale <= SERIES_X_4K_MAX_RENDER_SCALE {
+        return None;
+    }
+    // Match `victory_loader::resolution::asked_output`: unset defaults to
+    // 2560x1440, while `native` or any unrecognized value leaves the title's
+    // stock 3840x2160 output.
+    let (w, h) = match output.map(str::trim) {
+        None => (2560, 1440),
+        Some(spec) if spec.eq_ignore_ascii_case("native") => (3840, 2160),
+        Some(spec) => spec
+            .split_once(['x', 'X'])
+            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
+            .filter(|size| {
+                matches!(
+                    size,
+                    (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)
+                )
+            })
+            .unwrap_or((3840, 2160)),
+    };
+    (w > 2560 || h > 1440).then_some(scale)
+}
+
 /// For the Series S profile: the output size to set when none was asked
 /// for (`Ok(Some)`), nothing to change (`Ok(None)`), or why an asked size
 /// will not start (`Err`).
@@ -158,6 +210,24 @@ pub fn run(
         );
         // SAFETY: the title has not started.
         unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
+    }
+    // Guard Series X 4K against built-in render scales above 0.67 (including
+    // when FSR fell back above for missing deps/fsr4/ DLLs): larger-than-1440p
+    // internal targets overflow the title's 2,199 MiB GPU heap (#1017).
+    if let Some(scale) = ignore_4k_render_scale(
+        console,
+        fsr.is_some(),
+        std::env::var("VICTORY_OUTPUT").ok().as_deref(),
+        std::env::var("VICTORY_RENDER_SCALE").ok().as_deref(),
+    ) {
+        let why = format!(
+            "scale {scale} at 3840x2160 exceeds the title's 2199 MiB render-target heap \
+             (max {SERIES_X_4K_MAX_RENDER_SCALE} at 4K; using default 2/3 = 2560x1440 internal)"
+        );
+        tracing::warn!(scale, "VICTORY_RENDER_SCALE ignored: {why}");
+        victory_core::menu::needs_attention("VICTORY_RENDER_SCALE", &why);
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::remove_var("VICTORY_RENDER_SCALE") };
     }
     // With FSR the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
@@ -996,7 +1066,55 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{ignore_ffx_scale, series_s_output, Console};
+    use super::{ignore_4k_render_scale, ignore_ffx_scale, series_s_output, Console};
+
+    #[test]
+    fn series_x_4k_guards_render_scale_above_067_without_fsr() {
+        for output in [Some("3840x2160"), Some("3840X2160"), Some("native"), Some(""), Some("bad")] {
+            for scale in ["0.75", "0.85", "1.0", " 1.0 "] {
+                assert!(
+                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)).is_some(),
+                    "expected guard for output={output:?} scale={scale}"
+                );
+                // Active FSR ignores VICTORY_RENDER_SCALE; do not emit a false warning.
+                assert_eq!(
+                    ignore_4k_render_scale(Console::SeriesX, true, output, Some(scale)),
+                    None,
+                    "expected no guard when FSR active for output={output:?} scale={scale}"
+                );
+            }
+            for safe in [None, Some(""), Some(" "), Some("0.5"), Some("0.6666667"), Some("0.67"), Some("0.4"), Some("1.5"), Some("bad")] {
+                assert_eq!(
+                    ignore_4k_render_scale(Console::SeriesX, false, output, safe),
+                    None,
+                    "expected safe/ignored scale for output={output:?} scale={safe:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn series_x_1440p_and_below_keep_native_render_scale() {
+        for output in [
+            None,
+            Some("2560x1440"),
+            Some("1920x1080"),
+            Some("1664x936"),
+            Some("1280x720"),
+        ] {
+            for scale in ["0.5", "0.67", "0.75", "0.85", "1.0"] {
+                assert_eq!(
+                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)),
+                    None,
+                    "expected allowed scale for output={output:?} scale={scale}"
+                );
+            }
+        }
+        assert_eq!(
+            ignore_4k_render_scale(Console::SeriesS, false, Some("3840x2160"), Some("1.0")),
+            None
+        );
+    }
 
     #[test]
     fn series_s_keeps_stock_ffx_scale() {
