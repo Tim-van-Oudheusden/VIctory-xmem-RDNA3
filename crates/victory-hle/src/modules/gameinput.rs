@@ -2861,6 +2861,17 @@ mod tests {
         slot::<extern "system" fn(*const Reading) -> u32, _>(reading, 0x10)(reading);
     }
 
+    fn without_host_mouse<R>(f: impl FnOnce() -> R) -> R {
+        #[cfg(windows)]
+        {
+            mouse::without_host_mouse(f)
+        }
+        #[cfg(not(windows))]
+        {
+            f()
+        }
+    }
+
     #[test]
     fn ordinal_one_resolves_to_create() {
         let r = HleResolver::new(HostPolicy::none());
@@ -2873,99 +2884,103 @@ mod tests {
 
     #[test]
     fn pads_connect_report_and_disconnect() {
-        let (hub, host) = fake();
-        let log = Log::default();
-        register(hub, GAMEPAD_KIND, 2, &log);
-        // Blocking enumeration ran before registration returned: with no
-        // host pad the keyboard's stand-in is the only one.
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        without_host_mouse(|| {
+            let (hub, host) = fake();
+            let log = Log::default();
+            register(hub, GAMEPAD_KIND, 2, &log);
+            // Blocking enumeration ran before registration returned: with no
+            // host pad the keyboard's stand-in is the only one.
+            assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
 
-        host.lock().unwrap().pads[1] = Some(PadState {
-            buttons: A,
-            left_x: 0.5,
-            ..Default::default()
+            host.lock().unwrap().pads[1] = Some(PadState {
+                buttons: A,
+                left_x: 0.5,
+                ..Default::default()
+            });
+            hub.poll();
+            assert_eq!(
+                log.lock().unwrap()[1..],
+                [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
+            );
+
+            let first = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(pad(first).buttons, A);
+            assert_eq!(pad(first).left_x, 0.5);
+            // No change, no new reading.
+            hub.poll();
+            let again = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(again, first);
+            release(again);
+
+            std::thread::sleep(Duration::from_millis(2));
+            host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
+            hub.poll();
+            let second = current(hub, GAMEPAD_KIND, 1).unwrap();
+            assert_eq!(pad(second).buttons, B);
+            let (t1, s1) = stamp(first);
+            let (t2, s2) = stamp(second);
+            assert!(t2 > t1 && s2 == s1 + 1);
+            assert!(t2 <= now());
+
+            // The title's edge check: previous of current, and back again.
+            assert_eq!(walk(hub, 0x30, second), Ok(first));
+            assert_eq!(walk(hub, 0x28, first), Ok(second));
+            assert_eq!(walk(hub, 0x28, second), Err(READING_NOT_FOUND));
+            assert_eq!(walk(hub, 0x30, first), Err(READING_NOT_FOUND));
+            for r in [first, first, second, second] {
+                release(r);
+            }
+
+            host.lock().unwrap().pads[1] = None;
+            hub.poll();
+            assert_eq!(
+                log.lock().unwrap()[3..],
+                [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
+            );
+            assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
+            // The stand-in is back, at rest.
+            let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(pad(rest), PadState::default());
+            release(rest);
         });
-        hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[1..],
-            [(1, STATUS_CONNECTED, 0), (FALLBACK, 0, STATUS_CONNECTED)]
-        );
-
-        let first = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(pad(first).buttons, A);
-        assert_eq!(pad(first).left_x, 0.5);
-        // No change, no new reading.
-        hub.poll();
-        let again = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(again, first);
-        release(again);
-
-        std::thread::sleep(Duration::from_millis(2));
-        host.lock().unwrap().pads[1].as_mut().unwrap().buttons = B;
-        hub.poll();
-        let second = current(hub, GAMEPAD_KIND, 1).unwrap();
-        assert_eq!(pad(second).buttons, B);
-        let (t1, s1) = stamp(first);
-        let (t2, s2) = stamp(second);
-        assert!(t2 > t1 && s2 == s1 + 1);
-        assert!(t2 <= now());
-
-        // The title's edge check: previous of current, and back again.
-        assert_eq!(walk(hub, 0x30, second), Ok(first));
-        assert_eq!(walk(hub, 0x28, first), Ok(second));
-        assert_eq!(walk(hub, 0x28, second), Err(READING_NOT_FOUND));
-        assert_eq!(walk(hub, 0x30, first), Err(READING_NOT_FOUND));
-        for r in [first, first, second, second] {
-            release(r);
-        }
-
-        host.lock().unwrap().pads[1] = None;
-        hub.poll();
-        assert_eq!(
-            log.lock().unwrap()[3..],
-            [(1, 0, STATUS_CONNECTED), (FALLBACK, STATUS_CONNECTED, 0)]
-        );
-        assert_eq!(current(hub, GAMEPAD_KIND, 1), Err(DEVICE_DISCONNECTED));
-        // The stand-in is back, at rest.
-        let rest = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(pad(rest), PadState::default());
-        release(rest);
     }
 
     #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
-        let (hub, host) = fake();
-        let log = Log::default();
-        register(hub, KEYBOARD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
+        without_host_mouse(|| {
+            let (hub, host) = fake();
+            let log = Log::default();
+            register(hub, KEYBOARD_KIND, 2, &log);
+            assert_eq!(*log.lock().unwrap(), [(KEYBOARD, STATUS_CONNECTED, 0)]);
 
-        let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
-        host.lock().unwrap().keys = keys.clone();
-        hub.poll();
-        let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
-        let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
-        let state =
-            slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
-        assert_eq!(count(r), 4);
-        let mut got = [KeyState::default(); 8];
-        assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
-        assert_eq!(got[..4], keys[..]);
-        release(r);
+            let keys = vec![key(b'W'), key(0x0D), key(b'L'), key(b'C')];
+            host.lock().unwrap().keys = keys.clone();
+            hub.poll();
+            let r = current(hub, KEYBOARD_KIND, KEYBOARD).unwrap();
+            let count = slot::<extern "system" fn(*const Reading) -> u32, _>(r, 0x70);
+            let state =
+                slot::<extern "system" fn(*const Reading, u32, *mut KeyState) -> u32, _>(r, 0x78);
+            assert_eq!(count(r), 4);
+            let mut got = [KeyState::default(); 8];
+            assert_eq!(state(r, 8, got.as_mut_ptr()), 4);
+            assert_eq!(got[..4], keys[..]);
+            release(r);
 
-        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        assert_eq!(
-            pad(r),
-            PadState {
-                buttons: A,
-                left_y: 1.0,
-                right_x: 1.0,
-                right_trigger: 1.0,
-                ..Default::default()
-            }
-        );
-        release(r);
-        // A keyboard reading is no gamepad reading.
-        assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            assert_eq!(
+                pad(r),
+                PadState {
+                    buttons: A,
+                    left_y: 1.0,
+                    right_x: 1.0,
+                    right_trigger: 1.0,
+                    ..Default::default()
+                }
+            );
+            release(r);
+            // A keyboard reading is no gamepad reading.
+            assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+        });
     }
 
     /// The keys' axes go into the stand-in's reading where they are further
@@ -3009,37 +3024,39 @@ mod tests {
 
     #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
-        let (hub, host) = fake_with(true);
-        let log = Log::default();
-        register(hub, GAMEPAD_KIND, 2, &log);
-        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
-        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
-            Value::Pad(p) => *p,
-            Value::Keys(_) => unreachable!(),
-        };
-        host.lock().unwrap().keys = vec![key(b'D')];
-        hub.poll();
-        assert_eq!(pad(hub).left_x, 1.0);
-        // A pad is switched on, in any slot: its input arrives, beside the
-        // keyboard's, and no device comes or goes.
-        host.lock().unwrap().pads[2] = Some(PadState {
-            buttons: A,
-            left_y: -0.5,
-            ..Default::default()
+        without_host_mouse(|| {
+            let (hub, host) = fake_with(true);
+            let log = Log::default();
+            register(hub, GAMEPAD_KIND, 2, &log);
+            assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+            let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+                Value::Pad(p) => *p,
+                Value::Keys(_) => unreachable!(),
+            };
+            host.lock().unwrap().keys = vec![key(b'D')];
+            hub.poll();
+            assert_eq!(pad(hub).left_x, 1.0);
+            // A pad is switched on, in any slot: its input arrives, beside the
+            // keyboard's, and no device comes or goes.
+            host.lock().unwrap().pads[2] = Some(PadState {
+                buttons: A,
+                left_y: -0.5,
+                ..Default::default()
+            });
+            hub.poll();
+            let p = pad(hub);
+            assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
+            let device: *const Device = &hub.devices[FALLBACK];
+            set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+            assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+            // And off again.
+            host.lock().unwrap().pads[2] = None;
+            host.lock().unwrap().keys.clear();
+            hub.poll();
+            assert_eq!(pad(hub), PadState::default());
+            assert_eq!(log.lock().unwrap().len(), 1);
+            assert!(!hub.state().slots[2].connected);
         });
-        hub.poll();
-        let p = pad(hub);
-        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
-        let device: *const Device = &hub.devices[FALLBACK];
-        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
-        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
-        // And off again.
-        host.lock().unwrap().pads[2] = None;
-        host.lock().unwrap().keys.clear();
-        hub.poll();
-        assert_eq!(pad(hub), PadState::default());
-        assert_eq!(log.lock().unwrap().len(), 1);
-        assert!(!hub.state().slots[2].connected);
     }
 
     #[test]
@@ -3195,34 +3212,36 @@ mod tests {
         assert_eq!(mapped.right_trigger, 0.0);
 
         // Mouse pad merges cleanly into the stand-in pad.
-        let (hub, host) = fake_with(true);
-        {
-            let mut h = host.lock().unwrap();
-            h.keys = vec![key(b'W')];
-            h.mouse = PadState {
-                buttons: RIGHT_STICK,
-                left_trigger: 1.0,
-                right_trigger: 1.0,
-                right_x: 0.75,
-                right_y: -0.25,
-                ..Default::default()
-            };
-        }
-        hub.poll();
-        let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
-        let got = pad(r);
-        assert_eq!(got.buttons, RIGHT_STICK);
-        assert_eq!(
-            (
-                got.left_y,
-                got.left_trigger,
-                got.right_trigger,
-                got.right_x,
-                got.right_y
-            ),
-            (1.0, 1.0, 1.0, 0.75, -0.25)
-        );
-        release(r);
+        without_host_mouse(|| {
+            let (hub, host) = fake_with(true);
+            {
+                let mut h = host.lock().unwrap();
+                h.keys = vec![key(b'W')];
+                h.mouse = PadState {
+                    buttons: RIGHT_STICK,
+                    left_trigger: 1.0,
+                    right_trigger: 1.0,
+                    right_x: 0.75,
+                    right_y: -0.25,
+                    ..Default::default()
+                };
+            }
+            hub.poll();
+            let r = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
+            let got = pad(r);
+            assert_eq!(got.buttons, RIGHT_STICK);
+            assert_eq!(
+                (
+                    got.left_y,
+                    got.left_trigger,
+                    got.right_trigger,
+                    got.right_x,
+                    got.right_y
+                ),
+                (1.0, 1.0, 1.0, 0.75, -0.25)
+            );
+            release(r);
+        });
 
         let mut look = MouseLook::default();
         let (rx, ry) = look.step(20, -10, POLL, 1.0, false);

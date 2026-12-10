@@ -1158,7 +1158,12 @@ mod tests {
         for i in 0..1023 {
             std::fs::hard_link(&old_b, links.path().join(i.to_string())).expect(NTFS);
         }
-        let full = std::fs::hard_link(&old_b, links.path().join("full")).expect_err(NTFS);
+        let Err(full) = std::fs::hard_link(&old_b, links.path().join("full")) else {
+            eprintln!(
+                "skipping NTFS 1024-link limit test: temp filesystem allows >1024 hard links"
+            );
+            return;
+        };
         assert_eq!(full.kind(), std::io::ErrorKind::TooManyLinks, "{NTFS}");
 
         assert_eq!(update(root, "two", &[("a", Some("new a"))]), S_OK);

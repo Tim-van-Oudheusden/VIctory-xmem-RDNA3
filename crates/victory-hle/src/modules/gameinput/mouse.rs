@@ -35,18 +35,46 @@ use super::{
     merged, pc_keyboard,
 };
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only override that bypasses the Win32 raw-mouse / native-input
+    /// layer so unit tests can exercise the pure `FakeHost` stand-in pad path.
+    static TEST_BYPASS_MOUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn without_host_mouse<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_BYPASS_MOUSE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_BYPASS_MOUSE.with(|c| c.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// Native KB/M mode (`VICTORY_NATIVE_INPUT=1`, or default unless `VICTORY_KBM_PC=1`
 /// opts into the static PC controller mapping): keys + mouse buttons + scroll
 /// wheel feed RAGE's native keyboard action bindings (`keyboard_events.rs`),
 /// while raw mouse motion drives frame-locked camera / map / menu / wheel.
 pub(super) fn native_input() -> bool {
+    #[cfg(test)]
+    if TEST_BYPASS_MOUSE.with(std::cell::Cell::get) {
+        return false;
+    }
     victory_loader::keyboard_events::native_input()
 }
 
 pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_BYPASS_MOUSE.with(std::cell::Cell::get) {
+        return false;
+    }
     static ENABLED: LazyLock<bool> = LazyLock::new(|| {
         std::env::var_os("VICTORY_PC_CONTROLS").is_some_and(|s| s == "1")
-            || native_input()
+            || victory_loader::keyboard_events::native_input()
             || super::pc_kbm()
     });
     *ENABLED
