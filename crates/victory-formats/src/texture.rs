@@ -740,6 +740,24 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        if detile_avx2_enabled() {
+            self.walk_impl::<DETILE, true>(src, dst, mip, slice, row_pitch, depth_pitch)
+        } else {
+            self.walk_impl::<DETILE, false>(src, dst, mip, slice, row_pitch, depth_pitch)
+        }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn walk_avx2<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
         self.walk_impl::<DETILE, true>(src, dst, mip, slice, row_pitch, depth_pitch)
     }
 
@@ -961,6 +979,21 @@ pub(crate) struct Format {
 ///
 /// shortcut: those formats have no layout here; add them when a title uses
 /// one.
+fn parse_detile_avx2_switch(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// Opt-in 64 KiB BCn AVX2 detile/tile fast path (`VICTORY_DETILE_AVX2=1`, default OFF).
+pub fn detile_avx2_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_detile_avx2_switch(std::env::var("VICTORY_DETILE_AVX2").ok().as_deref()))
+}
+
 /// Zero-allocation stack plan for 64 KiB AVX2 detiling/tiling
 /// (`SW_64KB_S`, `SW_64KB_D`, `SW_64KB_S_T`, `SW_64KB_D_T`, `SW_64KB_Z_X`,
 /// `SW_64KB_S_X`, `SW_64KB_D_X`, `SW_64KB_R_X`).
@@ -3028,6 +3061,24 @@ mod tests {
     }
 
     #[test]
+    fn detile_avx2_switch_defaults_off_and_parses_opt_in() {
+        assert!(!parse_detile_avx2_switch(None));
+        assert!(!parse_detile_avx2_switch(Some("")));
+        assert!(!parse_detile_avx2_switch(Some("0")));
+        assert!(!parse_detile_avx2_switch(Some("off")));
+        assert!(!parse_detile_avx2_switch(Some("false")));
+        assert!(!parse_detile_avx2_switch(Some("no")));
+        assert!(parse_detile_avx2_switch(Some("1")));
+        assert!(parse_detile_avx2_switch(Some(" 1 ")));
+        assert!(parse_detile_avx2_switch(Some("on")));
+        assert!(parse_detile_avx2_switch(Some("true")));
+        assert!(parse_detile_avx2_switch(Some("YES")));
+        if std::env::var_os("VICTORY_DETILE_AVX2").is_none() {
+            assert!(!detile_avx2_enabled());
+        }
+    }
+
+    #[test]
     fn detile_64kb_bcn_avx2_bit_exact_against_reference_offset() {
         let swizzles = [
             Swizzle::SW_64KB_S,
@@ -3101,6 +3152,22 @@ mod tests {
                                     depth_pitch,
                                 );
 
+                                let mut got_avx2 = vec![0xCCu8; depth_pitch];
+                                layout
+                                    .walk_avx2::<true>(
+                                        &tiled_src,
+                                        &mut got_avx2,
+                                        mip,
+                                        slice,
+                                        row_pitch,
+                                        depth_pitch,
+                                    )
+                                    .unwrap();
+                                assert_eq!(
+                                    got_avx2, expected,
+                                    "avx2 detile mismatch: {swizzle:?} {element_bytes}B {pipes:?} pbx={pbx} {width}x{height} mip={mip} slice={slice}"
+                                );
+
                                 let mut got_default = vec![0xCCu8; depth_pitch];
                                 layout
                                     .detile(
@@ -3114,7 +3181,7 @@ mod tests {
                                     .unwrap();
                                 assert_eq!(
                                     got_default, expected,
-                                    "detile mismatch: {swizzle:?} {element_bytes}B {pipes:?} pbx={pbx} {width}x{height} mip={mip} slice={slice}"
+                                    "default detile mismatch: {swizzle:?} {element_bytes}B {pipes:?} pbx={pbx} {width}x{height} mip={mip} slice={slice}"
                                 );
 
                                 // Round-trip tile check against legacy tile path.
@@ -3131,18 +3198,18 @@ mod tests {
                                     )
                                     .unwrap();
                                 layout
-                                    .tile(
+                                    .walk_avx2::<false>(
+                                        &expected,
                                         &mut tiled_got,
                                         mip,
                                         slice,
-                                        &expected,
                                         row_pitch,
                                         depth_pitch,
                                     )
                                     .unwrap();
                                 assert_eq!(
                                     tiled_got, tiled_ref,
-                                    "tile mismatch: {swizzle:?} {element_bytes}B {pipes:?} pbx={pbx} {width}x{height} mip={mip} slice={slice}"
+                                    "avx2 tile mismatch: {swizzle:?} {element_bytes}B {pipes:?} pbx={pbx} {width}x{height} mip={mip} slice={slice}"
                                 );
                             }
                         }
@@ -3194,7 +3261,7 @@ mod tests {
                 // Warm up & verify bit-exact equality.
                 l.walk_legacy::<true>(&tiled, &mut lin_old, 0, 0, row, lin_len)
                     .unwrap();
-                l.detile(&tiled, 0, 0, &mut lin_new, row, lin_len).unwrap();
+                l.walk_avx2::<true>(&tiled, &mut lin_new, 0, 0, row, lin_len).unwrap();
                 assert_eq!(lin_new, lin_old);
 
                 let t0 = std::time::Instant::now();
@@ -3213,11 +3280,11 @@ mod tests {
 
                 let t1 = std::time::Instant::now();
                 for _ in 0..runs {
-                    l.detile(
+                    l.walk_avx2::<true>(
                         std::hint::black_box(&tiled),
-                        0,
-                        0,
                         &mut lin_new,
+                        0,
+                        0,
                         row,
                         lin_len,
                     )
