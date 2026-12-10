@@ -139,7 +139,7 @@ _CURATED: dict[str, SettingMeta] = {
         group="Essential",
         summary=(
             "Applies a balanced bundle of graphics, shadow, and draw-distance settings from presets/*.conf. "
-            "Individual settings you pick below override the preset."
+            "Picking a named preset resets those settings; editing any of them switches to Custom and keeps your overrides."
         ),
         default_label="Default (Game's native console settings)",
         choice_labels={
@@ -148,6 +148,7 @@ _CURATED: dict[str, SettingMeta] = {
             "medium": "Medium — Balanced visuals, full textures, RT off (12–16 GB GPUs)",
             "high": "High — Crisp shadows & detail, FSR Quality, RT off (16 GB+ GPUs)",
             "ultra": "Ultra — Full console detail + ray tracing on, FSR Balanced (16–20 GB+)",
+            "custom": "Custom — Your own materialized preset & individual overrides",
         },
         impacts=("FPS: High", "VRAM: High"),
     ),

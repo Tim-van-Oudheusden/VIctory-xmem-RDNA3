@@ -207,6 +207,10 @@ pub fn enabled() -> bool {
     !crate::bench::running() && std::env::var("VICTORY_MENU").map_or(true, |v| v.trim() != "0")
 }
 
+/// Special `VICTORY_PRESET` value meaning preset-owned settings are held
+/// directly in `run.conf` rather than loaded from `presets/<name>.conf`.
+const CUSTOM_PRESET: &str = "custom";
+
 /// The menu's state: a value (or none) for each setting, and the selected
 /// row.
 pub struct Menu {
@@ -257,7 +261,10 @@ impl Menu {
     }
 
     /// Fills rows the menu file and environment leave unset from the selected
-    /// preset, so the menu shows the values that will apply.
+    /// preset, so the menu shows the values that will apply. If explicit
+    /// `run.conf` overrides already diverge from the named preset, display
+    /// `custom` on the preset row while leaving `explicit` untouched until an
+    /// edit occurs.
     fn fill_from_preset(&mut self) {
         let Some(row) = self.preset_row() else { return };
         let Some(name) = self.values[row].clone() else {
@@ -275,15 +282,25 @@ impl Menu {
                 self.values[row] = Some(value);
             }
         }
+        if self.matching_named_preset().as_deref() != Some(name.as_str()) {
+            self.values[row] = Some(CUSTOM_PRESET.to_owned());
+        }
     }
 
-    /// Applies the selected preset after its row changed, clearing the rows
-    /// the old preset set first.
+    /// Applies the selected preset after its row changed. Selecting a named
+    /// preset or clearing it resets preset-owned rows; selecting `custom`
+    /// materializes the current effective preset-owned rows into `explicit`.
     fn apply_preset_change(&mut self) {
         let Some(row) = self.preset_row() else { return };
+        let selected = self.values[row].clone();
+        if selected.as_deref() == Some(CUSTOM_PRESET) {
+            self.materialize_preset_rows();
+            self.explicit[row] = Some(CUSTOM_PRESET.to_owned());
+            return;
+        }
         self.clear_preset_values();
-        self.explicit[row] = self.values[row].clone();
-        let Some(name) = self.values[row].clone() else {
+        self.explicit[row] = selected.clone();
+        let Some(name) = selected else {
             return;
         };
         let Some((_, values)) = self.presets.iter().find(|(n, _)| *n == name) else {
@@ -304,20 +321,106 @@ impl Menu {
             .position(|s| s.name == "VICTORY_PRESET")
     }
 
-    fn clear_preset_values(&mut self) {
-        let mut names = Vec::new();
+    fn preset_owned_rows(&self) -> Vec<usize> {
+        let mut names: Vec<&str> = Vec::new();
         for (_, values) in &self.presets {
             for (name, _) in values {
-                if !names.contains(name) {
-                    names.push(name.clone());
+                if !names.contains(&name.as_str()) {
+                    names.push(name.as_str());
                 }
             }
         }
-        for (row, setting) in self.settings.iter().enumerate() {
-            if setting.name != "VICTORY_PRESET" && names.contains(&setting.name) {
-                self.values[row] = None;
-                self.explicit[row] = None;
+        self.settings
+            .iter()
+            .enumerate()
+            .filter_map(|(row, s)| {
+                (s.name != "VICTORY_PRESET" && names.contains(&s.name.as_str())).then_some(row)
+            })
+            .collect()
+    }
+
+    fn resolved_for<'a>(&'a self, row: usize, raw: Option<&'a str>) -> Option<&'a str> {
+        if let Some(val) = raw.filter(|s| !s.is_empty()) {
+            Some(val)
+        } else if !self.settings[row].default.is_empty() {
+            Some(self.settings[row].default.as_str())
+        } else {
+            None
+        }
+    }
+
+    fn matching_named_preset(&self) -> Option<String> {
+        let owned = self.preset_owned_rows();
+        if owned.is_empty() {
+            return None;
+        }
+        for (name, values) in &self.presets {
+            let all_match = owned.iter().all(|&row| {
+                let setting_name = self.settings[row].name.as_str();
+                let preset_val = values
+                    .iter()
+                    .find(|(k, _)| k == setting_name)
+                    .map(|(_, v)| v.as_str());
+                self.resolved_for(row, self.values[row].as_deref())
+                    == self.resolved_for(row, preset_val)
+            });
+            if all_match {
+                return Some(name.clone());
             }
+        }
+        None
+    }
+
+    fn materialize_preset_rows(&mut self) {
+        for row in self.preset_owned_rows() {
+            self.explicit[row] = self.values[row].clone();
+        }
+    }
+
+    /// Keeps `VICTORY_PRESET` in sync after a non-preset setting row changes:
+    /// editing a preset-owned setting while a preset is active materializes
+    /// the remaining preset values and switches `VICTORY_PRESET` to `custom`,
+    /// or collapses cleanly back to a named preset if all preset-owned rows
+    /// match it again.
+    fn reconcile_preset_after_row_edit(&mut self, edited_row: usize) {
+        let Some(preset_row) = self.preset_row() else {
+            return;
+        };
+        let owned = self.preset_owned_rows();
+        if !owned.contains(&edited_row) {
+            return;
+        }
+        if self.values[preset_row].is_none() {
+            return;
+        }
+        if let Some(matched) = self.matching_named_preset() {
+            let preset_values = self
+                .presets
+                .iter()
+                .find(|(n, _)| *n == matched)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default();
+            for row in owned {
+                let setting_name = self.settings[row].name.as_str();
+                self.explicit[row] = None;
+                self.values[row] = preset_values
+                    .iter()
+                    .find(|(k, _)| k == setting_name)
+                    .map(|(_, v)| v.clone());
+            }
+            self.values[preset_row] = Some(matched.clone());
+            self.explicit[preset_row] = Some(matched);
+        } else {
+            self.materialize_preset_rows();
+            self.values[preset_row] = Some(CUSTOM_PRESET.to_owned());
+            self.explicit[preset_row] = Some(CUSTOM_PRESET.to_owned());
+        }
+    }
+
+    fn clear_preset_values(&mut self) {
+        for row in self.preset_owned_rows() {
+            self.values[row] = None;
+            self.explicit[row] = None;
         }
     }
 
@@ -435,8 +538,8 @@ impl Menu {
         self.explicit[self.selected] = self.values[self.selected].clone();
         if name == "VICTORY_PRESET" {
             self.apply_preset_change();
-        } else if self.values[self.selected].is_none() {
-            self.fill_from_preset();
+        } else {
+            self.reconcile_preset_after_row_edit(self.selected);
         }
     }
 
@@ -453,8 +556,8 @@ impl Menu {
         }
         if preset {
             self.clear_preset_values();
-        } else {
-            self.fill_from_preset();
+        } else if self.selected < self.settings.len() {
+            self.reconcile_preset_after_row_edit(self.selected);
         }
     }
 
@@ -923,5 +1026,128 @@ mod tests {
             ["one two", "three four five"]
         );
         assert!(wrap("", 7, 2).is_empty());
+    }
+
+    #[test]
+    fn editing_a_preset_row_switches_to_custom_and_preserves_other_preset_rows() {
+        const PRESETS: &str = "\
+# Preset.
+# choices: potato|high|custom
+VICTORY_PRESET=
+
+# Output.
+# choices: 1920x1080|2560x1440
+VICTORY_OUTPUT=2560x1440
+
+# FSR.
+# choices: quality|balanced|performance
+VICTORY_FSR=
+
+# LOD.
+# choices: 0.05|0.75|1.0
+VICTORY_LOD_SCALE=1.0
+
+# Cull.
+# choices: 1.0|2.0|16.0
+VICTORY_SMALL_CULL=1.0
+";
+        let mut m = Menu::new(parse_defs(PRESETS), "");
+        m.presets = vec![
+            (
+                "potato".into(),
+                vec![
+                    ("VICTORY_FSR".into(), "performance".into()),
+                    ("VICTORY_LOD_SCALE".into(), "0.05".into()),
+                    ("VICTORY_SMALL_CULL".into(), "16.0".into()),
+                ],
+            ),
+            (
+                "high".into(),
+                vec![
+                    ("VICTORY_FSR".into(), "quality".into()),
+                    ("VICTORY_LOD_SCALE".into(), "0.75".into()),
+                    ("VICTORY_SMALL_CULL".into(), "2.0".into()),
+                ],
+            ),
+        ];
+
+        // Select `high`.
+        m.selected = 0;
+        m.change(2);
+        assert_eq!(m.value(0), Some("high"));
+        assert_eq!(m.value(2), Some("quality"));
+        assert_eq!(m.value(3), Some("0.75"));
+        assert_eq!(m.value(4), Some("2.0"));
+
+        // Changing a non-preset setting (`VICTORY_OUTPUT`) keeps `high`.
+        m.selected = 1;
+        m.change(1);
+        assert_eq!(m.value(1), Some("1920x1080"));
+        assert_eq!(m.value(0), Some("high"));
+
+        // Resetting `VICTORY_FSR` to Off (`None`) materializes the rest of `high`
+        // and switches `VICTORY_PRESET` to `custom` instead of re-filling `quality`.
+        m.selected = 2;
+        m.reset();
+        assert_eq!(m.value(0), Some("custom"));
+        assert_eq!(m.value(2), None);
+        assert_eq!(m.value(3), Some("0.75"));
+        assert_eq!(m.value(4), Some("2.0"));
+        let saved = m.apply("");
+        assert!(saved.contains("VICTORY_PRESET=custom\n"));
+        assert!(saved.contains("VICTORY_OUTPUT=1920x1080\n"));
+        assert!(!saved.contains("VICTORY_FSR="));
+        assert!(saved.contains("VICTORY_LOD_SCALE=0.75\n"));
+        assert!(saved.contains("VICTORY_SMALL_CULL=2.0\n"));
+
+        // Changing `VICTORY_FSR` back to `quality` snaps cleanly back to `high`.
+        m.selected = 2;
+        m.change(1);
+        assert_eq!(m.value(2), Some("quality"));
+        assert_eq!(m.value(0), Some("high"));
+        let back = m.apply(&saved);
+        assert!(back.contains("VICTORY_PRESET=high\n"));
+        assert!(back.contains("#VICTORY_LOD_SCALE=0.75\n"));
+        assert!(back.contains("#VICTORY_SMALL_CULL=2.0\n"));
+        assert!(back.contains("VICTORY_OUTPUT=1920x1080\n"));
+    }
+
+    #[test]
+    fn loaded_preset_with_diverging_override_displays_custom_without_mutating_disk() {
+        const PRESETS: &str = "\
+# Preset.
+# choices: high|custom
+VICTORY_PRESET=
+
+# FSR.
+# choices: quality|balanced
+VICTORY_FSR=
+
+# RT.
+VICTORY_BVH_BUILDER=1
+";
+        let conf = "VICTORY_PRESET=high\nVICTORY_BVH_BUILDER=1\n";
+        let mut m = Menu::new(parse_defs(PRESETS), conf);
+        m.presets = vec![(
+            "high".into(),
+            vec![
+                ("VICTORY_FSR".into(), "quality".into()),
+                ("VICTORY_BVH_BUILDER".into(), "0".into()),
+            ],
+        )];
+        m.fill_from_preset();
+        assert_eq!(m.value(0), Some("custom"));
+        assert_eq!(m.value(1), Some("quality"));
+        assert_eq!(m.value(2), Some("1"));
+        // Read-only load produces zero diff until the user changes something.
+        assert_eq!(m.apply(conf), conf);
+
+        // Turning FSR off saves VICTORY_PRESET=custom, keeps BVH=1, leaves FSR unset.
+        m.selected = 1;
+        m.reset();
+        let saved = m.apply(conf);
+        assert!(saved.contains("VICTORY_PRESET=custom\n"));
+        assert!(saved.contains("VICTORY_BVH_BUILDER=1\n"));
+        assert!(!saved.contains("VICTORY_FSR="));
     }
 }

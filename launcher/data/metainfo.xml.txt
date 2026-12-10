@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-10">
       <description>
+        <p>Switch Quality Preset automatically to Custom when any preset-controlled setting is edited, materializing the remaining preset values into run.conf so overrides (including turning off FSR 4) take effect cleanly without silent preset inheritance. Selecting a named preset now cleanly resets previous preset overrides, and preset-owned rows visibly display their active preset values.</p>
+      </description>
+    </release>
+    <release version="0.2.6" date="2026-12-10">
+      <description>
         <p>Add an optional --play (-p) command-line flag and desktop right-click action ("Play VIctory Immediately") to boot the game directly with your saved repository, Gamescope, and Nix shell settings without opening the launcher window. Supports --run-stale, --no-gamescope, --repo, --dry-run, and optional KEY=VALUE overrides.</p>
       </description>
     </release>
