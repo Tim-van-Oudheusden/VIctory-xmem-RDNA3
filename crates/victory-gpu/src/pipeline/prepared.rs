@@ -291,12 +291,20 @@ pub(super) fn rectangle(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, String>
     made
 }
 
+// A valid live PSO does not depend on the driver's ability to export its cache.
 fn cache_blob_result<T, E>(
     result: Result<T, E>,
-    _live: bool,
-    _unavailable: impl FnOnce(E),
+    live: bool,
+    unavailable: impl FnOnce(E),
 ) -> Result<Option<T>, E> {
-    result.map(Some)
+    match result {
+        Ok(blob) => Ok(Some(blob)),
+        Err(error) if live => {
+            unavailable(error);
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn pipeline(
