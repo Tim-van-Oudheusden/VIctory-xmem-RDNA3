@@ -1539,6 +1539,24 @@ fn give_batch_buffers(buffers: Vec<ID3D12Resource>) {
 }
 
 /// A host command list and its allocator, always used together.
+/// Process-wide latch set once any `ExecuteIndirect` with a non-null count
+/// buffer has ever been recorded. While `false`, title indirect argument
+/// buffers are read exclusively by our compute clamp pass (never directly by
+/// `ExecuteIndirect` on PFP), which finishes via `waits::CLAMPED` before draws
+/// begin.
+static ANY_INDIRECT_COUNT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Records that an `ExecuteIndirect` with a title count buffer ran.
+pub(crate) fn mark_indirect_count() {
+    ANY_INDIRECT_COUNT.store(true, Ordering::Release);
+}
+
+/// Whether any `ExecuteIndirect` with a title count buffer has been recorded.
+pub(crate) fn had_any_indirect_count() -> bool {
+    ANY_INDIRECT_COUNT.load(Ordering::Acquire)
+}
+
 pub(crate) struct HostList {
     #[cfg(feature = "diagnostics")]
     pub(crate) gpuvm: Mutex<crate::gpuvm::Uses>,

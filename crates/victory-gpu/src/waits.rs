@@ -329,12 +329,17 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     // COMPUTE_SHADING=0x80, RAYTRACING=0x100, EXECUTE_INDIRECT=0x800,
     // ALL_SHADING=0x1000, NON_PIXEL_SHADING=0x2000,
     // EMIT_RT_POSTBUILD_INFO=0x4000, BUILD_RT_AS=0x800000, COPY_RT_AS=0x1000000.
-    const NON_PIXEL_DRAW: u32 = 0x2 | 0x4 | 0x8 | 0x800;
+    // `EXECUTE_INDIRECT` (0x800) is tracked separately via `INDIRECT_BEFORE`
+    // rather than folded into `NON_PIXEL_DRAW`/`COMPUTING`: when no count-buffer
+    // `ExecuteIndirect` exists, title indirect argument buffers are read only
+    // by our compute clamp pass (already drained by `waits::CLAMPED`), so
+    // `EXECUTE_INDIRECT -> ALL_SHADING` WAR barriers need not drain VS/CS.
+    const NON_PIXEL_DRAW: u32 = 0x2 | 0x4 | 0x8;
     const PIXEL_DRAW: u32 = 0x2 | 0x10 | 0x20 | 0x40;
     const DRAWING: u32 = NON_PIXEL_DRAW | PIXEL_DRAW;
     const RAYTRACING: u32 = 0x100;
     const RT_COMPUTE: u32 = 0x4000 | 0x80_0000 | 0x100_0000;
-    const COMPUTING: u32 = 0x80 | 0x800 | RT_COMPUTE;
+    const COMPUTING: u32 = 0x80 | RT_COMPUTE;
     const COMPUTING_AFTER: u32 = 0x80 | RT_COMPUTE;
     const ALL_SHADING: u32 = 0x1000;
     const NON_PIXEL_SHADING: u32 = 0x2000;
@@ -372,6 +377,7 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     }
     let allowed_before = DRAWING
         | COMPUTING
+        | EXECUTE_INDIRECT_SYNC
         | SHADING
         | CLEAR_UAV_SYNC
         | if kind == BUFFER { COPY_SYNC } else { 0 };
@@ -466,7 +472,7 @@ fn waited(kind: u32, scope: Scope) -> u32 {
     if !after_read_only {
         after |= AFTER_WRITE;
     }
-    let allowed_after = DRAWING | COMPUTING | SHADING | COPY_SYNC | CLEAR_UAV_SYNC;
+    let allowed_after = DRAWING | COMPUTING | EXECUTE_INDIRECT_SYNC | SHADING | COPY_SYNC | CLEAR_UAV_SYNC;
     // Split release barriers (`sync_after == NONE` or `access_after == NO_ACCESS`)
     // and barriers naming unhandled stages (e.g. `ALL`, `RESOLVE`, video) keep
     // full `ALL_SHADING` scope.
@@ -582,6 +588,7 @@ pub(crate) fn after_barrier(
     after_writes: bool,
     asked: Asked,
     flush_rb: bool,
+    indirect_before: bool,
 ) -> D3D12_GLOBAL_BARRIER {
     let mut sync_before = sync_before_mask(before).0;
     let mut access_before = if before != 0 {
@@ -589,7 +596,7 @@ pub(crate) fn after_barrier(
     } else {
         0
     };
-    if asked.indirect_before() {
+    if indirect_before {
         sync_before |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
     }
     if asked.copy_before() {
@@ -670,9 +677,14 @@ pub(crate) fn after_barrier(
 /// Execution-only WAR barrier for a title `barrier_groups` call, preserving
 /// `EXECUTE_INDIRECT` before and `EXECUTE_INDIRECT`/`INDEX_INPUT`/`COPY`/`RT`/`DS` after.
 #[cfg(windows)]
-pub(crate) fn after_war_barrier(before: u8, after: u8, asked: Asked) -> D3D12_GLOBAL_BARRIER {
+pub(crate) fn after_war_barrier(
+    before: u8,
+    after: u8,
+    asked: Asked,
+    indirect_before: bool,
+) -> D3D12_GLOBAL_BARRIER {
     let mut sync_before = sync_before_mask(before).0;
-    if asked.indirect_before() {
+    if indirect_before {
         sync_before |= D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0;
     }
     if asked.copy_before() {
@@ -1198,11 +1210,12 @@ mod tests {
         assert_eq!(Asked::from_word(uav_to_rt.word()), uav_to_rt);
 
         // Buffer EXECUTE_INDIRECT/INDIRECT_ARGUMENT -> ALL_SHADING/UAV (WAR)
-        // must cover both COMPUTE and DRAWS_NON_PIXEL plus `indirect_before()`.
+        // sets `indirect_before()` without forcing `DRAWS_NON_PIXEL | COMPUTE`
+        // unless a count-buffer `ExecuteIndirect` actually read title memory.
         let ind_war = asked(&[[0x800, 0x1000, 0x200, 0x10]]);
         assert!(ind_war.indirect_before());
         assert_eq!(ind_war.writes(), 0);
-        assert_eq!(ind_war.war(), COMPUTE | DRAWS_NON_PIXEL);
+        assert_eq!(ind_war.war(), 0);
         assert_eq!(Asked::from_word(ind_war.word()), ind_war);
 
         // Buffer ALL_SHADING/SRV -> COPY/COPY_DEST (WAR) must carry `copy_after_write()`,
@@ -1233,49 +1246,54 @@ mod tests {
 
         #[cfg(windows)]
         {
-            let b = after_barrier(0, SHADERS, true, rt_to_uav, true);
+            let b = after_barrier(0, SHADERS, true, rt_to_uav, true, false);
             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
             assert!(!b.SyncBefore.contains(D3D12_BARRIER_SYNC_DEPTH_STENCIL));
             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
             assert!(!b.AccessBefore.contains(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE));
 
-            let b = after_barrier(SHADERS, uav_to_rt.after_stages(), uav_to_rt.after_writes(), uav_to_rt, false);
+            let b = after_barrier(SHADERS, uav_to_rt.after_stages(), uav_to_rt.after_writes(), uav_to_rt, false, false);
             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_RENDER_TARGET));
             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_DEPTH_STENCIL));
             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_ALL_SHADING));
             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_RENDER_TARGET));
 
-            let b = after_barrier(SHADERS, finals.after_stages(), finals.after_writes(), finals, false);
+            let b = after_barrier(SHADERS, finals.after_stages(), finals.after_writes(), finals, false, false);
             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
             assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
             assert!(!b.SyncAfter.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
 
-            let b = after_barrier(COMPUTE, uav_to_copy_src.after_stages(), false, uav_to_copy_src, false);
+            let b = after_barrier(COMPUTE, uav_to_copy_src.after_stages(), false, uav_to_copy_src, false, false);
             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
             assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE);
 
-            let b = after_barrier(0, SHADERS, false, buf_copy, false);
+            let b_no_cnt = after_war_barrier(COMPUTE, SHADERS, ind_war, false);
+            assert!(!b_no_cnt.SyncBefore.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+            let b_with_cnt = after_war_barrier(COMPUTE | DRAWS_NON_PIXEL, SHADERS, ind_war, true);
+            assert!(b_with_cnt.SyncBefore.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
+
+            let b = after_barrier(0, SHADERS, false, buf_copy, false, false);
             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_COPY));
             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
 
-            let b = after_barrier(COMPUTE, COMPUTE, true, clear_uav, false);
+            let b = after_barrier(COMPUTE, COMPUTE, true, clear_uav, false, false);
             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW));
             assert!(b.AccessBefore.contains(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
 
-            let b = after_war_barrier(COMPUTE | DRAWS_NON_PIXEL, SHADERS, ind_war);
+            let b = after_war_barrier(COMPUTE | DRAWS_NON_PIXEL, SHADERS, ind_war, true);
             assert!(b.SyncBefore.contains(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT));
 
-            let b = after_war_barrier(SHADERS, srv_to_copy.after_stages(), srv_to_copy);
+            let b = after_war_barrier(SHADERS, srv_to_copy.after_stages(), srv_to_copy, false);
             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
 
-            let b = after_barrier(COMPUTE, to_all.after_stages(), to_all.after_writes(), to_all, false);
+            let b = after_barrier(COMPUTE, to_all.after_stages(), to_all.after_writes(), to_all, false, false);
             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));
             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_SOURCE));
             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_COPY_DEST));
 
-            let b = after_barrier(SHADERS, release.after_stages(), release.after_writes(), release, false);
+            let b = after_barrier(SHADERS, release.after_stages(), release.after_writes(), release, false, false);
             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_INDEX_INPUT));
             assert!(b.AccessAfter.contains(D3D12_BARRIER_ACCESS_INDEX_BUFFER));
             assert!(b.SyncAfter.contains(D3D12_BARRIER_SYNC_COPY));

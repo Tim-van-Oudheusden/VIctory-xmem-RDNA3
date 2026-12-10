@@ -2897,11 +2897,17 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 asked.finals(),
             );
         }
+        let need_indirect_before =
+            asked.indirect_before() && crate::host::had_any_indirect_count();
         if precise.is_some()
             && asked.stages() == 0
             && !asked.copy_before()
             && !asked.clear_uav_before()
+            && !need_indirect_before
         {
+            if asked.indirect_before() {
+                crate::waits::count_opt(crate::waits::OPT_SKIPPED);
+            }
             return;
         }
         #[cfg(feature = "diagnostics")]
@@ -2923,8 +2929,13 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 } else {
                     dirty | list.since_tex_wait_for(track_after)
                 };
-                let ask_all = asked.stages();
-                let ask_war = asked.war();
+                let ind_stages = if need_indirect_before {
+                    crate::waits::COMPUTE | crate::waits::DRAWS_NON_PIXEL
+                } else {
+                    0
+                };
+                let ask_all = asked.stages() | ind_stages;
+                let ask_war = asked.war() | ind_stages;
                 let ask_writes = asked.writes();
                 let need_mem = ask_writes & eff_dirty;
                 let need_war = ask_war & ran;
@@ -2955,7 +2966,12 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                     unsafe {
                         crate::waits::record(
                             precise,
-                            &crate::waits::after_war_barrier(need_war, after, asked),
+                            &crate::waits::after_war_barrier(
+                                need_war,
+                                after,
+                                asked,
+                                need_indirect_before,
+                            ),
                         )
                     };
                     if after != 0 {
@@ -2977,6 +2993,7 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                         asked.after_writes(),
                         asked,
                         flush_rb,
+                        need_indirect_before,
                     );
                     if buf_only && !flush_rb && !asked.rb_after() {
                         crate::waits::count_opt(crate::waits::OPT_BUF_RAW);

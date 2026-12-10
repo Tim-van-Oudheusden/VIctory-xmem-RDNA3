@@ -6900,7 +6900,9 @@ impl State {
         }) {
             self.batch = None;
             batch::count(batch::BY_COMPUTE_WRITE);
-            emit_compute_uav_barrier(list, false);
+            if list.since_wait_for(crate::waits::COMPUTE).1 & crate::waits::COMPUTE != 0 {
+                emit_compute_uav_barrier(list, false);
+            }
         }
         if let Some(b) = &mut self.batch {
             match b.table.place(id, offset, kind) {
@@ -7396,7 +7398,9 @@ impl State {
             self.after_dispatch(list, p);
         } else {
             if counter.is_some() {
-                // Count-buffer ExecuteIndirect may launch driver compute work.
+                // Count-buffer ExecuteIndirect reads a title count buffer on PFP
+                // and may launch driver compute work.
+                crate::host::mark_indirect_count();
                 list.ran(crate::waits::COMPUTE);
             }
             self.drew(list, Some(p));

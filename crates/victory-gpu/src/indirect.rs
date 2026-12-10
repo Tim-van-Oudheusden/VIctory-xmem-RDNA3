@@ -843,7 +843,15 @@ pub(crate) fn open_batch(
         signature.as_ref().map(|s| (s, &upload, offset)),
         renew,
     );
-    list.ran_buf_only(crate::waits::COMPUTE);
+    if list.list.precise().is_some() {
+        // `batch::record_sized` just ended with `waits::CLAMPED` (`CS_PARTIAL_FLUSH`),
+        // draining compute execution, and wrote only private scratch/budget buffers
+        // never read by title shaders. Do not poison `list.dirty` with `COMPUTE`
+        // for subsequent title barriers.
+        list.waited_exec_for(crate::waits::COMPUTE, crate::waits::SHADERS);
+    } else {
+        list.ran_buf_only(crate::waits::COMPUTE);
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     let table = unsafe { batch::Table::new(at, base, &ids[..shape.sources], shape) };

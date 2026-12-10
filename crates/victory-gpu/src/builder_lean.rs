@@ -47,7 +47,7 @@ use crate::hwrt::lean_real::LeanReal;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::hwrt::XboxBuildDesc;
+use crate::hwrt::{XboxBuildDesc, XboxPostbuildDesc};
 use crate::object::This;
 
 /// Whether the switch is on (default ON whenever hardware ray tracing is
@@ -78,8 +78,21 @@ pub fn on() -> bool {
     })
 }
 
+/// Whether `hwrt` synthesizes `POSTBUILD_COMPACTED_SIZE` answers directly so
+/// `builder_lean` can skip console BLAS builds that only ask a compacted size
+/// (and their follow-up console copies), eliminating `XboxBvhBuilder.dll` GPU
+/// dispatches when HWRT is active (`VICTORY_HW_RT_SYNTH_POSTBUILD=0` disables).
+pub fn synth_postbuild_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on() && std::env::var_os("VICTORY_HW_RT_SYNTH_POSTBUILD").is_none_or(|v| v != "0")
+    })
+}
+
 /// Console `PERFORM_UPDATE`.
 const PERFORM_UPDATE: u32 = 0x20;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`.
+const POSTBUILD_COMPACTED_SIZE: u32 = 0;
 
 /// What the choice for one build request depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +105,10 @@ pub struct Request {
     pub is_update: bool,
     /// It carries postbuild descriptions: the title reads a size of it.
     pub asks: bool,
+    /// Every postbuild description is `POSTBUILD_COMPACTED_SIZE` with a live
+    /// destination buffer, and `hwrt` will synthesize the 8-byte answer so the
+    /// console builder can be skipped completely.
+    pub can_synth_postbuild: bool,
 }
 
 impl Request {
@@ -103,7 +120,26 @@ impl Request {
             is_tlas: d.inputs.kind == 0,
             is_update: d.inputs.flags & PERFORM_UPDATE != 0,
             asks,
+            can_synth_postbuild: false,
         }
+    }
+
+    /// The request of `d` with its postbuild descriptions: when `synth_on` is
+    /// true and every postbuild description asks `POSTBUILD_COMPACTED_SIZE`
+    /// (`info_type == 0`, `dest_buffer != 0`) for a BLAS, `hwrt` synthesizes
+    /// the 8-byte answer and the console builder is skipped.
+    pub fn of_postbuild(d: &XboxBuildDesc, postbuild: &[XboxPostbuildDesc], synth_on: bool) -> Self {
+        let mut req = Self::of(d, !postbuild.is_empty());
+        if synth_on
+            && !req.is_tlas
+            && !postbuild.is_empty()
+            && postbuild
+                .iter()
+                .all(|p| p.info_type == POSTBUILD_COMPACTED_SIZE && p.dest_buffer != 0)
+        {
+            req.can_synth_postbuild = true;
+        }
+        req
     }
 }
 
@@ -133,7 +169,7 @@ impl Lean {
     /// Classifies one build request against currently tracked real console structures
     /// (VIctory-xmem HWRT — PR #825).
     fn verdict(&self, r: Request) -> Verdict {
-        if !r.asks {
+        if !r.asks || r.can_synth_postbuild {
             Verdict::Skip
         } else if r.is_tlas || (r.is_update && !self.real.contains(&r.source)) {
             Verdict::Lost
@@ -204,8 +240,8 @@ fn with<R>(f: impl FnOnce(&mut Lean) -> R) -> R {
 /// 7 requests lost, 8 builder dispatches dropped (since the last line),
 /// 9 calls the title's export was given in more than one part,
 /// 10 dispatches that read title memory by address with the switch on
-/// ([`walked`]).
-static COUNTS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+/// ([`walked`]), 11 builds skipped via synthesized `POSTBUILD_COMPACTED_SIZE`.
+static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 static FREED_REAL: AtomicU64 = AtomicU64::new(0);
 
 /// The title frees memory before any subsequent builder decision can use it
@@ -264,6 +300,10 @@ pub fn plan(requests: &[Request]) -> Vec<Run> {
     let counts = plan_counts(requests, &runs);
     for (i, n) in counts.into_iter().enumerate() {
         if n != 0 { count(i, n); }
+    }
+    let synth = requests.iter().filter(|r| r.can_synth_postbuild).count() as u64;
+    if synth != 0 {
+        count(11, synth);
     }
     if runs.len() > 1 {
         count(9, 1);
@@ -330,11 +370,12 @@ pub(crate) fn report(frames: f64) {
     let real = with(|l| l.real.len());
     tracing::info!(freed_real = FREED_REAL.load(Ordering::Relaxed), "lean builder: real structures invalidated by title frees");
     tracing::info!(
-        "lean builder: requests kept {} (they ask a size), skipped builds {} / updates {} / top-level {} / \
-         rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), dispatches that read title memory \
-         by address {} (a picture loss if not 0), calls given in parts {}, real structures {real}; per frame \
+        "lean builder: requests kept {} (they ask a size), synth-postbuild skipped {}, skipped builds {} / updates {} / \
+         top-level {} / rehydrates {}, copies kept {} / skipped {}, lost {} (a bug if not 0), dispatches that read title \
+         memory by address {} (a picture loss if not 0), calls given in parts {}, real structures {real}; per frame \
          {dropped:.0} builder dispatches dropped",
         c(0),
+        c(11),
         c(1),
         c(2),
         c(3),
@@ -367,15 +408,15 @@ mod tests {
     use super::*;
 
     fn blas(dest: u64, asks: bool) -> Request {
-        Request { dest, source: dest, is_tlas: false, is_update: false, asks }
+        Request { dest, source: dest, is_tlas: false, is_update: false, asks, can_synth_postbuild: false }
     }
 
     fn update(dest: u64, source: u64, asks: bool) -> Request {
-        Request { dest, source, is_tlas: false, is_update: true, asks }
+        Request { dest, source, is_tlas: false, is_update: true, asks, can_synth_postbuild: false }
     }
 
     fn tlas(dest: u64, asks: bool) -> Request {
-        Request { dest, source: dest, is_tlas: true, is_update: false, asks }
+        Request { dest, source: dest, is_tlas: true, is_update: false, asks, can_synth_postbuild: false }
     }
 
     #[test]
@@ -553,5 +594,41 @@ mod tests {
         assert_eq!(lost, 0);
         assert_eq!(runs, [Run { start: 0, len: 3, keep: true }]);
         assert_eq!(l.real.snapshot(), BTreeSet::from([0x400, 0x500]));
+    }
+
+    #[test]
+    fn synth_postbuild_skips_compacted_size_blas_and_copies_but_keeps_unknown_info() {
+        let mut d: XboxBuildDesc = unsafe { std::mem::zeroed() };
+        d.dest_va = 0x1000;
+        d.inputs.kind = 1;
+        let compact = [XboxPostbuildDesc { dest_buffer: 0x9000, info_type: 0, _pad: 0 }];
+        let other = [XboxPostbuildDesc { dest_buffer: 0x9000, info_type: 1, _pad: 0 }];
+        let zero_dst = [XboxPostbuildDesc { dest_buffer: 0, info_type: 0, _pad: 0 }];
+
+        let r_synth = Request::of_postbuild(&d, &compact, true);
+        assert!(r_synth.asks && r_synth.can_synth_postbuild);
+        let r_off = Request::of_postbuild(&d, &compact, false);
+        assert!(r_off.asks && !r_off.can_synth_postbuild);
+        let r_other = Request::of_postbuild(&d, &other, true);
+        assert!(r_other.asks && !r_other.can_synth_postbuild);
+        let r_zero = Request::of_postbuild(&d, &zero_dst, true);
+        assert!(r_zero.asks && !r_zero.can_synth_postbuild);
+
+        // TLAS never synthesizes postbuild.
+        let mut dt = d;
+        dt.inputs.kind = 0;
+        assert!(!Request::of_postbuild(&dt, &compact, true).can_synth_postbuild);
+
+        let mut l = Lean::default();
+        let (runs, lost) = l.plan(&[r_synth]);
+        assert_eq!(lost, 0);
+        assert_eq!(runs, [Run { start: 0, len: 1, keep: false }]);
+        assert!(!l.copy(0x2000, 0x1000));
+
+        // Unknown info_type still falls back to keeping the console build and its copy.
+        let (runs, lost) = l.plan(&[r_other]);
+        assert_eq!(lost, 0);
+        assert_eq!(runs, [Run { start: 0, len: 1, keep: true }]);
+        assert!(l.copy(0x3000, 0x1000));
     }
 }

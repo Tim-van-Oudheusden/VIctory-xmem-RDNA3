@@ -406,9 +406,17 @@ const SCAN_TOP: &str = r#"
 RWByteAddressBuffer notes : register(u2);
 cbuffer Renew : register(b0) { uint renew; };
 groupshared uint sums[THREADS];
+groupshared uint asked_s[THREADS];
+groupshared uint flat_s[THREADS];
+groupshared uint empty_s[THREADS];
+groupshared uint block_totals[16];
+groupshared uint b_max_asked[16];
+groupshared uint b_sum_asked[16];
+groupshared uint b_flat[16];
+groupshared uint b_empty[16];
+groupshared uint b_big[16];
 groupshared uint start;
 groupshared uint biggest;
-groupshared uint refused;
 [RootSignature(RS)]
 [numthreads(THREADS, 1, 1)]
 void main(uint gi : SV_GroupIndex) {
@@ -419,9 +427,7 @@ void main(uint gi : SV_GroupIndex) {
         flat_meshes = 0;
         empty_dispatches = 0;
         biggest = 0;
-        refused = 0;
     }
-    GroupMemoryBarrierWithGroupSync();
     for (uint base = 0; base == 0 || base < count; base += THREADS) {
         uint n = count > base ? min(count - base, THREADS) : 0u;
         bool active = gi < n;
@@ -439,9 +445,10 @@ void main(uint gi : SV_GroupIndex) {
         if (active) {
 "#;
 
-/// One group after the clamp of its records: the costs summed in lane
-/// order, as the groups of 64 sum theirs, and the budget charged once per
-/// chunk of `THREADS`.
+/// One group after the clamp of its records: the costs summed in lane order
+/// via a 2-to-3-barrier, zero-LDS-atomic hierarchical scan (1-thread fast path
+/// for `n <= 32`, 16x16 block scan for `33..=256`), and the budget charged
+/// once per chunk of `THREADS`.
 ///
 /// The budget and its notes are changed only by atomics, as a group of 64
 /// changes them: the barrier after a pass (`waits::CLAMPED`) waits for
@@ -451,91 +458,169 @@ void main(uint gi : SV_GroupIndex) {
 const SCAN_BOTTOM: &str = r#"
         }
         sums[gi] = cost;
+        asked_s[gi] = (active && kind > 2) ? asked : 0u;
+        flat_s[gi] = active ? flat : 0u;
+        empty_s[gi] = active ? empty : 0u;
         GroupMemoryBarrierWithGroupSync();
-        if (active && kind > 2) {
-            uint was;
-            InterlockedMax(largest_asked, asked, was);
-            InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-        }
-        if (flat + empty > 0) {
-            uint was;
-            InterlockedAdd(flat_meshes, flat, was);
-            InterlockedAdd(empty_dispatches, empty, was);
-        }
-        if (cost >= (1u << 22)) {
-            uint was;
-            InterlockedMax(biggest, cost, was);
-        }
-        // Hillis-Steele: after the step of `d`, each sum holds the costs of the
-        // 2d lanes up to its own, held at BUDGET + 1 as the old loop holds its
-        // total (the sum of two held sums still fits 32 bits). Only as many
-        // steps as the chunk's jobs need: `n` is the same in every thread.
-        for (uint d = 1; d < n; d <<= 1) {
-            uint other = gi >= d ? sums[gi - d] : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            sums[gi] = min(BUDGET + 1u, sums[gi] + other);
-            GroupMemoryBarrierWithGroupSync();
-        }
-        // (With no job, lane 0's cost: 0.)
-        uint total = n > 0 ? sums[n - 1] : 0u;
         uint chunk_renew = base == 0 ? renew : 0u;
-        if (gi == 0) {
-            uint before = 0;
-            if (chunk_renew != 0) {
-                if (chunk_renew > 1) {
-                    notes.Store4(4, budget.Load4(4));
-                    notes.Store2(20, budget.Load2(20));
+        if (n <= 32u) {
+            if (gi == 0) {
+                uint acc = 0u;
+                uint la = largest_asked;
+                uint aa = all_asked;
+                uint fm = flat_meshes;
+                uint ed = empty_dispatches;
+                uint bg = biggest;
+                for (uint j = 0; j < n; j++) {
+                    uint c = sums[j];
+                    if (c >= (1u << 22)) bg = max(bg, c);
+                    acc = min(BUDGET + 1u, acc + c);
+                    sums[j] = acc;
+                    uint a = asked_s[j];
+                    if (a > 0u) {
+                        la = max(la, a);
+                        aa += min(a, 1u << 24);
+                    }
+                    fm += flat_s[j];
+                    ed += empty_s[j];
                 }
-                // Write all budget words with device-scope atomics so GFX12
-                // (where non-atomic stores default to CU scope) never races
-                // with the InterlockedAdd/Max updates below or in later passes.
-                // This is the list's first pass (ordered before later passes by
-                // `waits::CLAMPED_RENEWED`), so `before` is 0 and `budget[0]` is
-                // charged directly without an InterlockedOr/CAS loop.
-                uint prev;
-                budget.InterlockedExchange(0, min(BUDGET, total), prev);
-                budget.InterlockedExchange(4, 0, prev);
-                budget.InterlockedExchange(8, 0, prev);
-                budget.InterlockedExchange(12, 0, prev);
-                budget.InterlockedExchange(16, 0, prev);
-                budget.InterlockedExchange(20, 0, prev);
-                budget.InterlockedExchange(24, 0, prev);
-            } else if (total > 0) {
-                budget.InterlockedOr(0, 0, before);
-                [allow_uav_condition]
-                while (before < BUDGET) {
+                largest_asked = la;
+                all_asked = aa;
+                flat_meshes = fm;
+                empty_dispatches = ed;
+                biggest = bg;
+                uint before = 0u;
+                if (chunk_renew != 0u) {
+                    if (chunk_renew > 1u) {
+                        notes.Store4(4, budget.Load4(4));
+                        notes.Store2(20, budget.Load2(20));
+                    }
                     uint prev;
-                    budget.InterlockedCompareExchange(0, before, min(BUDGET, before + total), prev);
-                    if (prev == before) break;
-                    before = prev;
+                    budget.InterlockedExchange(0, min(BUDGET, acc), prev);
+                    budget.InterlockedExchange(4, 0, prev);
+                    budget.InterlockedExchange(8, 0, prev);
+                    budget.InterlockedExchange(12, 0, prev);
+                    budget.InterlockedExchange(16, 0, prev);
+                    budget.InterlockedExchange(20, 0, prev);
+                    budget.InterlockedExchange(24, 0, prev);
+                } else if (acc > 0u) {
+                    budget.InterlockedOr(0, 0, before);
+                    [allow_uav_condition]
+                    while (before < BUDGET) {
+                        uint prev;
+                        budget.InterlockedCompareExchange(0, before, min(BUDGET, before + acc), prev);
+                        if (prev == before) break;
+                        before = prev;
+                    }
                 }
+                start = before;
             }
-            start = before;
+            GroupMemoryBarrierWithGroupSync();
+        } else {
+            if (gi < 16u) {
+                uint lo = gi << 4;
+                uint hi = min(lo + 16u, n);
+                uint acc = 0u;
+                uint la = 0u;
+                uint aa = 0u;
+                uint fm = 0u;
+                uint ed = 0u;
+                uint bg = 0u;
+                for (uint j = lo; j < hi; j++) {
+                    uint c = sums[j];
+                    if (c >= (1u << 22)) bg = max(bg, c);
+                    acc = min(BUDGET + 1u, acc + c);
+                    sums[j] = acc;
+                    uint a = asked_s[j];
+                    if (a > 0u) {
+                        la = max(la, a);
+                        aa += min(a, 1u << 24);
+                    }
+                    fm += flat_s[j];
+                    ed += empty_s[j];
+                }
+                block_totals[gi] = acc;
+                b_max_asked[gi] = la;
+                b_sum_asked[gi] = aa;
+                b_flat[gi] = fm;
+                b_empty[gi] = ed;
+                b_big[gi] = bg;
+            }
+            GroupMemoryBarrierWithGroupSync();
+            if (gi == 0) {
+                uint nb = (n + 15u) >> 4;
+                uint acc = 0u;
+                uint la = largest_asked;
+                uint aa = all_asked;
+                uint fm = flat_meshes;
+                uint ed = empty_dispatches;
+                uint bg = biggest;
+                for (uint b = 0; b < nb; b++) {
+                    uint bt = block_totals[b];
+                    block_totals[b] = acc;
+                    acc = min(BUDGET + 1u, acc + bt);
+                    la = max(la, b_max_asked[b]);
+                    aa += b_sum_asked[b];
+                    fm += b_flat[b];
+                    ed += b_empty[b];
+                    bg = max(bg, b_big[b]);
+                }
+                largest_asked = la;
+                all_asked = aa;
+                flat_meshes = fm;
+                empty_dispatches = ed;
+                biggest = bg;
+                uint before = 0u;
+                if (chunk_renew != 0u) {
+                    if (chunk_renew > 1u) {
+                        notes.Store4(4, budget.Load4(4));
+                        notes.Store2(20, budget.Load2(20));
+                    }
+                    uint prev;
+                    budget.InterlockedExchange(0, min(BUDGET, acc), prev);
+                    budget.InterlockedExchange(4, 0, prev);
+                    budget.InterlockedExchange(8, 0, prev);
+                    budget.InterlockedExchange(12, 0, prev);
+                    budget.InterlockedExchange(16, 0, prev);
+                    budget.InterlockedExchange(20, 0, prev);
+                    budget.InterlockedExchange(24, 0, prev);
+                } else if (acc > 0u) {
+                    budget.InterlockedOr(0, 0, before);
+                    [allow_uav_condition]
+                    while (before < BUDGET) {
+                        uint prev;
+                        budget.InterlockedCompareExchange(0, before, min(BUDGET, before + acc), prev);
+                        if (prev == before) break;
+                        before = prev;
+                    }
+                }
+                start = before;
+            }
+            GroupMemoryBarrierWithGroupSync();
         }
-        GroupMemoryBarrierWithGroupSync();
         // With REST, the first record that does not fit takes the rest: every
         // record after it with a cost has a larger sum and runs empty too.
-        if (active && cost > 0 && (start >= BUDGET || sums[gi] > BUDGET - start)) {
-            uint was;
-            InterlockedAdd(refused, 1, was);
-            record[0] = 0;
-            record[1] = 0;
-            if (kind > 1) {
-                record[2] = 0;
-            }
-        }
         if (active) {
+            uint pref = (n <= 32u) ? sums[gi] : min(BUDGET + 1u, sums[gi] + block_totals[gi >> 4]);
+            if (cost > 0u && (start >= BUDGET || pref > BUDGET - start)) {
+                uint told;
+                budget.InterlockedAdd(12, 1, told);
+                record[0] = 0;
+                record[1] = 0;
+                if (kind > 1) {
+                    record[2] = 0;
+                }
+            }
             for (uint s = 0; s < words; s++) {
                 dst_args.Store(job.z + s * 4, record[s]);
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (base + THREADS < count) {
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     if (gi == 0) {
         uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
         if (all_asked > 0) {
             budget.InterlockedMax(4, largest_asked, told);
             budget.InterlockedAdd(8, all_asked, told);
