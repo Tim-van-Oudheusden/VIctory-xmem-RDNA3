@@ -4517,9 +4517,9 @@ void main() {
             }
         }
         let scan = batch::Shape::ALL[3];
-        let right = "sums[gi] > BUDGET - start";
+        let right = "pref > BUDGET - start";
         assert!(batch::source(scan).contains(right));
-        let wrong = batch::source(scan).replace(right, "sums[gi] > BUDGET + 64 - start");
+        let wrong = batch::source(scan).replace(right, "pref > BUDGET + 64 - start");
         assert!(batch::checked_as(&warp.device, scan, &wrong).is_err());
     }
 

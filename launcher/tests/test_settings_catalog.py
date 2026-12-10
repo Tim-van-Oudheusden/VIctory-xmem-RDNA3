@@ -63,7 +63,9 @@ class SettingsCatalogTests(unittest.TestCase):
         defs_by_name = {d.name: d for d in defs}
         self.assertEqual(defs_by_name["VICTORY_HW_RT"].default, "1")
         self.assertEqual(defs_by_name["VICTORY_HW_RT_REUSE"].default, "1")
-        self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "1")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_DEMOTE"].default, "auto")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_COMPACT"].default, "auto")
+        self.assertEqual(defs_by_name["VICTORY_HW_RT_LEAN_BUILDER"].default, "1")
 
     def test_proton_is_a_launcher_only_text_setting(self) -> None:
         proton = next(item for item in build_display_settings([]) if item.key == "PROTON")

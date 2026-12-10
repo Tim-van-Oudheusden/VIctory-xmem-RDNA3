@@ -151,16 +151,27 @@ if [ "${VICTORY_SKIP_IMAGE_HEAP_CLEAR:-1}" != 0 ]; then
     *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}memory_allocator_skip_image_heap_clear" ;;
   esac
 fi
-# Keep vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on by default
-# so third-party DXIL shaders (such as RDNA 4 FP8 FSR 4 and Frame Generation on
-# small descriptor heaps) stay bounds-checked; set VICTORY_HEAP_ROBUSTNESS=0 to
-# opt into `no_default_heap_robustness`.
-if [ "${VICTORY_HEAP_ROBUSTNESS:-1}" = 0 ]; then
-  case ",${VKD3D_CONFIG:-}," in
-    *,no_default_heap_robustness,*) ;;
-    *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
-  esac
-fi
+# Keep vkd3d-proton descriptor-heap bounds clamping (`s_min_u32`) on globally
+# by default so third-party DXIL shaders (RDNA 4 FP8 FSR 4, Frame Generation)
+# stay bounds-checked on small heaps, while `victory-shader`'s own `HostHeap`-
+# pre-clamped title pipelines skip redundant per-handle clamping via
+# `GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP`. Set `VICTORY_HEAP_ROBUSTNESS=strict`
+# (or `=2`) to force `s_min_u32` on title shaders too, or `=0` for global
+# `no_default_heap_robustness`.
+case "${VICTORY_HEAP_ROBUSTNESS:-1}" in
+  0)
+    case ",${VKD3D_CONFIG:-}," in
+      *,no_default_heap_robustness,*) ;;
+      *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}no_default_heap_robustness" ;;
+    esac
+    ;;
+  2|strict)
+    case ",${VKD3D_CONFIG:-}," in
+      *,descriptor_heap_robustness,*) ;;
+      *) export VKD3D_CONFIG="${VKD3D_CONFIG:+$VKD3D_CONFIG,}descriptor_heap_robustness" ;;
+    esac
+    ;;
+esac
 # Skip RADV's sparse-residency-buffer null-PRT SMEM workaround (`s_bitset0_b32 14`
 # + 4-SGPR descriptor copies + broken SMEM clauses on every `s_buffer_load`):
 # Victory never creates `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` buffers (only

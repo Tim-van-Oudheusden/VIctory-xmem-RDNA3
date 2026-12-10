@@ -688,6 +688,7 @@ pub fn fingerprint() -> String {
             u8::from(true),
             u8::from(victory_shader::emit::ray_probe::enabled()),
             u8::from(true),
+            u8::from(super::host::preclamped_heap_enabled()),
         ]);
     }
     h.finalize().to_hex()[..16].to_owned()

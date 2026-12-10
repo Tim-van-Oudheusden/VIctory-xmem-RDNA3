@@ -1250,7 +1250,9 @@ void clamp_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     if (t >= count) {
         return;
     }
-    uint3 tri = uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2));
+    uint3 tri = mode == 1
+        ? g_src.Load3(src_bias + t * 12)
+        : uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2));
     if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
         tri = uint3(0, 0, 0);
         uint was;
@@ -11137,13 +11139,14 @@ unsafe fn rtas_pre_build_barrier(list: &ID3D12GraphicsCommandList4) {
     unsafe { rtas_buf_barrier(list, &barrier) };
 }
 
-/// Ends a wave of BLAS builds for subsequent waves, postbuild size queries, copies, or shaders.
+/// Ends a wave of BLAS builds for subsequent waves, postbuild size queries, or shaders.
+/// (`CopyRaytracingAccelerationStructure` paths emit `copy_rtas_barrier` right before
+/// copying, so omitting `COPY_RTAS` here avoids a PFP_SYNC_ME stall after every BLAS wave.)
 unsafe fn rtas_post_blas_wave_barrier(list: &ID3D12GraphicsCommandList4) {
     let barrier = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
                 | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
                 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
         ),
@@ -11202,14 +11205,14 @@ unsafe fn rtas_pre_remap_barrier(list: &ID3D12GraphicsCommandList4) {
     unsafe { rtas_buf_barrier(list, &barrier) };
 }
 
-/// Publishes a freshly built TLAS to subsequent RayQuery shaders and RTAS operations.
+/// Publishes a freshly built TLAS to subsequent RayQuery shaders and RTAS builds.
+/// (TLASes are never copied, so omitting `COPY_RTAS` avoids a PFP_SYNC_ME stall.)
 unsafe fn rtas_post_tlas_barrier(list: &ID3D12GraphicsCommandList4) {
     let barrier = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
-                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
         ),
         AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
         AccessAfter: D3D12_BARRIER_ACCESS(
@@ -11221,14 +11224,14 @@ unsafe fn rtas_post_tlas_barrier(list: &ID3D12GraphicsCommandList4) {
     unsafe { rtas_buf_barrier(list, &barrier) };
 }
 
-/// Publishes `CopyRaytracingAccelerationStructure` outputs to subsequent RTAS ops and shaders.
+/// Publishes `CopyRaytracingAccelerationStructure` outputs to subsequent RTAS builds and shaders.
+/// (Subsequent AS copies emit `copy_rtas_barrier` right before copying.)
 unsafe fn rtas_post_copy_barrier(list: &ID3D12GraphicsCommandList4) {
     let barrier = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
         SyncAfter: D3D12_BARRIER_SYNC(
             D3D12_BARRIER_SYNC_ALL_SHADING.0
-                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0,
+                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0,
         ),
         AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
         AccessAfter: D3D12_BARRIER_ACCESS(

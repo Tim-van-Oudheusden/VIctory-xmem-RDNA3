@@ -376,11 +376,19 @@ VICTORY_HW_RT_REFIT=1
 # label: Hardware RT: shared blocks
 VICTORY_HW_RT_ARENA=1
 
-# Hardware ray tracing: updatable structures the title stopped updating are
-# built again compact (much smaller) until it updates them again. On by default
-# with hardware ray tracing; 0 disables.
+# Hardware ray tracing: idle updatable structures are rebuilt compactly when
+# VRAM pressure warrants compaction (auto on 8-12 GB GPUs; skipped on 16-24 GB
+# cards with ample headroom). 1 forces on; 0 disables.
+# choices: auto|1|0
 # label: Hardware RT: compact idle structures
-VICTORY_HW_RT_DEMOTE=1
+VICTORY_HW_RT_DEMOTE=auto
+
+# Hardware ray tracing: BLAS compaction policy (`auto` compacts only when VRAM
+# is tight, skipping unnecessary compaction copies on 16-24 GB cards; `1`
+# always compacts; `0` disables compaction).
+# choices: auto|1|0
+# label: Hardware RT: BLAS compaction
+VICTORY_HW_RT_COMPACT=auto
 
 # Hardware ray tracing: sparse blocks of long-lived structures are emptied
 # into fuller ones and given back to the card. Experimental.
@@ -403,11 +411,11 @@ VICTORY_HW_RT_NAMED=
 # label: Hardware RT: list kept structures
 VICTORY_HW_RT_NAMED_DUMP=
 
-# Hardware ray tracing: the title's own structure builder runs only for the
-# builds whose size the title reads back. Experimental; a program left on the
-# software walk then shows a wrong picture (counted in the log).
+# Hardware ray tracing: the title's own GPU structure builder is skipped when
+# lifted HWRT shaders trace host structures instead (with GPU-synthesized 8-byte
+# postbuild sizes). On by default with hardware ray tracing; 0 disables.
 # label: Hardware RT: lean builder
-VICTORY_HW_RT_LEAN_BUILDER=
+VICTORY_HW_RT_LEAN_BUILDER=1
 
 # Hardware ray tracing, diagnostic: 0 finds and counts the structure walks but
 # lifts none (every program keeps its software walk). On by default with

@@ -60,7 +60,7 @@ impl Shape {
 
     /// Every shape, for the tests.
     #[cfg(test)]
-    pub(crate) const ALL: [Shape; 4] = [
+    pub(crate) const ALL: [Shape; 5] = [
         Shape::OLD,
         Shape {
             scan: true,
@@ -76,19 +76,32 @@ impl Shape {
             sources: MOST_SOURCES,
             scan: true,
         },
+        Shape {
+            jobs: WIDE_JOBS,
+            sources: SOURCES,
+            scan: true,
+        },
     ];
 
     /// The shape the switches ask for: `VICTORY_CLAMP_SCAN=0` turns the
     /// scan off; `VICTORY_INDIRECT_BATCH_WIDE=0` returns to 256-job / 4-source
-    /// tables (default wide: 1,024 jobs / 8 sources processed in 256-thread
-    /// chunks so small batches <= 256 keep the fast 256-thread 2.3 us latency
-    /// while eliminating ~22 mid-render-pass `BY_FULL` splits/frame).
+    /// tables (default wide: 1,024 jobs / 4 sources processed in 256-thread
+    /// chunks so small batches <= 256 keep the fast 4-source latency while
+    /// eliminating ~22 mid-render-pass `BY_FULL` splits/frame; set
+    /// `VICTORY_INDIRECT_BATCH_SOURCES=8` to use 8-source tables).
     pub(crate) fn now() -> Shape {
         let set = |name: &str| std::env::var_os(name);
         let wide = set("VICTORY_INDIRECT_BATCH_WIDE").is_none_or(|v| v != "0");
+        let sources = match set("VICTORY_INDIRECT_BATCH_SOURCES")
+            .as_deref()
+            .and_then(|v| v.to_str())
+        {
+            Some("8") => MOST_SOURCES,
+            _ => SOURCES,
+        };
         Shape {
             jobs: if wide { WIDE_JOBS } else { JOBS },
-            sources: if wide { MOST_SOURCES } else { SOURCES },
+            sources,
             scan: set("VICTORY_CLAMP_SCAN").is_none_or(|v| v != "0"),
         }
     }
@@ -184,15 +197,30 @@ RWByteAddressBuffer dst_args : register(u0);
 globallycoherent RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
-groupshared uint largest_asked;
-groupshared uint all_asked;
-groupshared uint flat_meshes;
-groupshared uint empty_dispatches;
-uint load(uint source, uint at) {
+void store_rec(uint at, uint words, uint4 r03, uint r4) {
+    if (words == 3u) {
+        dst_args.Store3(at, r03.xyz);
+    } else if (words == 4u) {
+        dst_args.Store4(at, r03);
+    } else if (words == 5u) {
+        dst_args.Store4(at, r03);
+        dst_args.Store(at + 16u, r4);
+    } else {
+        if (words > 0u) dst_args.Store(at, r03.x);
+        if (words > 1u) dst_args.Store(at + 4u, r03.y);
+    }
+}
+void load_rec(uint source, uint at, uint words, out uint4 r03, out uint r4) {
+    r03 = uint4(0, 0, 0, 0);
+    r4 = 0u;
 "#;
 
 /// The groups of 64 up to the clamp of their records.
 const OLD_TOP: &str = r#"
+groupshared uint largest_asked;
+groupshared uint all_asked;
+groupshared uint flat_meshes;
+groupshared uint empty_dispatches;
 groupshared uint costs[64];
 groupshared uint fits[64];
 #if PREFIX
@@ -204,7 +232,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint count = jobs.Load(0);
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
-    uint record[5] = {0, 0, 0, 0, 0};
+    uint4 r03 = uint4(0, 0, 0, 0);
+    uint r4 = 0u;
     uint cost = 0;
     uint asked = 0;
     uint kind = 0;
@@ -225,49 +254,43 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 "#;
 
 /// The clamp of a thread's record, the same in every shape: `job` is its
-/// job, `record`, `cost`, `asked`, `kind`, `words`, `flat` and `empty` come
+/// job, `r03`, `r4`, `cost`, `asked`, `kind`, `words`, `flat` and `empty` come
 /// out.
 const RECORD: &str = r#"
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 7, job.y + w * 4);
-        }
+        load_rec(job.x & 7, job.y, words, r03, r4);
         if (kind <= 1) {
-            if (record[0] >= 1u << 23) {
-                record[0] = 0;
-                record[1] = 0;
+            if (r03.x >= 1u << 23) {
+                r03.x = 0;
+                r03.y = 0;
             }
-            record[1] = min(record[1], (1u << 26) / max(record[0], 1u));
-            cost = record[0] * record[1];
+            r03.y = min(r03.y, (1u << 26) / max(r03.x, 1u));
+            cost = r03.x * r03.y;
         } else if (kind == 2) {
-            uint3 g = uint3(record[0], record[1], record[2]);
+            uint3 g = r03.xyz;
             empty = (g.x == 0 || g.y == 0 || g.z == 0) ? job.x >> 16 : 0u;
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
                 g = uint3(0, 0, 0);
             }
             cost = g.x * g.y * g.z * 64u;
-            record[0] = g.x;
-            record[1] = g.y;
-            record[2] = g.z;
+            r03.xyz = g;
         } else {
-            if (record[0] > 65535u) {
-                record[0] = 0;
-                record[1] = 0;
-                record[2] = 0;
+            if (r03.x > 65535u) {
+                r03.xyz = uint3(0, 0, 0);
             }
-            asked = record[0];
-            flat = (record[0] != 0 && (record[1] == 0 || record[2] == 0)) ? job.x >> 16 : 0u;
+            asked = r03.x;
+            flat = (r03.x != 0 && (r03.y == 0 || r03.z == 0)) ? job.x >> 16 : 0u;
             // As the clamp of one execution (`mesh_one_dimensional`).
 #if ONE_D
-            record[1] = 1u;
-            record[2] = 1u;
+            r03.y = 1u;
+            r03.z = 1u;
 #else
-            record[1] = min(record[1], 1u);
-            record[2] = min(record[2], 1u);
+            r03.y = min(r03.y, 1u);
+            r03.z = min(r03.z, 1u);
 #endif
-            cost = record[0] * record[1] * record[2] * 128u;
+            cost = r03.x * r03.y * r03.z * 128u;
         }
         cost *= job.x >> 16;
 "#;
@@ -380,15 +403,13 @@ const OLD_BOTTOM: &str = r#"
 #else
     if (fits[gi] == 0) {
 #endif
-        record[0] = 0;
-        record[1] = 0;
+        r03.x = 0;
+        r03.y = 0;
         if (kind > 1) {
-            record[2] = 0;
+            r03.z = 0;
         }
     }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
-    }
+    store_rec(job.z, words, r03, r4);
 }
 "#;
 
@@ -416,23 +437,42 @@ groupshared uint b_flat[16];
 groupshared uint b_empty[16];
 groupshared uint b_big[16];
 groupshared uint start;
-groupshared uint biggest;
+uint charge_budget(uint acc, uint chunk_renew) {
+    uint before = 0u;
+    if (chunk_renew != 0u) {
+        if (chunk_renew > 1u) {
+            notes.Store4(4, budget.Load4(4));
+            notes.Store2(20, budget.Load2(20));
+        }
+        // `budget` is `globallycoherent` (L2-coherent) and `CLAMPED_RENEWED`
+        // emits `CS_PARTIAL_FLUSH` before any subsequent compute pass runs.
+        budget.Store4(0, uint4(min(BUDGET, acc), 0u, 0u, 0u));
+        budget.Store3(16, uint3(0u, 0u, 0u));
+    } else if (acc > 0u) {
+        uint add = min(BUDGET, acc);
+        budget.InterlockedAdd(0, add, before);
+        if (before >= BUDGET || add > BUDGET - before) {
+            uint prev;
+            budget.InterlockedMin(0, BUDGET, prev);
+        }
+    }
+    return before;
+}
 [RootSignature(RS)]
 [numthreads(THREADS, 1, 1)]
 void main(uint gi : SV_GroupIndex) {
     uint count = min(jobs.Load(0), JOBS);
-    if (gi == 0) {
-        largest_asked = 0;
-        all_asked = 0;
-        flat_meshes = 0;
-        empty_dispatches = 0;
-        biggest = 0;
-    }
+    uint la = 0u;
+    uint aa = 0u;
+    uint fm = 0u;
+    uint ed = 0u;
+    uint bg = 0u;
     for (uint base = 0; base == 0 || base < count; base += THREADS) {
         uint n = count > base ? min(count - base, THREADS) : 0u;
         bool active = gi < n;
         uint4 job = active ? jobs.Load4(16 + (base + gi) * 16) : uint4(0, 0, 0, 0);
-        uint record[5] = {0, 0, 0, 0, 0};
+        uint4 r03 = uint4(0, 0, 0, 0);
+        uint r4 = 0u;
         uint cost = 0;
         uint asked = 0;
         uint kind = 0;
@@ -446,31 +486,49 @@ void main(uint gi : SV_GroupIndex) {
 "#;
 
 /// One group after the clamp of its records: the costs summed in lane order
-/// via a 2-to-3-barrier, zero-LDS-atomic hierarchical scan (1-thread fast path
-/// for `n <= 32`, 16x16 block scan for `33..=256`), and the budget charged
-/// once per chunk of `THREADS`.
-///
-/// The budget and its notes are changed only by atomics, as a group of 64
-/// changes them: the barrier after a pass (`waits::CLAMPED`) waits for
-/// indirect reads, not for the next pass's reads of the budget, so passes
-/// may run side by side or read the budget word through a cache that still
-/// holds an older one. Atomics are done where every pass sees them.
+/// via a zero-barrier `n <= 1` fast path or a 2-to-3-barrier, zero-LDS-atomic
+/// hierarchical scan (1-thread for `2..=16`, 8x8 block scan for `17..=64`,
+/// 16x16 block scan for `65..=256`), and the budget charged once per chunk of
+/// `THREADS` via a single L2 `InterlockedAdd` (or vectorized `globallycoherent`
+/// store on `renew`).
 const SCAN_BOTTOM: &str = r#"
+            if (n == 1u) {
+                uint before = charge_budget(cost, base == 0 ? renew : 0u);
+                if (cost > 0u && (before >= BUDGET || cost > BUDGET - before)) {
+                    uint told;
+                    budget.InterlockedAdd(12, 1, told);
+                    r03.x = 0;
+                    r03.y = 0;
+                    if (kind > 1) {
+                        r03.z = 0;
+                    }
+                }
+                store_rec(job.z, words, r03, r4);
+                if (kind > 2 && asked > 0u) {
+                    la = max(la, asked);
+                    aa += min(asked, 1u << 24);
+                }
+                if (cost >= (1u << 22)) bg = max(bg, cost);
+                fm += flat;
+                ed += empty;
+            } else {
+                sums[gi] = cost;
+                asked_s[gi] = (kind > 2) ? asked : 0u;
+                flat_s[gi] = flat;
+                empty_s[gi] = empty;
+            }
         }
-        sums[gi] = cost;
-        asked_s[gi] = (active && kind > 2) ? asked : 0u;
-        flat_s[gi] = active ? flat : 0u;
-        empty_s[gi] = active ? empty : 0u;
+        if (n <= 1u) {
+            if (n == 0u && gi == 0u && base == 0u && renew != 0u) {
+                charge_budget(0u, renew);
+            }
+        } else {
         GroupMemoryBarrierWithGroupSync();
         uint chunk_renew = base == 0 ? renew : 0u;
-        if (n <= 32u) {
+        uint shift = (n <= 64u) ? 3u : 4u;
+        if (n <= 16u) {
             if (gi == 0) {
                 uint acc = 0u;
-                uint la = largest_asked;
-                uint aa = all_asked;
-                uint fm = flat_meshes;
-                uint ed = empty_dispatches;
-                uint bg = biggest;
                 for (uint j = 0; j < n; j++) {
                     uint c = sums[j];
                     if (c >= (1u << 22)) bg = max(bg, c);
@@ -484,77 +542,44 @@ const SCAN_BOTTOM: &str = r#"
                     fm += flat_s[j];
                     ed += empty_s[j];
                 }
-                largest_asked = la;
-                all_asked = aa;
-                flat_meshes = fm;
-                empty_dispatches = ed;
-                biggest = bg;
-                uint before = 0u;
-                if (chunk_renew != 0u) {
-                    if (chunk_renew > 1u) {
-                        notes.Store4(4, budget.Load4(4));
-                        notes.Store2(20, budget.Load2(20));
-                    }
-                    uint prev;
-                    budget.InterlockedExchange(0, min(BUDGET, acc), prev);
-                    budget.InterlockedExchange(4, 0, prev);
-                    budget.InterlockedExchange(8, 0, prev);
-                    budget.InterlockedExchange(12, 0, prev);
-                    budget.InterlockedExchange(16, 0, prev);
-                    budget.InterlockedExchange(20, 0, prev);
-                    budget.InterlockedExchange(24, 0, prev);
-                } else if (acc > 0u) {
-                    budget.InterlockedOr(0, 0, before);
-                    [allow_uav_condition]
-                    while (before < BUDGET) {
-                        uint prev;
-                        budget.InterlockedCompareExchange(0, before, min(BUDGET, before + acc), prev);
-                        if (prev == before) break;
-                        before = prev;
-                    }
-                }
-                start = before;
+                start = charge_budget(acc, chunk_renew);
             }
             GroupMemoryBarrierWithGroupSync();
         } else {
-            if (gi < 16u) {
-                uint lo = gi << 4;
-                uint hi = min(lo + 16u, n);
+            uint bs = 1u << shift;
+            uint nb = (n + bs - 1u) >> shift;
+            if (gi < nb) {
+                uint lo = gi << shift;
+                uint hi = min(lo + bs, n);
                 uint acc = 0u;
-                uint la = 0u;
-                uint aa = 0u;
-                uint fm = 0u;
-                uint ed = 0u;
-                uint bg = 0u;
+                uint b_la = 0u;
+                uint b_aa = 0u;
+                uint b_fm = 0u;
+                uint b_ed = 0u;
+                uint b_bg = 0u;
                 for (uint j = lo; j < hi; j++) {
                     uint c = sums[j];
-                    if (c >= (1u << 22)) bg = max(bg, c);
+                    if (c >= (1u << 22)) b_bg = max(b_bg, c);
                     acc = min(BUDGET + 1u, acc + c);
                     sums[j] = acc;
                     uint a = asked_s[j];
                     if (a > 0u) {
-                        la = max(la, a);
-                        aa += min(a, 1u << 24);
+                        b_la = max(b_la, a);
+                        b_aa += min(a, 1u << 24);
                     }
-                    fm += flat_s[j];
-                    ed += empty_s[j];
+                    b_fm += flat_s[j];
+                    b_ed += empty_s[j];
                 }
                 block_totals[gi] = acc;
-                b_max_asked[gi] = la;
-                b_sum_asked[gi] = aa;
-                b_flat[gi] = fm;
-                b_empty[gi] = ed;
-                b_big[gi] = bg;
+                b_max_asked[gi] = b_la;
+                b_sum_asked[gi] = b_aa;
+                b_flat[gi] = b_fm;
+                b_empty[gi] = b_ed;
+                b_big[gi] = b_bg;
             }
             GroupMemoryBarrierWithGroupSync();
             if (gi == 0) {
-                uint nb = (n + 15u) >> 4;
                 uint acc = 0u;
-                uint la = largest_asked;
-                uint aa = all_asked;
-                uint fm = flat_meshes;
-                uint ed = empty_dispatches;
-                uint bg = biggest;
                 for (uint b = 0; b < nb; b++) {
                     uint bt = block_totals[b];
                     block_totals[b] = acc;
@@ -565,55 +590,25 @@ const SCAN_BOTTOM: &str = r#"
                     ed += b_empty[b];
                     bg = max(bg, b_big[b]);
                 }
-                largest_asked = la;
-                all_asked = aa;
-                flat_meshes = fm;
-                empty_dispatches = ed;
-                biggest = bg;
-                uint before = 0u;
-                if (chunk_renew != 0u) {
-                    if (chunk_renew > 1u) {
-                        notes.Store4(4, budget.Load4(4));
-                        notes.Store2(20, budget.Load2(20));
-                    }
-                    uint prev;
-                    budget.InterlockedExchange(0, min(BUDGET, acc), prev);
-                    budget.InterlockedExchange(4, 0, prev);
-                    budget.InterlockedExchange(8, 0, prev);
-                    budget.InterlockedExchange(12, 0, prev);
-                    budget.InterlockedExchange(16, 0, prev);
-                    budget.InterlockedExchange(20, 0, prev);
-                    budget.InterlockedExchange(24, 0, prev);
-                } else if (acc > 0u) {
-                    budget.InterlockedOr(0, 0, before);
-                    [allow_uav_condition]
-                    while (before < BUDGET) {
-                        uint prev;
-                        budget.InterlockedCompareExchange(0, before, min(BUDGET, before + acc), prev);
-                        if (prev == before) break;
-                        before = prev;
-                    }
-                }
-                start = before;
+                start = charge_budget(acc, chunk_renew);
             }
             GroupMemoryBarrierWithGroupSync();
         }
         // With REST, the first record that does not fit takes the rest: every
         // record after it with a cost has a larger sum and runs empty too.
         if (active) {
-            uint pref = (n <= 32u) ? sums[gi] : min(BUDGET + 1u, sums[gi] + block_totals[gi >> 4]);
+            uint pref = (n <= 16u) ? sums[gi] : min(BUDGET + 1u, sums[gi] + block_totals[gi >> shift]);
             if (cost > 0u && (start >= BUDGET || pref > BUDGET - start)) {
                 uint told;
                 budget.InterlockedAdd(12, 1, told);
-                record[0] = 0;
-                record[1] = 0;
+                r03.x = 0;
+                r03.y = 0;
                 if (kind > 1) {
-                    record[2] = 0;
+                    r03.z = 0;
                 }
             }
-            for (uint s = 0; s < words; s++) {
-                dst_args.Store(job.z + s * 4, record[s]);
-            }
+            store_rec(job.z, words, r03, r4);
+        }
         }
         if (base + THREADS < count) {
             GroupMemoryBarrierWithGroupSync();
@@ -621,16 +616,16 @@ const SCAN_BOTTOM: &str = r#"
     }
     if (gi == 0) {
         uint told;
-        if (all_asked > 0) {
-            budget.InterlockedMax(4, largest_asked, told);
-            budget.InterlockedAdd(8, all_asked, told);
+        if (aa > 0u) {
+            budget.InterlockedMax(4, la, told);
+            budget.InterlockedAdd(8, aa, told);
         }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
+        if (bg >= (1u << 22)) {
+            budget.InterlockedMax(16, bg, told);
         }
-        if (flat_meshes + empty_dispatches > 0) {
-            budget.InterlockedAdd(20, flat_meshes, told);
-            budget.InterlockedAdd(24, empty_dispatches, told);
+        if (fm + ed > 0u) {
+            budget.InterlockedAdd(20, fm, told);
+            budget.InterlockedAdd(24, ed, told);
         }
     }
 }
@@ -645,9 +640,24 @@ pub(crate) fn source(shape: Shape) -> String {
     let buffers: String = (0..n)
         .map(|i| format!("ByteAddressBuffer src{i} : register(t{i});\n"))
         .collect();
-    let loads: String = (0..n - 1)
-        .map(|i| format!("    if (source == {i}) return src{i}.Load(at);\n"))
-        .collect();
+    let mut loads = String::new();
+    for i in 0..n {
+        let head = if i == 0 {
+            format!("    if (source == {i}u) {{\n")
+        } else if i + 1 < n {
+            format!("    }} else if (source == {i}u) {{\n")
+        } else {
+            "    } else {\n".to_string()
+        };
+        loads.push_str(&head);
+        loads.push_str(&format!(
+            "        if (words == 3u) {{ r03.xyz = src{i}.Load3(at); }}\n\
+             \x20       else if (words == 4u) {{ r03 = src{i}.Load4(at); }}\n\
+             \x20       else if (words == 5u) {{ r03 = src{i}.Load4(at); r4 = src{i}.Load(at + 16u); }}\n\
+             \x20       else {{ if (words > 0u) r03.x = src{i}.Load(at); if (words > 1u) r03.y = src{i}.Load(at + 4u); }}\n"
+        ));
+    }
+    loads.push_str("    }\n}\n");
     let (top, bottom, renew) = if shape.scan {
         (
             SCAN_TOP,
@@ -660,9 +670,8 @@ pub(crate) fn source(shape: Shape) -> String {
     let threads = shape.jobs.min(JOBS);
     format!(
         "#define RS \"{views}UAV(u0), UAV(u1){renew}\"\n#define JOBS {}\n#define THREADS {threads}\n{buffers}ByteAddressBuffer jobs : register(t{n});\n\
-         {COMMON}{loads}    return src{}.Load(at);\n}}\n{top}{RECORD}{bottom}",
+         {COMMON}{loads}{top}{RECORD}{bottom}",
         shape.jobs,
-        n - 1
     )
 }
 

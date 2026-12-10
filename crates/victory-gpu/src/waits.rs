@@ -142,7 +142,21 @@ impl Asked {
                 let w = waited(group.kind, scope);
                 asked |= w;
                 if w != 0 && group.kind != BUFFER {
-                    let needs_rb_wb = if group.kind == TEXTURE {
+                    // Pure shader UAV -> UAV barriers (`0x10 -> 0x10` across shader
+                    // stages only) leave every resource in UAV state: on GFX10-11
+                    // shaders communicate through GL2, and any later transition of a
+                    // renderable texture out of UAV (`SRV`/`RT`/`DS`/`COMMON`/release)
+                    // still sees `tex_dirty` and sets `l2_wb_pending` / flushes `WB_L2`.
+                    const PURE_SHADER_SYNC: u32 = 0x8 | 0x10 | 0x80 | 0x100 | 0x1000 | 0x2000;
+                    let pure_shader_uav_uav = scope.access_before == 0x10
+                        && scope.access_after == 0x10
+                        && scope.sync_before != 0
+                        && scope.sync_after != 0
+                        && (scope.sync_before & !PURE_SHADER_SYNC) == 0
+                        && (scope.sync_after & !PURE_SHADER_SYNC) == 0;
+                    let needs_rb_wb = if pure_shader_uav_uav {
+                        false
+                    } else if group.kind == TEXTURE {
                         #[cfg(windows)]
                         const _: () =
                             assert!(std::mem::offset_of!(D3D12_TEXTURE_BARRIER, pResource) == 24);
@@ -730,7 +744,10 @@ pub(crate) const CLAMPED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
 };
 
 /// [`CLAMPED`] after a clamp pass that renewed the list's budget: later
-/// passes, which charge it, wait for the renewal too.
+/// passes, which charge it, wait for the renewal via `COMPUTE_SHADING`
+/// (`CS_PARTIAL_FLUSH`). `budget` is `globallycoherent` (L2-coherent) and
+/// updated via L2 atomics, so `AccessAfter` needs only `INDIRECT_ARGUMENT`
+/// without `UNORDERED_ACCESS` (avoiding 50x/frame L0/K$ cache wipes).
 #[cfg(windows)]
 pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
     SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
@@ -738,9 +755,7 @@ pub(crate) const CLAMPED_RENEWED: D3D12_GLOBAL_BARRIER = D3D12_GLOBAL_BARRIER {
         D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0,
     ),
     AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-    AccessAfter: D3D12_BARRIER_ACCESS(
-        D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
-    ),
+    AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT,
 };
 
 /// Compute-only UAV visibility barrier: flushes prior compute UAV stores to L2
@@ -1161,7 +1176,36 @@ mod tests {
         let g_asked = unsafe { Asked::of(1, (&raw const g_group).cast()) };
         assert!(g_asked.has_non_buffer());
         assert_eq!(Asked::from_word(g_asked.word()), g_asked);
-        // TEXTURE barrier with null pResource stays conservatively `has_non_buffer()`.
+        // Pure shader UAV -> UAV global/texture barriers stay `!has_non_buffer()`
+        // so RADV avoids setting `l2_wb_pending` while `tex_dirty` remains set
+        // for any subsequent transition out of UAV.
+        let g_uav_scope = [0x80u32, 0x80, 0x10, 0x10];
+        let g_uav_group = Group {
+            kind: GLOBAL,
+            count: 1,
+            barriers: g_uav_scope.as_ptr().cast(),
+        };
+        let g_uav = unsafe { Asked::of(1, (&raw const g_uav_group).cast()) };
+        assert!(!g_uav.has_non_buffer());
+        assert_eq!(g_uav.writes(), COMPUTE);
+        assert_eq!(g_uav.after_stages(), COMPUTE);
+        assert!(g_uav.after_writes());
+        assert_eq!(Asked::from_word(g_uav.word()), g_uav);
+        let mut t_uav_bytes = [0u8; 64];
+        for (w, word) in [0x1000u32, 0x1000, 0x10, 0x10].iter().enumerate() {
+            t_uav_bytes[w * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+        let t_uav_group = Group {
+            kind: TEXTURE,
+            count: 1,
+            barriers: t_uav_bytes.as_ptr(),
+        };
+        let t_uav = unsafe { Asked::of(1, (&raw const t_uav_group).cast()) };
+        assert!(!t_uav.has_non_buffer());
+        assert_eq!(t_uav.writes(), SHADERS);
+        assert_eq!(t_uav.after_stages(), SHADERS);
+        assert!(t_uav.after_writes());
+        // TEXTURE barrier transitioning UAV -> SRV with null pResource stays conservatively `has_non_buffer()`.
         let mut t_bytes = [0u8; 64];
         for (w, word) in [0x80u32, 0x80, 0x10, 0x80].iter().enumerate() {
             t_bytes[w * 4..][..4].copy_from_slice(&word.to_le_bytes());

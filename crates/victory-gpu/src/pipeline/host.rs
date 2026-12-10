@@ -844,6 +844,19 @@ impl HostPipeline {
                     return None;
                 }
             };
+        let preclamped = preclamped_heap_enabled();
+        if preclamped {
+            let one: u32 = 1;
+            // SAFETY: standard COM ID3D12Object::SetPrivateData on a live root
+            // signature; ignored by drivers that do not recognize this GUID.
+            let _ = unsafe {
+                root.SetPrivateData(
+                    &GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP,
+                    std::mem::size_of::<u32>() as u32,
+                    Some((&raw const one).cast()),
+                )
+            };
+        }
         let code = |i: usize| {
             stages
                 .get(i)
@@ -860,7 +873,12 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::library::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let kind = if preclamped {
+                "compute preclamped"
+            } else {
+                "compute"
+            };
+            let name = super::library::name(kind, &root_blob, &[&code_bytes(&code(0))], "");
             let made = super::library::pipeline(
                 &name,
                 // SAFETY: the description points at live data.
@@ -937,8 +955,13 @@ impl HostPipeline {
             // load from the library without one (see `mesh_pipeline`); a
             // new name keeps such entries, stored before, from being
             // looked up again.
+            let mesh_kind = if preclamped {
+                "mesh triangles preclamped"
+            } else {
+                "mesh triangles"
+            };
             let name = super::library::name(
-                "mesh triangles",
+                mesh_kind,
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
@@ -1036,13 +1059,21 @@ impl HostPipeline {
         // library; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
             Some(gs) => super::library::name(
-                "graphics rectangles",
+                if preclamped {
+                    "graphics rectangles preclamped"
+                } else {
+                    "graphics rectangles"
+                },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
             ),
             None => super::library::name(
-                "graphics",
+                if preclamped {
+                    "graphics preclamped"
+                } else {
+                    "graphics"
+                },
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
@@ -1410,6 +1441,32 @@ fn code_bytes(code: &D3D12_SHADER_BYTECODE) -> Vec<u8> {
     // SAFETY: a translation's own bytes, alive while its shader is.
     unsafe { std::slice::from_raw_parts(code.pShaderBytecode.cast::<u8>(), code.BytecodeLength) }
         .to_vec()
+}
+
+/// Private-data GUID ("victory0heapclmp") recognized by our vkd3d-proton patch
+/// to skip redundant descriptor-heap bounds clamping (`s_min_u32`) on
+/// `victory-shader`'s own `HostHeap`-clamped pipelines while keeping global
+/// heap robustness enabled for third-party DXIL shaders (FSR 4 FP8, FrameGen).
+const GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP: windows::core::GUID =
+    windows::core::GUID::from_values(
+        0x7669_6374,
+        0x6f72,
+        0x7930,
+        [0x68, 0x65, 0x61, 0x70, 0x63, 0x6c, 0x6d, 0x70],
+    );
+
+/// Whether translated title pipelines opt out of redundant vkd3d-proton
+/// per-handle descriptor-heap bounds clamping (`VICTORY_HEAP_ROBUSTNESS=1`,
+/// default). Set `VICTORY_HEAP_ROBUSTNESS=strict` (or `=2`) to force
+/// vkd3d-proton's `s_min_u32` even on pre-clamped title shaders.
+pub(super) fn preclamped_heap_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("VICTORY_HEAP_ROBUSTNESS").as_deref(),
+            Ok("2" | "strict")
+        )
+    })
 }
 
 fn root_signature(

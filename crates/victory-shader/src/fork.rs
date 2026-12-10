@@ -96,4 +96,9 @@
 //! stacks to 2 KiB), eager committed-attribute materialization guarded by
 //! `CommittedStatus == 1` into private SSA-promotable vars, and exact
 //! zero-barrier Wave32 lowering for lifted HWRT shaders on RDNA 3.
-pub const FORK_TRANSLATOR_REVISION: u32 = 16;
+//! 17: Demand-side guard-select peeling (`peel_guards` in `bitcode/opt.rs`):
+//! eliminates redundant intermediate `Tag::Guard` `select(g, new, old)` chains
+//! and implied `i1` `and`/`or` guard checks inside predicated EXEC spans via
+//! monotone backward fixpoint analysis (preserving cross-lane, derivative,
+//! sampling, memory, and loop-carried phi boundaries exactly).
+pub const FORK_TRANSLATOR_REVISION: u32 = 17;
