@@ -402,12 +402,12 @@ mod tests {
         slot.sent(100, 1000, at);
         // Not caught up: sleeps up to 16 ms instead of 1 ms.
         assert_eq!(slot.idle_wait(at + ms(2.0), false), Some(Duration::from_millis(16)));
-        // Caught up after landing at `at + 4 ms`, half-period is ~20 ms.
-        slot.landed(100, at + ms(4.0));
-        let wait = slot.idle_wait(at + ms(10.0), true).unwrap();
-        assert!(wait >= ms(13.0) && wait <= ms(15.0), "unexpected wait={wait:?}");
+        // Caught up after a normal 40 ms frame interval, half-period stays ~20 ms.
+        slot.landed(100, at + ms(40.0));
+        let wait = slot.idle_wait(at + ms(46.0), true).unwrap();
+        assert!(wait >= ms(13.5) && wait <= ms(14.5), "unexpected wait={wait:?}");
         // Past half-period: immediate (zero wait).
-        assert_eq!(slot.idle_wait(at + ms(30.0), true), Some(Duration::ZERO));
+        assert_eq!(slot.idle_wait(at + ms(65.0), true), Some(Duration::ZERO));
         // Past STALE even when not caught up: immediate.
         assert_eq!(slot.idle_wait(at + ms(260.0), false), Some(Duration::ZERO));
     }
