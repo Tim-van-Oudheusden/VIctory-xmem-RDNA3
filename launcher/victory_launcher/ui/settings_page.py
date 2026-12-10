@@ -10,7 +10,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Pango", "1.0")
 
-from gi.repository import Adw, Gio, GObject, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from victory_launcher.core.recommendations import (
     needs_ui_plane_for_scaling,
@@ -264,17 +264,13 @@ class SettingsPage(Gtk.Box):
             return None
         return self._doc.explicit.get(key)
 
-    def _record_edit(self, key: str, value: str | None) -> None:
+    def _record_edit(self, key: str, value: str | None) -> bool:
         if self._doc is None:
-            return
-        disk_val = self._doc.explicit.get(key)
-        normalized = None if (value is None or value == "") else value
-        if normalized == disk_val:
-            self._pending.pop(key, None)
-        else:
-            self._pending[key] = normalized
+            return False
+        needs_rebuild = self._doc.record_setting_edit(self._pending, key, value)
         self._refresh_banners()
         self._refresh_unsaved_bar()
+        return needs_rebuild
 
     def _on_apply_framegen_trio(self, _banner: Adw.Banner) -> None:
         self._record_edit("VICTORY_FIDELITYFX_FRAMEGEN", "1")
@@ -404,8 +400,12 @@ class SettingsPage(Gtk.Box):
 
     def _rebuild_ui(self) -> None:
         self._rebuilding = True
+        prev_scroll = 0.0
         try:
             if self._prefs_page is not None:
+                vadj = self._prefs_page.get_vadjustment()
+                if vadj is not None:
+                    prev_scroll = vadj.get_value()
                 self._scroll_container.remove(self._prefs_page)
             self._row_index.clear()
 
@@ -458,16 +458,41 @@ class SettingsPage(Gtk.Box):
         finally:
             self._rebuilding = False
         self._apply_search_filter()
+        if prev_scroll > 0.0 and self._prefs_page is not None:
+            target_page = self._prefs_page
+
+            def _restore_scroll() -> bool:
+                if self._prefs_page is target_page:
+                    vadj = target_page.get_vadjustment()
+                    if vadj is not None:
+                        vadj.set_value(prev_scroll)
+                return False
+
+            GLib.idle_add(_restore_scroll)
 
     def _build_setting_row(self, item: DisplaySetting) -> Gtk.Widget:
         assert self._doc is not None
         explicit_val = self._current_explicit(item.key)
         effective_val, source = self._doc.effective_value(item.key, pending=self._pending)
+        if item.key == "VICTORY_PRESET":
+            displayed_val = self._doc.display_preset_name(self._pending)
+        elif explicit_val is not None:
+            displayed_val = explicit_val
+        elif source.startswith("preset:"):
+            displayed_val = effective_val
+        else:
+            displayed_val = None
 
         subtitle_parts = [item.summary]
-        if source.startswith("preset:") and explicit_val is None:
+        if item.key == "VICTORY_PRESET":
+            diverged = self._doc.preset_diverged_from(self._pending)
+            if diverged is not None:
+                subtitle_parts.append(
+                    f"Customized from '{diverged}' preset — choose a named preset to reset, or edit any preset setting to save as Custom."
+                )
+        elif source.startswith("preset:") and explicit_val is None:
             preset_name = source.split(":", 1)[1]
-            subtitle_parts.append(f"Inherited from '{preset_name}' preset: {item.short_label_for(effective_val)}")
+            subtitle_parts.append(f"Set by '{preset_name}' preset.")
         if item.rewarms_pipelines:
             subtitle_parts.append("Note: changing this alters the shader/pipeline cache key.")
         subtitle_text = " ".join(subtitle_parts)
@@ -483,12 +508,16 @@ class SettingsPage(Gtk.Box):
         if item.kind == "text" or not item.choices:
             entry_row = make_entry_row(item.title)
             entry_row.set_tooltip_text(f"{subtitle_text}\n\n{tooltip}")
-            entry_row.set_text(explicit_val or "")
+            entry_row.set_text(displayed_val or "")
             entry_row.set_show_apply_button(True)
-            entry_row.connect(
-                "apply",
-                lambda er, key=item.key: (not self._rebuilding) and self._record_edit(key, er.get_text().strip()),
-            )
+
+            def _on_apply(er: Adw.EntryRow, key: str = item.key) -> None:
+                if self._rebuilding:
+                    return
+                if self._record_edit(key, er.get_text().strip()):
+                    self._rebuild_ui()
+
+            entry_row.connect("apply", _on_apply)
             key_lbl = Gtk.Label(label=item.key, valign=Gtk.Align.CENTER)
             key_lbl.add_css_class("setting-key-tag")
             entry_row.add_suffix(key_lbl)
@@ -503,19 +532,19 @@ class SettingsPage(Gtk.Box):
             store.append(_ChoiceOption(choice, item.short_label_for(choice), item.label_for(choice)))
 
         # Preserve any custom value already present in the user's run.conf (e.g. 10 or 33)
-        if explicit_val is not None and explicit_val not in item.choices:
-            raw_values.append(explicit_val)
-            full_custom = item.label_for(explicit_val)
-            short_custom = item.short_label_for(explicit_val)
-            if full_custom == explicit_val:
-                full_custom = f"Custom ({explicit_val})"
-                short_custom = f"Custom ({explicit_val})"
-            store.append(_ChoiceOption(explicit_val, short_custom, full_custom))
+        if displayed_val is not None and displayed_val not in item.choices:
+            raw_values.append(displayed_val)
+            full_custom = item.label_for(displayed_val)
+            short_custom = item.short_label_for(displayed_val)
+            if full_custom == displayed_val:
+                full_custom = f"Custom ({displayed_val})"
+                short_custom = f"Custom ({displayed_val})"
+            store.append(_ChoiceOption(displayed_val, short_custom, full_custom))
 
         selected_idx = 0
-        if explicit_val is not None:
+        if displayed_val is not None:
             try:
-                selected_idx = raw_values.index(explicit_val)
+                selected_idx = raw_values.index(displayed_val)
             except ValueError:
                 selected_idx = 0
 
@@ -549,8 +578,7 @@ class SettingsPage(Gtk.Box):
                 return
             idx = row.get_selected()
             if 0 <= idx < len(vals):
-                self._record_edit(key, vals[idx])
-                if key == "VICTORY_PRESET":
+                if self._record_edit(key, vals[idx]):
                     self._rebuild_ui()
 
         combo.connect("notify::selected", _on_selected)

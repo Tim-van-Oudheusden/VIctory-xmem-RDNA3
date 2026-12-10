@@ -23,6 +23,7 @@ from pathlib import Path
 
 _KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _PLAIN_VAL_RE = re.compile(r"^[A-Za-z0-9._:/+-]+$")
+CUSTOM_PRESET = "custom"
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,150 @@ class RunConfDocument:
             val = pending["VICTORY_PRESET"]
             return val if val else None
         return self.explicit.get("VICTORY_PRESET")
+
+    def preset_owned_keys(self) -> set[str]:
+        """Return the union of setting keys controlled by any `presets/*.conf` file."""
+        owned: set[str] = set()
+        for values in self.presets.values():
+            owned.update(k for k in values if k != "VICTORY_PRESET")
+        return owned
+
+    def default_for(self, key: str) -> str | None:
+        """Return the `run.conf.default` fallback value for `key`, or None if unset."""
+        for setting in self.defaults:
+            if setting.name == key:
+                return setting.default or None
+        return None
+
+    def _resolved_value(self, key: str, raw: str | None) -> str | None:
+        """Normalize an optional setting value against its `run.conf.default` fallback."""
+        if raw is not None and raw != "":
+            return raw
+        return self.default_for(key)
+
+    def is_named_preset(self, name: str | None) -> bool:
+        """Return True if `name` refers to a concrete `presets/<name>.conf` bundle."""
+        return bool(name and name in self.presets)
+
+    def current_explicit(
+        self,
+        key: str,
+        pending: dict[str, str | None] | None = None,
+    ) -> str | None:
+        """Return the active explicit value for `key` (pending edit over disk `run.conf`)."""
+        if pending and key in pending:
+            val = pending[key]
+            return val if (val is not None and val != "") else None
+        return self.explicit.get(key)
+
+    def _effective_explicit_or_preset(
+        self,
+        key: str,
+        pending: dict[str, str | None] | None = None,
+    ) -> str | None:
+        """Return explicit value or inherited preset value for `key`, or None if neither sets it."""
+        explicit_val = self.current_explicit(key, pending)
+        if explicit_val is not None:
+            return explicit_val
+        preset_name = self.active_preset_name(pending)
+        if preset_name and key != "VICTORY_PRESET":
+            return self.presets.get(preset_name, {}).get(key)
+        return None
+
+    def matching_named_preset(self, values_by_key: dict[str, str | None]) -> str | None:
+        """Return the named preset whose settings match `values_by_key` exactly, else None."""
+        owned = self.preset_owned_keys()
+        if not owned:
+            return None
+        for name, preset_map in self.presets.items():
+            if all(
+                self._resolved_value(k, values_by_key.get(k)) == self._resolved_value(k, preset_map.get(k))
+                for k in owned
+            ):
+                return name
+        return None
+
+    def preset_diverged_from(self, pending: dict[str, str | None] | None = None) -> str | None:
+        """If a named preset is active but explicit overrides diverge from it, return that preset name."""
+        preset_name = self.active_preset_name(pending)
+        if not self.is_named_preset(preset_name):
+            return None
+        assert preset_name is not None
+        owned = self.preset_owned_keys()
+        preset_map = self.presets[preset_name]
+        for key in owned:
+            cur_val = self._effective_explicit_or_preset(key, pending)
+            if self._resolved_value(key, cur_val) != self._resolved_value(key, preset_map.get(key)):
+                return preset_name
+        return None
+
+    def display_preset_name(self, pending: dict[str, str | None] | None = None) -> str | None:
+        """Return the preset label to show in UI: named preset, `'custom'` if customized, or None."""
+        raw = self.active_preset_name(pending)
+        if raw == CUSTOM_PRESET:
+            return CUSTOM_PRESET
+        if self.preset_diverged_from(pending) is not None:
+            return CUSTOM_PRESET
+        return raw
+
+    def _set_pending(self, pending: dict[str, str | None], key: str, value: str | None) -> None:
+        """Write `key -> value` into `pending`, pruning entries that match disk `self.explicit`."""
+        normalized = None if (value is None or value == "") else str(value)
+        if normalized == self.explicit.get(key):
+            pending.pop(key, None)
+        else:
+            pending[key] = normalized
+
+    def record_setting_edit(
+        self,
+        pending: dict[str, str | None],
+        key: str,
+        value: str | None,
+    ) -> bool:
+        """Apply a UI edit for `key` into `pending`, maintaining preset / `custom` invariants.
+
+        - Selecting a named preset or clearing `VICTORY_PRESET` resets all preset-owned keys.
+        - Explicitly selecting `VICTORY_PRESET=custom` materializes the current preset-owned values.
+        - Editing any preset-owned key while a preset is active materializes the other preset keys,
+          applies the override (including `None` / Off), and switches `VICTORY_PRESET` to `custom`
+          — or collapses cleanly back to a named preset when all preset-owned keys match it again.
+        - Editing non-preset keys (or editing when no preset is active) leaves `VICTORY_PRESET` alone.
+
+        Returns True when the caller should rebuild setting rows (preset or preset-owned rows changed).
+        """
+        normalized = None if (value is None or value == "") else str(value)
+        owned = self.preset_owned_keys()
+
+        if key == "VICTORY_PRESET":
+            if normalized == CUSTOM_PRESET:
+                snapshot = {k: self._effective_explicit_or_preset(k, pending) for k in owned}
+                for k, val in snapshot.items():
+                    self._set_pending(pending, k, val)
+                self._set_pending(pending, "VICTORY_PRESET", CUSTOM_PRESET)
+                return True
+            for k in owned:
+                self._set_pending(pending, k, None)
+            self._set_pending(pending, "VICTORY_PRESET", normalized)
+            return True
+
+        if key in owned:
+            cur_preset = self.active_preset_name(pending)
+            if cur_preset is not None:
+                snapshot = {k: self._effective_explicit_or_preset(k, pending) for k in owned}
+                snapshot[key] = normalized
+                matched = self.matching_named_preset(snapshot)
+                if matched is not None:
+                    for k in owned:
+                        self._set_pending(pending, k, None)
+                    self._set_pending(pending, "VICTORY_PRESET", matched)
+                    return True
+                for k, val in snapshot.items():
+                    self._set_pending(pending, k, val)
+                self._set_pending(pending, "VICTORY_PRESET", CUSTOM_PRESET)
+                return cur_preset != CUSTOM_PRESET
+
+        self._set_pending(pending, key, normalized)
+        return False
 
     def effective_value(
         self,

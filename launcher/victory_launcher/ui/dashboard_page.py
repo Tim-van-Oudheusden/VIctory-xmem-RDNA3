@@ -547,7 +547,8 @@ class DashboardPage(Gtk.Box):
             output, _ = doc.effective_value("VICTORY_OUTPUT")
             fsr, _ = doc.effective_value("VICTORY_FSR")
             rt, _ = doc.effective_value("VICTORY_BVH_BUILDER")
-            preset, _ = doc.effective_value("VICTORY_PRESET")
+            preset = doc.display_preset_name()
+            diverged = doc.preset_diverged_from()
             bits = [
                 f"Console: {console or 'series-x'}",
                 f"Output: {output or 'default'}",
@@ -555,7 +556,8 @@ class DashboardPage(Gtk.Box):
                 f"Ray Tracing: {'on' if rt != '0' else 'off'}",
             ]
             if preset:
-                bits.insert(0, f"Preset: {preset}")
+                preset_label = f"custom ({diverged})" if diverged else preset
+                bits.insert(0, f"Preset: {preset_label}")
             self._profile_summary.set_label("  ·  ".join(bits))
 
         for old in self._readiness_rows:

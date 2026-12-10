@@ -625,7 +625,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PANEL_LOCATION=topleft` | Performance panel startup location: `topleft`, `topright`, `bottomleft`, `bottomright`. Shorthand `tl`,`tr`,`bl`,`br` also accepted |
 | `VICTORY_LOG=info` | Log level: `info`, `warn`, `error`, `off` |
 | `VERBOSE=1` | Wine, vkd3d-proton and DXVK log lines back on (off by default) |
-| `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high` or `ultra`: the settings of `presets/<name>.conf` under those of `run.conf` and the command line |
+| `VICTORY_PRESET=<name>` | `potato`, `low`, `medium`, `high`, `ultra` or `custom`: a named preset loads `presets/<name>.conf` under `run.conf` and the command line; `custom` leaves all settings purely to `run.conf` (selected automatically by Xmemlauncher and the `F1` menu when you edit any preset setting) |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation on the frames FSR 4 upscales (needs `VICTORY_FSR` and `./setup.sh fsr4` once more for its DLL). Off by default. **Set it together with `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` and `VICTORY_UI_PLANE=3840x2160`**: see [Frame generation](#frame-generation) |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=1` | With frame generation: frames are generated on our own queue, without AMD's proxy swap chain; the real frame is shown half a frame after the generated one. **Set it whenever frame generation is on**: the proxy costs about a quarter of the rendered frames here |
 | `VICTORY_FIDELITYFX_FRAMEGEN_DEBUG=<flags>` | Frame generation's debug flags; the log counts replaced and missing inputs |

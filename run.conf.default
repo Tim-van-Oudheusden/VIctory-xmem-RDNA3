@@ -18,9 +18,10 @@
 
 # group: Graphics
 
-# Settings preset: potato, low, medium, high or ultra. Rows below override it;
-# changing the preset resets the preset's rows. See presets/<preset>.conf.
-# choices: potato|low|medium|high|ultra
+# Settings preset: potato, low, medium, high, ultra or custom. Selecting a
+# named preset resets its rows; changing any preset row switches to custom and
+# keeps your overrides. See presets/<preset>.conf.
+# choices: potato|low|medium|high|ultra|custom
 # label: Quality preset
 VICTORY_PRESET=
 
