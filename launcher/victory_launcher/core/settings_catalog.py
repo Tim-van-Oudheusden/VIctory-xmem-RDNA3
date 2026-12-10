@@ -567,25 +567,65 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_TREE_QUALITY",
         title="Tree Detail Quality",
         group="Graphics & Detail",
-        summary="Controls tree geometry detail levels across distances.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low (0)", "1": "Medium (1)", "2": "High (2)", "3": "Ultra (3)"},
+        summary=(
+            "Controls tree LOD quality and 3D-to-impostor switch distance. "
+            "Defaults to Ultra (3) on Series X to cut roadside tree popping; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
+    ),
+    "VICTORY_TREE_DIST_SCALE": SettingMeta(
+        key="VICTORY_TREE_DIST_SCALE",
+        title="Tree 3D Distance Scale",
+        group="Graphics & Detail",
+        summary=(
+            "Direct multiplier for the tree 3D mesh to octahedral impostor switch distance (0.25–4.0). "
+            "Higher values keep full 3D trees farther away before switching to impostors."
+        ),
+        default_label="Default (Auto — from quality)",
+        choice_labels={
+            "0.5": "0.5× — Very close",
+            "1.0": "1.0× — Stock Medium",
+            "1.5": "1.5× — High",
+            "2.0": "2.0× — Ultra",
+            "2.5": "2.5× — Extended",
+            "3.0": "3.0× — Far",
+            "4.0": "4.0× — Maximum",
+        },
     ),
     "VICTORY_TREE_TESS": SettingMeta(
         key="VICTORY_TREE_TESS",
         title="Tree Tessellation",
         group="Graphics & Detail",
-        summary="Turn off curved tessellation on tree trunks and branches for extra geometry speed.",
-        default_label="Default (On)",
-        choice_labels={"0": "Off — No tree tessellation"},
+        summary="Controls curved tessellation on tree trunks and branches. Stock Series X ships with this off.",
+        default_label="Default (Game default — Off)",
+        choice_labels={
+            "0": "Off (0) — No tree tessellation",
+            "1": "On (1) — Enable tessellation",
+        },
     ),
     "VICTORY_FOLIAGE_TIER": SettingMeta(
         key="VICTORY_FOLIAGE_TIER",
-        title="Foliage Draw Distance",
+        title="Foliage & Impostor Tier",
         group="Graphics & Detail",
-        summary="Lower the foliage distance tier to draw less distant grass and bushes.",
-        default_label="Default (Game default)",
-        choice_labels={"0": "Low — Shorter foliage range"},
+        summary=(
+            "Controls foliage draw distance and octahedral tree impostor sharpness. "
+            "Defaults to Ultra (3) on Series X to unlock the sharpest impostor mip tier; Series S stays stock."
+        ),
+        default_label="Default (Ultra on Series X)",
+        choice_labels={
+            "0": "Low (0)",
+            "1": "Medium (1)",
+            "2": "High (2)",
+            "3": "Ultra (3)",
+            "title": "Stock (title default)",
+        },
     ),
     "VICTORY_TESS_LOW": SettingMeta(
         key="VICTORY_TESS_LOW",

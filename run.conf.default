@@ -162,18 +162,29 @@ VICTORY_LOW_VOLUMETRIC=
 # label: Volumetric quality
 VICTORY_VOLUMETRIC_QUALITY=
 
-# Tree LOD quality (0: low, 3: ultra).
-# choices: 0|1|2|3
+# Tree LOD quality (0: low, 1: med, 2: high, 3: ultra, title: stock console
+# default). Unset defaults to Ultra (3) on Series X to push the 3D-to-impostor
+# switch farther out and reduce roadside tree popping; Series S stays stock.
+# choices: 0|1|2|3|title
 # label: Tree quality
 VICTORY_TREE_QUALITY=
 
-# Tree tessellation off.
-# choices: 0
+# Direct multiplier for the tree 3D-to-impostor switch distance (0.25 to 4.0).
+# Unset follows Tree quality (1.0 med, 1.5 high, 2.0 ultra).
+# choices: 0.5|1.0|1.5|2.0|2.5|3.0|4.0
+# label: Tree 3D distance scale
+VICTORY_TREE_DIST_SCALE=
+
+# Tree trunk/branch tessellation (0: off, 1: on). Unset leaves the title's own
+# (off on Series X).
+# choices: 0|1
 # label: Tree tessellation
 VICTORY_TREE_TESS=
 
-# Foliage distance tier (0: low).
-# choices: 0
+# Foliage and tree-impostor quality tier (0: low, 1: med, 2: high, 3: ultra,
+# title: stock console default). Unset defaults to Ultra (3) on Series X to
+# unlock the sharpest octahedral tree impostor mip tier; Series S stays stock.
+# choices: 0|1|2|3|title
 # label: Foliage distance
 VICTORY_FOLIAGE_TIER=
 
