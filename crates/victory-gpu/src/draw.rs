@@ -3450,19 +3450,11 @@ impl State {
         }
         let mut uncovered: Few<u32, 8> = Few::default();
         let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
-        let uavs = uav_only.then_some(group.uavs.iter().map(|&k| (k, Some(ResourceType::Uav))));
-        let full = (!uav_only).then(|| {
-            group
-                .by_descriptor
-                .iter()
-                .map(|&(k, entry)| (k, Some(group.entries[entry].kind)))
-                .chain(picked.iter().map(|&k| (k, None)))
-        });
-        for (k, kind) in uavs.into_iter().flatten().chain(full.into_iter().flatten()) {
+        let mut visit = |k: u32, kind: Option<ResourceType>| {
             let at = table + u64::from(k) * 32;
             let words = crate::descriptor::read_head(at);
             if words[0] != crate::descriptor::VIEW_TAG {
-                continue;
+                return;
             }
             if words[3] & BUFFER != 0
                 && crate::um::residency::sampling()
@@ -3486,18 +3478,18 @@ impl State {
                 {
                     uncovered.push(k);
                 }
-                continue;
+                return;
             }
             let slot = crate::records::resolve(c, &words);
             if slot == 0 {
-                continue;
+                return;
             }
             let mut looked_up = None;
             let Some(kind) = kind.or_else(|| {
                 looked_up = crate::descriptor::view_of(words[1], words[2]);
                 looked_up.as_ref().and_then(view_kind)
             }) else {
-                continue;
+                return;
             };
             let record = u64::from(words[2]) << 32 | u64::from(words[1]);
             let fresh = c.host.quick_key(slot) != record;
@@ -3519,7 +3511,7 @@ impl State {
                     );
                 }
                 read_depth |= depth;
-                continue;
+                return;
             }
             c.touch(slot);
             self.counts[1] += 1;
@@ -3538,7 +3530,7 @@ impl State {
                 looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
             };
             let Some(view) = view else {
-                continue;
+                return;
             };
             #[cfg(feature = "diagnostics")]
             if crate::gpuvm::on() {
@@ -3560,6 +3552,18 @@ impl State {
                 c.host.slot_tabled(slot);
             }
             self.ready.insert(record, (list.epoch(), tested.0, depth));
+        };
+        if uav_only {
+            for &k in &group.uavs {
+                visit(k, Some(ResourceType::Uav));
+            }
+        } else {
+            for &(k, entry) in &group.by_descriptor {
+                visit(k, Some(group.entries[entry].kind));
+            }
+            for &k in &*picked {
+                visit(k, None);
+            }
         }
         TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
         if let Some((_, offset, _)) = hit {
