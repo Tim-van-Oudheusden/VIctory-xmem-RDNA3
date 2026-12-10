@@ -349,6 +349,13 @@ fn encode_ray_queries(out: &mut Vec<u8>, q: &RayQueries) {
 
 fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     let mut key = *build;
+    if let Some(revision) = victory_shader::emit::cascade_tiles::revision(container) {
+        key = blake3::derive_key(revision, &key);
+    }
+    if victory_shader::emit::hw_rt() && victory_shader::emit::hwrt_callbacks::applies_to(container)
+    {
+        key = blake3::derive_key(victory_shader::emit::hwrt_callbacks::REVISION, &key);
+    }
     if victory_shader::emit::shadow_mask::applies_to(container) {
         key = blake3::derive_key(victory_shader::emit::shadow_mask::REVISION, build);
     }

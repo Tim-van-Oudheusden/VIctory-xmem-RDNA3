@@ -70,7 +70,12 @@ pub fn run(
     if limit.is_none() && !keys.is_empty() {
         known::repair_shaders(&dir, jobs)?;
     }
-    let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
+    let revision = format!(
+        "{fingerprint}/{}+{}+{}",
+        known::SHADOW_REVISION,
+        victory_shader::emit::cascade_tiles::WARM_REVISION,
+        victory_shader::emit::hwrt_callbacks::REVISION
+    );
     let stamp = |n: usize| {
         if revised.contains(&n) {
             &revision
@@ -106,6 +111,7 @@ pub fn run(
             }
             if let Some(native) = &native {
                 !native.contains(key)
+                    || (revised.contains(&n) && !done.contains(&(revision.as_str(), key)))
             } else {
                 (again || !done.contains(&(stamp(n).as_str(), key)))
                     && (!used || early.contains(key))
@@ -181,7 +187,7 @@ pub fn run(
             if !there {
                 let _ = writeln!(lock(&refused_out), "{revision} {}", keys[n]);
             }
-            if native.is_none() {
+            if native.is_none() || (there && revised.contains(&n)) {
                 let _ = writeln!(lock(&done_out), "{} {}", stamp(n), keys[n]);
             }
         },
