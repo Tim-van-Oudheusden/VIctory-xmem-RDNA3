@@ -1207,6 +1207,23 @@ mod tests {
         assert!(!dir.path().join(NEXT_FILE).exists());
     }
 
+    /// A later successful save must not leave an older deferred library
+    /// waiting to overwrite it at the next start.
+    #[test]
+    fn a_new_save_supersedes_a_deferred_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let next = dir.path().join(NEXT_FILE);
+        let tmp = path.with_extension("tmp");
+        std::fs::write(&path, b"initial").unwrap();
+        std::fs::write(&next, b"older deferred save").unwrap();
+        std::fs::write(&tmp, b"latest complete save").unwrap();
+        replace_library(dir.path(), &tmp).unwrap();
+        assert!(!tmp.exists());
+        assert_eq!(Blob::of(dir.path()).bytes(), b"latest complete save");
+        assert!(!next.exists());
+    }
+
     /// The bytes at `at` of the pattern the test below writes.
     fn pattern(at: usize, out: &mut [u8]) {
         for (i, word) in out.chunks_exact_mut(4).enumerate() {
