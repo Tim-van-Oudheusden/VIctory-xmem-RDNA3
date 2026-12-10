@@ -5615,22 +5615,25 @@ mod many_askers_tests {
                             let block = t * 3 + round % 3;
                             let to = at + block * PAGE;
                             let (before, _) = writes(at, end, true).expect("a view");
-                            unsafe {
-                                let view = MapViewOfFile3(
-                                    section as _,
-                                    GetCurrentProcess(),
-                                    to as *const _,
-                                    (block * PAGE) as u64,
-                                    PAGE,
-                                    MEM_REPLACE_PLACEHOLDER,
-                                    PAGE_READWRITE,
-                                    std::ptr::null_mut(),
-                                    0,
-                                );
-                                assert_eq!(view.Value as usize, to);
-                                super::title_memory_remapped(to, PAGE);
-                                (to as *mut u8).write_volatile(round as u8);
+                            {
+                                let _changing = super::title_memory_remapping();
+                                unsafe {
+                                    let view = MapViewOfFile3(
+                                        section as _,
+                                        GetCurrentProcess(),
+                                        to as *const _,
+                                        (block * PAGE) as u64,
+                                        PAGE,
+                                        MEM_REPLACE_PLACEHOLDER,
+                                        PAGE_READWRITE,
+                                        std::ptr::null_mut(),
+                                        0,
+                                    );
+                                    assert_eq!(view.Value as usize, to);
+                                    super::title_memory_remapped(to, PAGE);
+                                }
                             }
+                            unsafe { (to as *mut u8).write_volatile(round as u8) };
                             let (mapped, written) = writes(at, end, true).expect("a view");
                             assert!(
                                 number(&written, block) > before,
@@ -5639,19 +5642,22 @@ mod many_askers_tests {
                             unsafe { ((to + 9) as *mut u8).write_volatile(round as u8) };
                             let (again, written) = writes(to, to + PAGE, true).expect("a view");
                             assert!(number(&written, block) > mapped, "written again: not told");
-                            super::title_memory_unmapping(to, PAGE);
-                            unsafe {
-                                let view = MEMORY_MAPPED_VIEW_ADDRESS {
-                                    Value: to as *mut _,
-                                };
-                                assert_ne!(
-                                    UnmapViewOfFile2(
-                                        GetCurrentProcess(),
-                                        view,
-                                        MEM_PRESERVE_PLACEHOLDER
-                                    ),
-                                    0
-                                );
+                            {
+                                let _changing = super::title_memory_remapping();
+                                super::title_memory_unmapping(to, PAGE);
+                                unsafe {
+                                    let view = MEMORY_MAPPED_VIEW_ADDRESS {
+                                        Value: to as *mut _,
+                                    };
+                                    assert_ne!(
+                                        UnmapViewOfFile2(
+                                            GetCurrentProcess(),
+                                            view,
+                                            MEM_PRESERVE_PLACEHOLDER
+                                        ),
+                                        0
+                                    );
+                                }
                             }
                             let _ = again;
                         }
