@@ -382,6 +382,21 @@ pub(super) struct Plan {
     pub eager_attrs: Vec<Vec<AttrKind>>,
     /// Unique `(tlas_slot, table_root_slot, table_dword)` bindings to declare.
     pub tlas_bindings: Vec<(u8, u8, u32)>,
+    /// `v_readfirstlane_b32` destination values inside lifted `RayQuery`
+    /// callbacks whose source depends on a per-lane candidate hit attribute.
+    /// On console Template B (`image_bvh_intersect_ray`), the outer TLAS walk
+    /// is wave-shared so `cur_inst` is wave-uniform and the console compiler
+    /// emits bare `v_readfirstlane_b32` without a waterfall loop. Under DXR
+    /// 1.1 `RayQuery::Proceed()`, each lane independently intersects its own
+    /// candidate instance, so these must lower as per-lane identity instead of
+    /// `dx.op.waveReadLaneFirst`.
+    pub divergent_first_lanes: HashSet<Value>,
+    /// `s_load_dword*` descriptor-load sites (`Source::Loaded`) inside lifted
+    /// `RayQuery` callbacks whose dynamic offset depends on a per-lane
+    /// candidate attribute (typically via `divergent_first_lanes`). Must lower
+    /// with `NonUniformResourceIndex` (`per_lane = true`) so each lane samples
+    /// its own foliage alpha texture instead of lane 0's.
+    pub divergent_desc_loads: HashSet<Site>,
     /// Traversal loops found (`bvh64` sites, `bvh32` outer loops and lone
     /// sites) and lifted, for the counters ([`super::super::RayQueries`]).
     pub found: [u16; 2],
@@ -1281,7 +1296,127 @@ pub(super) fn analyze(parts: &Parts<'_>) -> Plan {
         .map(|((table_slot, table_dword), tlas_slot)| (tlas_slot, table_slot, table_dword))
         .collect();
     plan.tlas_bindings.sort_unstable();
+    collect_divergent_callback_ops(
+        parts.p,
+        &parts.res.scalar,
+        &parts.res.waterfall.reads,
+        &parts.res.waterfall.loads,
+        &mut plan,
+        why,
+    );
     plan
+}
+
+/// Propagates per-lane candidate taint inside every lifted `RayQuery` callback
+/// to find bare `v_readfirstlane_b32` reads and dynamic `s_load_*` descriptor
+/// loads that were wave-uniform on console Template B
+/// (`image_bvh_intersect_ray`) without a waterfall loop, but become per-lane
+/// under DXR 1.1 `RayQuery::Proceed()`.
+fn collect_divergent_callback_ops(
+    p: &Program,
+    scalar: &[(Site, crate::resource::Address)],
+    waterfall_reads: &[Value],
+    waterfall_loads: &[Site],
+    plan: &mut Plan,
+    why: bool,
+) {
+    let is_exec = |reg: Reg| matches!(reg, Reg::S(c) if c == EXEC || c == EXEC + 1);
+    let scalar_dyn: HashMap<Site, [Option<Value>; 2]> = scalar
+        .iter()
+        .map(|&(s, a)| (s, [a.dynamic, a.dynamic2]))
+        .collect();
+    for (qidx, q) in plan.query_list.iter().enumerate() {
+        let Some(cb) = &q.callback else {
+            continue;
+        };
+        let mut tainted: HashSet<Value> = HashSet::new();
+        tainted.insert(cb.cand_t);
+        tainted.extend(cb.cand_inv_d);
+        tainted.extend(cb.cand_u);
+        tainted.extend(cb.cand_v);
+        tainted.extend(cb.cand_ff);
+        tainted.extend(cb.cand_tris.iter().copied());
+        tainted.extend(cb.cand_insts.iter().copied());
+        tainted.extend(cb.cand_flags.iter().copied());
+        for acc in &q.accumulators {
+            tainted.insert(acc.header_phi);
+            tainted.extend(acc.in_loop_vals.iter().copied());
+        }
+
+        let sites: Vec<Site> = match &cb.kind {
+            CallbackKind::Inline { block, start, end } => (*start..*end).map(|i| (*block, i)).collect(),
+            CallbackKind::Blocks { blocks, .. } => blocks
+                .iter()
+                .flat_map(|&b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
+                .collect(),
+        };
+
+        for &site in &sites {
+            if plan.attr_loads.get(&site).is_some_and(|al| al.candidate) {
+                for &(reg, v) in &p.blocks[site.0].insts[site.1].writes {
+                    if !is_exec(reg) {
+                        tainted.insert(v);
+                    }
+                }
+            }
+        }
+
+        let mut fl_added = 0usize;
+        let mut dl_added = 0usize;
+        loop {
+            let before = tainted.len();
+            if let CallbackKind::Blocks { blocks, .. } = &cb.kind {
+                for &b in blocks {
+                    for phi in &p.blocks[b].phis {
+                        if !is_exec(phi.reg) && phi.args.iter().any(|v| tainted.contains(v)) {
+                            tainted.insert(phi.value);
+                        }
+                    }
+                }
+            }
+            for &site in &sites {
+                let inst = &p.blocks[site.0].insts[site.1];
+                let reads_tainted = inst
+                    .reads
+                    .iter()
+                    .any(|&(reg, v)| !is_exec(reg) && is_explicit_read(inst, reg) && tainted.contains(&v));
+                if reads_tainted {
+                    for &(reg, v) in &inst.writes {
+                        if !is_exec(reg) {
+                            tainted.insert(v);
+                        }
+                    }
+                    if inst.name() == "v_readfirstlane_b32"
+                        && let Some(&(_, dst)) = inst.writes.first()
+                        && !waterfall_reads.contains(&dst)
+                        && plan.divergent_first_lanes.insert(dst)
+                    {
+                        fl_added += 1;
+                    }
+                }
+                let is_desc_load = matches!(inst.fields, Fields::Smem { .. })
+                    && inst.name().starts_with("s_load_");
+                let desc_tainted = is_desc_load
+                    && !waterfall_loads.contains(&site)
+                    && scalar_dyn.get(&site).is_some_and(|dyns| {
+                        dyns.iter()
+                            .any(|d| d.is_some_and(|v| tainted.contains(&v)))
+                            || reads_tainted
+                    });
+                if desc_tainted && plan.divergent_desc_loads.insert(site) {
+                    dl_added += 1;
+                }
+            }
+            if tainted.len() == before {
+                break;
+            }
+        }
+        if why && (fl_added > 0 || dl_added > 0) {
+            eprintln!(
+                "HWRT-CB-PERLANE Q{qidx}: divergent_first_lanes=+{fl_added} divergent_desc_loads=+{dl_added}"
+            );
+        }
+    }
 }
 
 struct SurvivingMeta {
@@ -4221,7 +4356,12 @@ fn is_explicit_read(inst: &Inst, reg: Reg) -> bool {
         Fields::Valu(v) => {
             v.src.iter().any(op_reads) || (rmw && v.dst.as_ref().is_some_and(op_reads))
         }
-        Fields::Sop { src, .. } => src.iter().any(op_reads),
+        Fields::Sop { dst, src, .. } => {
+            src.iter().any(op_reads)
+                || ((matches!(name, "s_mulk_i32" | "s_addk_i32" | "s_cmovk_i32")
+                    || name.starts_with("s_cmpk_"))
+                    && dst.as_ref().is_some_and(op_reads))
+        }
         Fields::Smem { base, soffset, data, .. } => {
             op_reads(base)
                 || op_reads(soffset)
@@ -8579,5 +8719,134 @@ mod tests {
             is_only_implicit_or_disjoint_outside(&ir, &st, 1, loop_v1, &loop_blocks, &other_skipped),
             "the else-branch read of v1 is disjoint from the then-branch write"
         );
+    }
+
+    #[test]
+    fn divergent_callback_ops_marks_candidate_first_lanes_and_bindless_loads() {
+        // Synthetic Template B foliage callback:
+        //   0: v_mov_b32 v1, 1                  (mock CandidateInstanceID attr load)
+        //   1: v_mov_b32 v2, 2                  (unrelated uniform VGPR)
+        //   2: v_readfirstlane_b32 s4, v1       (candidate-tainted -> must stay per-lane)
+        //   3: v_readfirstlane_b32 s5, v2       (untainted -> stays uniform)
+        //   4: s_mulk_i32 s4, 68                (RMW SOPK: reads+writes dst s4)
+        //   5: s_lshl_b32 s4, s4, 5             (bindless heap byte offset from s4)
+        //   6: s_load_dwordx8 s[8:15], s[0:1], s4   (bindless leaf texture -> NonUniform)
+        //   7: s_load_dwordx4 s[16:19], s[0:1], 0x0 (fixed table SRV -> stays uniform)
+        //   8: v_mov_b32 v1, 0                  (overwrites v1 with constant)
+        //   9: v_readfirstlane_b32 s6, v1       (post-overwrite constant -> untainted)
+        //  10: s_endpgm
+        let words: &[u32] = &[
+            0x7E02_0281,             // 0: v_mov_b32 v1, 1
+            0x7E04_0282,             // 1: v_mov_b32 v2, 2
+            0x7E08_0501,             // 2: v_readfirstlane_b32 s4, v1
+            0x7E0A_0502,             // 3: v_readfirstlane_b32 s5, v2
+            0xB804_0044,             // 4: s_mulk_i32 s4, 68
+            0x8F04_8504,             // 5: s_lshl_b32 s4, s4, 5
+            0xF40C_0200, 0x0800_0000,// 6: s_load_dwordx8 s[8:15], s[0:1], s4
+            0xF408_0400, 0xFA00_0000,// 7: s_load_dwordx4 s[16:19], s[0:1], 0x0
+            0x7E02_0280,             // 8: v_mov_b32 v1, 0
+            0x7E0C_0501,             // 9: v_readfirstlane_b32 s6, v1
+            0xBF81_0000,             // 10: s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, false, 8).unwrap();
+        let insts = &p.blocks[0].insts;
+        assert_eq!(insts[2].name(), "v_readfirstlane_b32");
+        assert_eq!(insts[3].name(), "v_readfirstlane_b32");
+        assert_eq!(insts[4].name(), "s_mulk_i32");
+        assert_eq!(insts[6].name(), "s_load_dwordx8");
+        assert_eq!(insts[7].name(), "s_load_dwordx4");
+        assert_eq!(insts[9].name(), "v_readfirstlane_b32");
+
+        let s4_tainted = insts[2].write(Reg::S(4)).unwrap();
+        let s5_uniform = insts[3].write(Reg::S(5)).unwrap();
+        let s4_shifted = insts[5].write(Reg::S(4)).unwrap();
+        let s6_after_overwrite = insts[9].write(Reg::S(6)).unwrap();
+
+        let scalar = vec![
+            (
+                (0, 6),
+                crate::resource::Address {
+                    param: 0,
+                    offset: 0,
+                    dynamic: Some(s4_shifted),
+                    dynamic2: None,
+                },
+            ),
+            (
+                (0, 7),
+                crate::resource::Address {
+                    param: 0,
+                    offset: 0,
+                    dynamic: None,
+                    dynamic2: None,
+                },
+            ),
+        ];
+        let dummy = insts[0].write(Reg::V(1)).unwrap();
+        let mut plan = Plan::default();
+        plan.attr_loads.insert(
+            (0, 0),
+            AttrLoad {
+                source: AttrSource::Single(0),
+                candidate: true,
+                kind: AttrKind::InstanceId,
+            },
+        );
+        plan.query_list.push(Query {
+            header: 0,
+            latch: 0,
+            exit: 0,
+            loop_blocks: HashSet::from([0]),
+            entry_preds: Vec::new(),
+            tlas: TlasSource::RootTable { tlas_slot: SLOT_TLAS_BASE },
+            origin_vals: [dummy; 3],
+            dir_vals: [dummy; 3],
+            tmax_val: dummy,
+            active_mask: None,
+            tmin: TMin::Zero,
+            instance_mask: InstanceMask::Const(0xff),
+            const_ray_flags: 0,
+            dyn_ray_flags: None,
+            callback: Some(Callback {
+                kind: CallbackKind::Inline {
+                    block: 0,
+                    start: 0,
+                    end: 10,
+                },
+                cand_t: dummy,
+                cand_inv_d: None,
+                cand_u: None,
+                cand_v: None,
+                cand_ff: None,
+                cand_tris: Vec::new(),
+                cand_insts: Vec::new(),
+                cand_flags: Vec::new(),
+                committed_t_old: dummy,
+                committed_tri_old: None,
+                committed_inst_old: None,
+                committed_u_old: None,
+                committed_v_old: None,
+                committed_ff_old: None,
+                commit_decision: CommitDecision::Always,
+                abort_on_commit: false,
+                prebound_lanes: Vec::new(),
+                prebound_mask_phis: Vec::new(),
+                dead_old_dsts: Vec::new(),
+                forwarded_in_loop_vals: Vec::new(),
+            }),
+            accumulators: Vec::new(),
+            live_outs: Vec::new(),
+        });
+
+        collect_divergent_callback_ops(&p, &scalar, &[], &[], &mut plan, false);
+        assert!(plan.divergent_first_lanes.contains(&s4_tainted));
+        assert!(!plan.divergent_first_lanes.contains(&s5_uniform));
+        assert!(
+            !plan.divergent_first_lanes.contains(&s6_after_overwrite),
+            "constant overwrite breaks taint chain"
+        );
+        assert!(plan.divergent_desc_loads.contains(&(0, 6)));
+        assert!(!plan.divergent_desc_loads.contains(&(0, 7)));
     }
 }

@@ -430,9 +430,10 @@ impl LowerIndex {
 
 #[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
-    lower_with_exits(parts, false, false, false, false, false, false, None)
+    lower_with_exits(parts, false, false, false, false, false, false, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_with_exits(
     parts: &Parts,
     exits: bool,
@@ -442,6 +443,7 @@ pub(super) fn lower_with_exits(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: Option<super::cascade_tiles::Kind>,
 ) -> Result<Lowered, ShaderError> {
     lower_mode(
         parts,
@@ -453,6 +455,7 @@ pub(super) fn lower_with_exits(
         early_depth,
         loop_probe,
         fault_tag,
+        cascade_tiles,
     )
 }
 
@@ -483,9 +486,10 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false, false, false, None)
+    lower_mode(parts, counted, false, false, false, false, false, false, None, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_mode(
     parts: &Parts,
     counted: bool,
@@ -496,6 +500,7 @@ fn lower_mode(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: Option<super::cascade_tiles::Kind>,
 ) -> Result<Lowered, ShaderError> {
     if SAMPLE_COVERAGE.get() && (parts.native.stage != HwStage::Ps || early_depth || pages || ray_probe || sick || loop_probe || fault_tag.is_some()) {
         return Err(ShaderError::Unsupported { offset: 0, what: "sample coverage with incompatible stage or instrumentation" });
@@ -511,6 +516,7 @@ fn lower_mode(
             early_depth,
             loop_probe,
             fault_tag,
+            cascade_tiles,
             plan,
         )
     };
@@ -554,6 +560,7 @@ fn lower_mode_with(
     early_depth: bool,
     loop_probe: bool,
     fault_tag: Option<u32>,
+    cascade_tiles: Option<super::cascade_tiles::Kind>,
     plan: rayquery::Plan,
 ) -> Result<Lowered, ShaderError> {
     let idx = LowerIndex::build(parts);
@@ -567,6 +574,7 @@ fn lower_mode_with(
         lower.ray_probe = ray_probe;
         lower.loop_probe = loop_probe;
         lower.fault_tag = fault_tag;
+        lower.cascade_tiles = cascade_tiles;
         lower.sick = sick && lower.s.pixel;
         if early_depth && !(lower.s.pixel && QUAD_MASK.get()) {
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
@@ -964,6 +972,7 @@ struct Lower<'a> {
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     shadow_exits: bool,
+    cascade_tiles: Option<super::cascade_tiles::Kind>,
     write_pages: bool,
     ray_probe: bool,
     loop_probe: bool,
@@ -3130,6 +3139,7 @@ impl<'a> Lower<'a> {
             counters: HashMap::new(),
             abort: None,
             shadow_exits: false,
+            cascade_tiles: None,
             write_pages: false,
             ray_probe: false,
             loop_probe: false,
@@ -12909,9 +12919,11 @@ impl<'a> Lower<'a> {
                     return Ok(h);
                 }
                 let index = self.heap_index(*load, *first, sampler)?;
-                // A waterfall loop's load at the first lane's offset reads
-                // each lane's own entry (see `resource::Waterfall`).
-                let per_lane = self.x.res.waterfall.loads.contains(load);
+                // A waterfall loop's load at the first lane's offset, or a
+                // lifted RayQuery callback's candidate-dependent bindless load,
+                // reads each lane's own entry (`NonUniformResourceIndex`).
+                let per_lane = self.x.res.waterfall.loads.contains(load)
+                    || self.rq.divergent_desc_loads.contains(load);
                 let h = self.view_handle(src, index, sampler, per_lane, props, false)?;
                 self.handles.insert(key, h);
                 Ok(h)
@@ -12982,10 +12994,12 @@ impl<'a> Lower<'a> {
             Source::Phi { block, args } => {
                 let _ = site;
                 let phi = self.descriptor_phi(*block, args, sampler, 8)?;
-                self.view_handle(src, phi, sampler, false, props, false)
+                let per_lane = self.is_divergent_source(src);
+                self.view_handle(src, phi, sampler, per_lane, props, false)
             }
             Source::Select { scc, args } => {
-                // The heap index of each choice, picked by SCC (uniform).
+                // The heap index of each choice, picked by SCC (uniform unless
+                // derived from a per-lane RayQuery callback descriptor load).
                 let [
                     Source::Loaded { load: a, first: fa },
                     Source::Loaded { load: b, first: fb },
@@ -13000,7 +13014,8 @@ impl<'a> Lower<'a> {
                 let set = self.heap_index(a, fa, sampler)?;
                 let clear = self.heap_index(b, fb, sampler)?;
                 let index = self.s.m.select(self.cur, cond, set, clear);
-                self.view_handle(src, index, sampler, false, props, false)
+                let per_lane = self.is_divergent_source(src);
+                self.view_handle(src, index, sampler, per_lane, props, false)
             }
             Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => {
                 // A descriptor each lane has its own of (a waterfall loop
@@ -13024,8 +13039,26 @@ impl<'a> Lower<'a> {
     /// a pixel program of the main pass (3711fdad456538a1, stopped at in the
     /// device losses of runs n03 and n04) reads a structured one of 8 byte
     /// elements at 8 as raw bytes per lane.
+    fn is_divergent_source(&self, src: &Source) -> bool {
+        match src {
+            Source::Loaded { load, .. } => {
+                self.x.res.waterfall.loads.contains(load)
+                    || self.rq.divergent_desc_loads.contains(load)
+            }
+            Source::Phi { args, .. } | Source::Select { args, .. } => {
+                args.iter().any(|a| self.is_divergent_source(a))
+            }
+            Source::Fetched { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => true,
+            _ => false,
+        }
+    }
+
     fn fixed_locator_parts(&mut self, load: Site, first: u8, sampler: bool) -> Option<(V, u32)> {
-        if super::shader::records() == 0 || sampler || self.x.res.waterfall.loads.contains(&load) {
+        if super::shader::records() == 0
+            || sampler
+            || self.x.res.waterfall.loads.contains(&load)
+            || self.rq.divergent_desc_loads.contains(&load)
+        {
             return None;
         }
         let a = self
@@ -15534,12 +15567,15 @@ impl<'a> Lower<'a> {
                 self.write_i(inst, r, None)
             }
             "v_readfirstlane_b32"
-                if inst
-                    .writes
-                    .first()
-                    .is_some_and(|w| self.x.res.waterfall.reads.contains(&w.1)) =>
+                if inst.writes.first().is_some_and(|w| {
+                    self.x.res.waterfall.reads.contains(&w.1)
+                        || self.rq.divergent_first_lanes.contains(&w.1)
+                }) =>
             {
-                // A waterfall loop's read of a descriptor dword: the lane's own.
+                // A waterfall loop's read of a descriptor dword, or a lifted
+                // RayQuery callback's read of a candidate-derived value (which
+                // was wave-uniform on console Template B, but is per-lane under
+                // DXR 1.1 Proceed): keep the lane's own value.
                 let a = s(self, 0)?;
                 int(self, a)
             }
@@ -19127,7 +19163,19 @@ impl<'a> Lower<'a> {
             }
         }
         let c = self.cur;
-        let uav = store || atomic.is_some() || used.is_some_and(|u| u.kind == ResourceType::Uav);
+        let shadow_place = (typed && !d16 && self.cascade_tiles.is_some())
+            .then(|| self.table_place(src))
+            .flatten();
+        let uint_tile_list = super::cascade_tiles::accesses_tile_list(shadow_place);
+        let uint_shadow_srv = count == 1
+            && !store
+            && atomic.is_none()
+            && super::cascade_tiles::accesses_cascade_srv(self.cascade_tiles, shadow_place);
+        let uint_buffer_load = uint_tile_list || uint_shadow_srv;
+        let uav = uint_tile_list
+            || store
+            || atomic.is_some()
+            || (!uint_shadow_srv && used.is_some_and(|u| u.kind == ResourceType::Uav));
         let mut u = if uav { 0x1000 } else { 0 };
         if uav && !typed && self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
             u |= 0x4000;
@@ -19339,7 +19387,14 @@ impl<'a> Lower<'a> {
             }
             let mut args = Vec::new();
             let mut told = None;
-            let (op, name) = if typed {
+            let (op, name) = if uint_tile_list {
+                let h = self.handle(site, src, false, (10 | u, 0x105))?;
+                let index = index.unwrap_or(self.s.m.i32(0));
+                // DXIL requires four values even for a scalar typed R32_UINT UAV.
+                let zero = self.s.m.i32(0);
+                args.extend([h, index, iu, vals[0], zero, zero, zero]);
+                (69, "bufferStore.i32")
+            } else if typed {
                 // shortcut: typed stores are taken to write all four channels
                 // of a float format.
                 // One to three channels (`buffer_store_format_x/xy/xyz`): the
@@ -19493,8 +19548,9 @@ impl<'a> Lower<'a> {
                 self.s.flags |= flags::TYPED_UAV_LOADS;
             }
             let index = index.unwrap_or(self.s.m.i32(0));
-            if halves {
-                let h = self.handle(site, src, false, (10 | u, 0x405))?;
+            if halves || uint_buffer_load {
+                let component = if uint_buffer_load { 0x105 } else { 0x405 };
+                let h = self.handle(site, src, false, (10 | u, component))?;
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 self.s.op(
@@ -19611,7 +19667,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if halves { x } else { self.as_int(x) };
+            let x = if halves || uint_buffer_load {
+                x
+            } else {
+                self.as_int(x)
+            };
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
@@ -23594,7 +23654,7 @@ mod tests {
             mesh_stride: 0,
         };
         let lowered = super::with_quad_mask(|| {
-            super::lower_with_exits(&parts, false, false, false, false, true, false, None)
+            super::lower_with_exits(&parts, false, false, false, false, true, false, None, None)
         })
         .unwrap();
         assert!(

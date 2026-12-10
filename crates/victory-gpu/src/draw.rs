@@ -1206,13 +1206,14 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// later; its host copy kept the zeros until the next of the usual looks
 /// (up to 400 frames apart), a black surface under the layers drawn over
 /// it. A look reads 48 KiB.
-const BLANK_RECHECK_FRAMES: u64 = 8;
+const BLANK_RECHECK_FRAMES: u64 = 4;
 
-/// How many 2-frame polls a non-dummy placed texture whose committed memory
-/// reads all zeros waits before uploading zeros (~32 frames ≈ 0.9 s at 30–35
-/// fps): covers title CPU decompression / streaming fill latency while letting
-/// genuinely blank masks and emissive maps upload promptly afterwards.
-const BLANK_GRACE_LOOKS: u8 = 16;
+/// How long (wall-clock milliseconds) a non-dummy placed texture whose
+/// committed memory reads all zeros waits before uploading zeros. Wall-clock
+/// time keeps the grace window steady at 50–120+ FPS so throttled DirectStorage
+/// / CPU streaming bursts finish filling before all-zero bytes are uploaded,
+/// while genuinely blank masks and emissive maps still upload afterwards.
+const BLANK_GRACE_MS: u64 = 1800;
 
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
@@ -4225,6 +4226,7 @@ impl State {
                 crate::texture::unstage(resource);
             }
             if failed {
+                host.unmake_if_unready(index, &view);
                 n[8] += 1;
             }
         }
@@ -4778,7 +4780,12 @@ impl State {
                     match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
                         (None, _) if blank || sharp_clamped => {
                             let base = if sharp_clamped { 4 } else { BLANK_RECHECK_FRAMES };
-                            let wait = base << looks.min(3);
+                            let shift = if sharp_clamped {
+                                looks.min(3)
+                            } else {
+                                looks.min(2)
+                            };
+                            let wait = base << shift;
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -4923,6 +4930,18 @@ impl State {
                         }
                         continue;
                     }
+                    if !baking
+                        && !crate::resource::placed_is_small_dummy(&resource)
+                        && crate::texture::is_all_zero_quick(address, check_len)
+                    {
+                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_MS) {
+                            HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                            if let Some(handle) = heap.handle(index) {
+                                host.texture_slot_wait_neutral(index, handle);
+                            }
+                            continue;
+                        }
+                    }
                     partly = Some(mapped);
                     if crate::resource::partly_clamp() {
                         // Clamp SRVs to the first fully mapped mip level so
@@ -4952,7 +4971,7 @@ impl State {
                         && !crate::resource::placed_is_small_dummy(&resource)
                         && crate::texture::is_all_zero_quick(address, len)
                     {
-                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_LOOKS)
+                        if host.texture_slot_defer_blank(index, write, frame, 2, BLANK_GRACE_MS)
                         {
                             HEAP_TEXTURES_BLANK_DEFERRED.fetch_add(1, Ordering::Relaxed);
                             if let Some(handle) = heap.handle(index) {
