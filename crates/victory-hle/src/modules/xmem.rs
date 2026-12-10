@@ -1029,16 +1029,25 @@ impl Drop for Costed {
 /// its core. Called where that thread maps and submits: lifts a thread that is
 /// below normal to above it.
 pub(crate) fn lift_thread() {
+    use std::cell::Cell;
     use windows_sys::Win32::System::Threading::{
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
+    thread_local! {
+        static LIFTED: Cell<bool> = const { Cell::new(false) };
+    }
+    if LIFTED.with(Cell::get) {
+        return;
+    }
     // SAFETY: plain calls on this thread.
     unsafe {
         let thread = GetCurrentThread();
-        if matches!(GetThreadPriority(thread), -2..0) {
+        let prio = GetThreadPriority(thread);
+        if matches!(prio, -2..0) {
             SetThreadPriority(thread, THREAD_PRIORITY_ABOVE_NORMAL);
         }
     }
+    LIFTED.with(|c| c.set(true));
 }
 
 /// The title's reservations of 64 KiB pages for 32-bit graphics memory:
@@ -1073,7 +1082,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         );
         return std::ptr::null_mut();
     }
-    let ops = match &pages {
+    let mut ops = match &pages {
         Some(numbers) => {
             let table = page_table();
             let ops = numbers
@@ -1095,7 +1104,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
         }
         None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
     };
-    if bind::apply(&mut physical, ops) {
+    if bind::apply(&mut physical, &mut ops) {
         address
     } else {
         std::ptr::null_mut()
@@ -1195,7 +1204,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         return Box::new(|| false);
     }
     let mut found = true;
-    let planned: Vec<(usize, Option<Slice>)> = {
+    let mut planned: Vec<(usize, Option<Slice>)> = {
         let physical = physical();
         let mut given: HashMap<usize, Option<Slice>> = HashMap::new();
         pages
@@ -1215,20 +1224,26 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
         let _costed = Costed::begin(None);
         lift_thread();
         let mut ok = found;
+        let cap = GROUP.min(planned.len());
+        let mut ops: Vec<Op> = Vec::with_capacity(cap);
+        let mut touched: std::collections::HashSet<usize> =
+            std::collections::HashSet::with_capacity(cap);
         let mut at = 0;
         while at < planned.len() {
-            let mut physical = physical();
-            let mut ops: Vec<Op> = Vec::new();
-            let mut touched = std::collections::HashSet::new();
-            for (to, slice) in &planned[at..] {
-                if ops.len() == GROUP || !touched.insert(*to) {
+            ops.clear();
+            touched.clear();
+            while at < planned.len() && ops.len() < GROUP {
+                let to = planned[at].0;
+                if !touched.insert(to) {
                     break;
                 }
-                ops.push(Op::new(*to, slice.clone()));
+                let slice = planned[at].1.take();
+                ops.push(Op::new(to, slice));
                 at += 1;
             }
+            let mut physical = physical();
             let _changing = victory_gpu::title_memory_remapping();
-            ok &= bind::apply(&mut physical, ops);
+            ok &= bind::apply(&mut physical, &mut ops);
         }
         ok
     })
