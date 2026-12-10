@@ -794,6 +794,32 @@ impl Work for Job {
         if most < 2 {
             return Err(next);
         }
+        // A single ordered list on either side needs no general Job reconstruction.
+        if let (Job::Run(queue, lists, order), Job::Run(next_queue, more, then)) = (&mut *self, &next)
+            && order.len() == 1 && then.len() == 1
+        {
+            if 2 > most_lists || !crate::host::joinable(
+                std::iter::once(lists[order[0]].host()), &[more[then[0]].host()]
+            ) {
+                return Err(next);
+            }
+            let split = *queue != *next_queue;
+            let Job::Run(next_queue, mut more, mut then) = next else { unreachable!() };
+            let mut joined_lists = std::mem::take(lists);
+            let mut joined_order = std::mem::take(order);
+            joined_order.push(then[0] + joined_lists.len());
+            joined_lists.append(&mut more);
+            let parts = if split {
+                then[0] = 1;
+                then
+            } else {
+                crate::host::note_same_queue_joint_skipped();
+                Vec::new()
+            };
+            STATS[JOINED].fetch_add(1, Relaxed);
+            *self = Job::Joined(next_queue, joined_lists, joined_order, parts, Vec::new(), false, 1);
+            return Ok(true);
+        }
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
             Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
