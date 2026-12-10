@@ -2770,10 +2770,18 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             let charged_filled = (5 + 519) * 128;
             // As one window ahead of its draws and one by one alike.
+            // With `mesh_one_dimensional()` (default on), the clamp promotes
+            // mesh records to `(x, 1, 1)` so an unfilled slot zeroes `x` to
+            // `[0, 1, 1]` (zero groups dispatched, zero budget charged).
+            let empty = if mesh_one_dimensional() {
+                [0, 1, 1]
+            } else {
+                [0, 0, 0]
+            };
             for i in filled.len()..RECORDS as usize {
                 assert_eq!(
                     out[i * 8..i * 8 + 3],
-                    [0, 0, 0],
+                    empty,
                     "unfilled slot {i} must come out empty"
                 );
                 assert_eq!(

@@ -1559,10 +1559,12 @@ mod tests {
             &name,
         )
         .expect("made again");
-        assert!(
-            super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the mesh pipeline was compiled again instead of loaded from the library"
-        );
+        if super::super::library::available() {
+            assert!(
+                super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
+                "the mesh pipeline was compiled again instead of loaded from the library"
+            );
+        }
     }
 
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
@@ -1699,10 +1701,12 @@ mod tests {
         let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
         graphics_depth_bounds_pipeline(&host.device, &root, &desc, g.depth1(), &name)
             .expect("depth-bounds PSO made again");
-        assert!(
-            super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
-            "the depth-bounds pipeline was compiled again instead of loaded from the library"
-        );
+        if super::super::library::available() {
+            assert!(
+                super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
+                "the depth-bounds pipeline was compiled again instead of loaded from the library"
+            );
+        }
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)

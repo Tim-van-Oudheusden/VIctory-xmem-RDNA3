@@ -1227,9 +1227,38 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
     let mut pooled = Vec::new();
     let joints: Vec<Option<ID3D12CommandList>> = cuts
         .iter()
-        .map(|_| joint(host, &mut pooled, JointBefore::ALL).map(Some))
+        .map(|_| {
+            let taken = take_prelude(host).expect("prelude allocated for joint");
+            // SAFETY: a pooled list whose last submission has finished
+            // (`take_prelude`), reset on its own allocator.
+            let reset = unsafe { taken.list.Reset(&taken.allocator.0, None) };
+            assert!(
+                reset.is_ok(),
+                "joint Reset failed: {reset:?} (precise={})",
+                crate::waits::precise()
+            );
+            record_joint(host, &taken.list, JointBefore::ALL);
+            #[cfg(feature = "diagnostics")]
+            unsafe {
+                rtstamps::close(&taken.list);
+            }
+            let close = unsafe { taken.list.Close() };
+            assert!(
+                close.is_ok(),
+                "joint Close failed: {close:?} (precise={}, list7={}, msgs={:?})",
+                crate::waits::precise(),
+                taken.list.cast::<ID3D12GraphicsCommandList7>().is_ok(),
+                host.log_messages()
+            );
+            let out = taken.list.cast().ok();
+            pooled.push(taken);
+            out
+        })
         .collect::<Option<Vec<_>>>()
-        .expect("joints are recorded");
+        .expect("joints are recorded")
+        .into_iter()
+        .map(Some)
+        .collect();
     // SAFETY: a queue and fence of our own; closed lists.
     unsafe {
         let queue: ID3D12CommandQueue = host

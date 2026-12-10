@@ -465,6 +465,13 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Whether the host adapter supports `ID3D12PipelineLibrary` (hardware GPUs:
+/// yes; Microsoft WARP software adapter: typically no).
+#[cfg(test)]
+pub(crate) fn available() -> bool {
+    library().is_some()
+}
+
 fn create_native_library(
     device: &ID3D12Device1,
     bytes: &[u8],
