@@ -1227,138 +1227,9 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
     let mut pooled = Vec::new();
     let joints: Vec<Option<ID3D12CommandList>> = cuts
         .iter()
-        .map(|_| {
-            let taken = take_prelude(host).expect("prelude allocated for joint");
-            // SAFETY: a pooled list whose last submission has finished
-            // (`take_prelude`), reset on its own allocator.
-            let reset = unsafe { taken.list.Reset(&taken.allocator.0, None) };
-            assert!(
-                reset.is_ok(),
-                "joint Reset failed: {reset:?} (precise={})",
-                crate::waits::precise()
-            );
-            record_joint(host, &taken.list, JointBefore::ALL);
-            #[cfg(feature = "diagnostics")]
-            unsafe {
-                rtstamps::close(&taken.list);
-            }
-            let close = unsafe { taken.list.Close() };
-            if close.is_err() {
-                let probe = |label: &str, b: D3D12_GLOBAL_BARRIER| -> String {
-                    let a: ID3D12CommandAllocator = unsafe {
-                        host.device
-                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
-                            .unwrap()
-                    };
-                    let l: ID3D12GraphicsCommandList = unsafe {
-                        host.device
-                            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
-                            .unwrap()
-                    };
-                    let l7: ID3D12GraphicsCommandList7 = l.cast().unwrap();
-                    unsafe { crate::waits::record(&l7, &b) };
-                    let r = unsafe { l.Close() };
-                    format!("{label}={:?}", r.err().map(|e| e.code()))
-                };
-                let full_sb = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
-                    | D3D12_BARRIER_SYNC_DRAW.0
-                    | D3D12_BARRIER_SYNC_COPY.0
-                    | D3D12_BARRIER_SYNC_RESOLVE.0
-                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0;
-                let full_ab = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
-                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
-                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0;
-                let full_sa = D3D12_BARRIER_SYNC_ALL_SHADING.0
-                    | D3D12_BARRIER_SYNC_RENDER_TARGET.0
-                    | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0
-                    | D3D12_BARRIER_SYNC_COPY.0
-                    | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-                    | D3D12_BARRIER_SYNC_RESOLVE.0
-                    | D3D12_BARRIER_SYNC_INDEX_INPUT.0;
-                let full_aa = D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0
-                    | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
-                    | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0
-                    | D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0
-                    | D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0
-                    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0
-                    | D3D12_BARRIER_ACCESS_COPY_DEST.0
-                    | D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0
-                    | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0
-                    | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
-                let mk = |sb, sa, ab, aa| D3D12_GLOBAL_BARRIER {
-                    SyncBefore: D3D12_BARRIER_SYNC(sb),
-                    SyncAfter: D3D12_BARRIER_SYNC(sa),
-                    AccessBefore: D3D12_BARRIER_ACCESS(ab),
-                    AccessAfter: D3D12_BARRIER_ACCESS(aa),
-                };
-                let probes = [
-                    probe("all_common", mk(D3D12_BARRIER_SYNC_ALL.0, D3D12_BARRIER_SYNC_ALL.0, 0, 0)),
-                    probe("before_only", mk(full_sb, D3D12_BARRIER_SYNC_ALL.0, full_ab, 0)),
-                    probe("after_only", mk(D3D12_BARRIER_SYNC_ALL.0, full_sa, 0, full_aa)),
-                    probe(
-                        "no_clear_uav",
-                        mk(
-                            full_sb & !D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
-                            full_sa & !D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0,
-                            full_ab,
-                            full_aa,
-                        ),
-                    ),
-                    probe(
-                        "no_resolve",
-                        mk(
-                            full_sb & !D3D12_BARRIER_SYNC_RESOLVE.0,
-                            full_sa & !D3D12_BARRIER_SYNC_RESOLVE.0,
-                            full_ab & !D3D12_BARRIER_ACCESS_RESOLVE_DEST.0,
-                            full_aa & !(D3D12_BARRIER_ACCESS_RESOLVE_SOURCE.0 | D3D12_BARRIER_ACCESS_RESOLVE_DEST.0),
-                        ),
-                    ),
-                    probe(
-                        "no_rt_ds",
-                        mk(
-                            full_sb & !D3D12_BARRIER_SYNC_DRAW.0,
-                            full_sa & !(D3D12_BARRIER_SYNC_RENDER_TARGET.0 | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0),
-                            full_ab & !(D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0),
-                            full_aa & !(D3D12_BARRIER_ACCESS_RENDER_TARGET.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0 | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0),
-                        ),
-                    ),
-                    probe(
-                        "no_vb_ib",
-                        mk(
-                            full_sb,
-                            full_sa & !D3D12_BARRIER_SYNC_INDEX_INPUT.0,
-                            full_ab,
-                            full_aa & !(D3D12_BARRIER_ACCESS_VERTEX_BUFFER.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0),
-                        ),
-                    ),
-                    probe(
-                        "no_copy",
-                        mk(
-                            full_sb & !D3D12_BARRIER_SYNC_COPY.0,
-                            full_sa & !D3D12_BARRIER_SYNC_COPY.0,
-                            full_ab & !D3D12_BARRIER_ACCESS_COPY_DEST.0,
-                            full_aa & !(D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
-                        ),
-                    ),
-                ];
-                panic!(
-                    "joint Close failed: {close:?} (precise={}, probes={probes:?})",
-                    crate::waits::precise()
-                );
-            }
-            let out = taken.list.cast().ok();
-            pooled.push(taken);
-            out
-        })
+        .map(|_| joint(host, &mut pooled, JointBefore::ALL).map(Some))
         .collect::<Option<Vec<_>>>()
-        .expect("joints are recorded")
-        .into_iter()
-        .map(Some)
-        .collect();
+        .expect("joints are recorded");
     // SAFETY: a queue and fence of our own; closed lists.
     unsafe {
         let queue: ID3D12CommandQueue = host
@@ -2376,6 +2247,43 @@ impl JointBefore {
     }
 }
 
+/// Whether the host runtime accepts `RENDER_TARGET` / `DEPTH_STENCIL_*`
+/// access flags inside a `D3D12_GLOBAL_BARRIER` (vkd3d-proton/RADV: yes,
+/// keeping narrow CB/DB flush scoping; native Windows `D3D12Core.dll`: no,
+/// rejects with `E_INVALIDARG`, requiring `D3D12_BARRIER_ACCESS_COMMON`).
+fn global_rt_ds_access_supported(host: &Host) -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let probe = (|| -> windows::core::Result<()> {
+            // SAFETY: one-shot probe on an isolated direct list, never executed.
+            unsafe {
+                let allocator: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                let list7: ID3D12GraphicsCommandList7 = list.cast()?;
+                let barrier = D3D12_GLOBAL_BARRIER {
+                    SyncBefore: D3D12_BARRIER_SYNC_DRAW,
+                    SyncAfter: D3D12_BARRIER_SYNC_RENDER_TARGET | D3D12_BARRIER_SYNC_DEPTH_STENCIL,
+                    AccessBefore: D3D12_BARRIER_ACCESS_RENDER_TARGET
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                    AccessAfter: D3D12_BARRIER_ACCESS_RENDER_TARGET
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                };
+                crate::waits::record(&list7, &barrier);
+                list.Close()
+            }
+        })();
+        probe.is_ok()
+    })
+}
+
 fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) {
     #[cfg(feature = "diagnostics")]
     let _port = rtstamps::port(|| list, "port: joint");
@@ -2388,6 +2296,7 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         } else {
             HOST_BARRIERS[0].fetch_add(1, Ordering::Relaxed);
         }
+        let rt_ds_global = global_rt_ds_access_supported(host);
         let mut sync_before = D3D12_BARRIER_SYNC_COMPUTE_SHADING.0;
         let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0;
         if crate::hwrt::rt_active() {
@@ -2397,8 +2306,10 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         }
         if jb.before_draws {
             sync_before |= D3D12_BARRIER_SYNC_DRAW.0;
-            access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            if rt_ds_global {
+                access_before |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+            }
         }
         if jb.before_rb_copies {
             sync_before |= D3D12_BARRIER_SYNC_COPY.0
@@ -2429,9 +2340,11 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
             if jb.before_draws || jb.before_rb_copies {
                 sync_after |= D3D12_BARRIER_SYNC_RENDER_TARGET.0
                     | D3D12_BARRIER_SYNC_DEPTH_STENCIL.0;
-                access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
-                    | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+                if rt_ds_global {
+                    access_after |= D3D12_BARRIER_ACCESS_RENDER_TARGET.0
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_READ.0
+                        | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE.0;
+                }
             }
         }
         if jb.after_copies {
@@ -2448,6 +2361,16 @@ fn record_joint(host: &Host, list: &ID3D12GraphicsCommandList, jb: JointBefore) 
         if jb.after_indexed {
             sync_after |= D3D12_BARRIER_SYNC_INDEX_INPUT.0;
             access_after |= D3D12_BARRIER_ACCESS_INDEX_BUFFER.0;
+        }
+        if !rt_ds_global {
+            // Native D3D12 rejects RT/DS access flags in a global barrier;
+            // COMMON (0) flushes/invalidates all accesses for the given sync scopes.
+            if jb.before_draws {
+                access_before = D3D12_BARRIER_ACCESS_COMMON.0;
+            }
+            if jb.after_draws && (jb.before_draws || jb.before_rb_copies) {
+                access_after = D3D12_BARRIER_ACCESS_COMMON.0;
+            }
         }
         // When `before` only ran buffer/non-renderable copies (no draws or
         // renderable copies), emit the `COPY_DEST` flush as a `BUFFER` barrier
