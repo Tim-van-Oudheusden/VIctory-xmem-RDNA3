@@ -1987,6 +1987,28 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
     let _ = (this, heap, kind, index);
 }
 
+#[cfg(all(test,windows))]
+static DR42_QUERY_LEGACY:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+fn query_batch_enabled()->bool {
+    #[cfg(test)]
+    { !DR42_QUERY_LEGACY.load(std::sync::atomic::Ordering::Acquire) }
+    #[cfg(not(test))]
+    { true }
+}
+
+// Validate only the conservative eight-byte query forms. No invalid
+// range or different query kind may enter the adjacent-recording path.
+#[cfg(windows)]
+fn query_range_from(kind:u32,count:u32,(data,size):(*mut u8,u64),offset:u64)->Option<(*mut u8,Written,u32)> {
+    let what=match kind {0=>Written::Value(crate::query::OLD),1=>Written::Value(1),_=>return None};
+    if count==0 {return None;}
+    if offset.checked_add(u64::from(count)*8)?>size {return None;}
+    let dst=unsafe {data.add(offset as usize)};
+    (!dst.is_null()).then_some((dst,what,count))
+}
+
 /// `ResolveQueryData(heap, type, first, count, buffer, offset)`: writes
 /// each query's result into the buffer once the list has run. Occlusion
 /// counts (0) of an occlusion heap come from the host GPU (`crate::query`);
@@ -2038,6 +2060,19 @@ extern "system" fn resolve_queries(
     };
     if end > size {
         return;
+    }
+    // Preserve the guest-visible conservative results and identical
+    // deferred entries; only avoid acquiring the list lock per result.
+    #[cfg(windows)]
+    if count!=0 && matches!(kind,OCCLUSION|BINARY) {
+        if query_batch_enabled() && let Some(list)=host_list(this) {
+            // SAFETY: the complete range was checked above.
+            let dst=unsafe {data.add(offset as usize)};
+            if !dst.is_null() {
+                list.defer_query_values(dst,what,count);
+                return;
+            }
+        }
     }
     for i in 0..u64::from(count) {
         // Wider results are written as 8-byte pieces.
@@ -3190,6 +3225,135 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dr42_query_resolve_batch_exact_and_timing() {
+        let host=crate::host::host().expect("WARP host");
+        let null=std::ptr::null();
+        let mut allocator=null;
+        assert_eq!(create_allocator(null,0,&ALLOCATOR_IIDS[0],&mut allocator),S_OK);
+        let mut list=null;
+        assert_eq!(create_list(null,0,0,allocator,null,&LIST_IIDS[1],&mut list),S_OK);
+        let buffer=crate::resource::test_buffer(4096);
+        let (data,size)=crate::resource::buffer_bytes(buffer).unwrap();
+        assert!(size>=4096);
+        // The guest list is a thin front; its translated back is created by
+        // the normal worker. Use the actual vtable for close/reset as well.
+        assert!(host_list(list).is_none());
+        let resolve=slot::<extern "system" fn(This,This,u32,u32,u32,This,u64)>(list,0xf0);
+        let close_guest=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset_guest=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let run=|legacy:bool,kind:u32,count:u32| {
+            DR42_QUERY_LEGACY.store(legacy,std::sync::atomic::Ordering::Release);
+            unsafe {data.write_bytes(0xa5,4096);}
+            let start=std::time::Instant::now();
+            // Repeated actual guest ABI resolves into the same range.
+            // Overlapping writes and final value must retain order.
+            for _ in 0..64 {
+                resolve(list,null,kind^1,0,count,buffer,8);
+                resolve(list,null,kind,0,count,buffer,8);
+            }
+            assert_eq!(close_guest(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            assert_eq!(translated.len(),1);
+            translated[0].wait();
+            let back=translated[0].back();
+            let host_list=host_list(back).expect("translated guest host list");
+            let recorded=start.elapsed().as_nanos();
+            assert!(unsafe {std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
+            host.execute(&[host_list]);
+            let total=start.elapsed().as_nanos();
+            let expected=if kind==0 {crate::query::OLD}else{1u64};
+            for i in 0..count as usize {
+                assert_eq!(unsafe {data.add(8+i*8).cast::<u64>().read_unaligned()},expected);
+            }
+            assert!(unsafe {std::slice::from_raw_parts(data,8)}.iter().all(|&b|b==0xa5));
+            let end=8+count as usize*8;
+            assert!(unsafe {std::slice::from_raw_parts(data.add(end),4096-end)}.iter().all(|&b|b==0xa5));
+            drop(translated);
+            assert_eq!(reset_guest(list,allocator,null),S_OK);
+            DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
+            (recorded,total)
+        };
+        // Keep the 128-command workload intact; aggregate independent submissions
+        // per timing arm to reduce scheduler/timestamp noise.
+        let block=|legacy:bool,kind:u32,count:u32| {
+            let mut record=0u128;
+            let mut total=0u128;
+            for _ in 0..8 {
+                let (r,t)=run(legacy,kind,count);
+                record+=r; total+=t;
+            }
+            (record,total)
+        };
+        let mut failures=Vec::new();
+        let mut material=false;
+        for kind in [0u32,1] {
+            for count in [1u32,8,64,256] {
+                for legacy in [true,false] {let _=run(legacy,kind,count);}
+                let mut record=Vec::new();
+                let mut total=Vec::new();
+                let mut aa=Vec::new();
+                for pair in 0..32 {
+                    let (a,b)=if pair%2==0 {(block(true,kind,count),block(false,kind,count))}
+                        else {let b=block(false,kind,count);(block(true,kind,count),b)};
+                    record.push((b.0 as f64/a.0 as f64-1.0)*100.0);
+                    total.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                    if pair%4==0 {
+                        let a=block(true,kind,count);
+                        let b=block(true,kind,count);
+                        aa.push((b.1 as f64/a.1 as f64-1.0)*100.0);
+                    }
+                    println!("DR42_QUERY_PAIR kind={kind} count={count} pair={pair} record_ns={}/{} total_ns={}/{} exact",a.0,b.0,a.1,b.1);
+                }
+                record.sort_by(f64::total_cmp);
+                total.sort_by(f64::total_cmp);
+                aa.sort_by(f64::total_cmp);
+                let r=(record[15]+record[16])/2.0;
+                let t=(total[15]+total[16])/2.0;
+                println!("DR42_QUERY_GATE kind={kind} count={count} record_pct={r:+.6} total_pct={t:+.6} aa_pct={:+.6} exact",(aa[3]+aa[4])/2.0);
+                material |= t<=-10.0;
+                if r>0.0||t>0.0 {failures.push((kind,count,r,t));}
+            }
+        }
+        // Exact mixed-range boundary test on the actual thin stream:
+        // non-occlusion, invalid, zero count and overlapping resolves
+        // must not change the order or the originally deferred values.
+        for legacy in [true,false] {
+            DR42_QUERY_LEGACY.store(legacy,std::sync::atomic::Ordering::Release);
+            unsafe {data.write_bytes(0xa5,4096);}
+            for _ in 0..65 {
+                resolve(list,null,0,0,1,buffer,8);
+                resolve(list,null,0,0,2,buffer,u64::MAX-7);
+                resolve(list,null,1,0,2,buffer,8);
+                resolve(list,null,3,0,1,buffer,24);
+                resolve(list,null,0,0,1,buffer,32);
+                resolve(list,null,1,0,0,buffer,112);
+            }
+            assert_eq!(close_guest(list),S_OK);
+            let translated=thin::submitted(&[list]);
+            assert_eq!(translated.len(),1);
+            translated[0].wait();
+            assert!(unsafe {std::slice::from_raw_parts(data,4096)}.iter().all(|&b|b==0xa5));
+            let back=translated[0].back();
+            host.execute(&[host_list(back).expect("translated mixed query list")]);
+            let mut expected=vec![0xa5u8;4096];
+            expected[8..16].copy_from_slice(&1u64.to_le_bytes());
+            expected[16..24].copy_from_slice(&1u64.to_le_bytes());
+            expected[24..112].fill(0);
+            expected[32..40].copy_from_slice(&(crate::query::OLD).to_le_bytes());
+            assert_eq!(unsafe {std::slice::from_raw_parts(data,4096)},expected.as_slice());
+            drop(translated);
+            assert_eq!(reset_guest(list,allocator,null),S_OK);
+        }
+        DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
+        println!("DR45_QUERY_MIXED_BOUNDARIES 2/2 exact");
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for object in [buffer,list,allocator] {assert_eq!(release(object),0);}
+        assert!(failures.is_empty(),"positive medians {failures:?}");
+        assert!(material,"no material end-to-end gain");
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the
