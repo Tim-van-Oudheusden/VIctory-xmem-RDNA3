@@ -522,16 +522,31 @@ pub(crate) fn idle() -> bool {
     DEFERRED.load(Ordering::Relaxed)
 }
 
+/// Maximum sleep duration before [`idle`] could trigger a deferred real
+/// present (`None` when nothing is deferred).
+pub(crate) fn idle_wait() -> Option<std::time::Duration> {
+    if !DEFERRED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (started, finished) = crate::host::submissions();
+    slotting().idle_wait(Instant::now(), finished >= started)
+}
+
 /// Submissions up to `number` landed at `at`; called after `FINISHED` holds it.
 pub(crate) fn landed(number: u64, at: Instant) {
     // Pairs with the fence in `watch`: either we see its WATCH or it sees our FINISHED.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if number < WATCH.load(Ordering::Relaxed) {
-        return;
+    if number >= WATCH.load(Ordering::Relaxed) {
+        let mut slot = slotting();
+        slot.landed(number, at);
+        WATCH.store(slot.watching(), Ordering::Relaxed);
     }
-    let mut slot = slotting();
-    slot.landed(number, at);
-    WATCH.store(slot.watching(), Ordering::Relaxed);
+    if DEFERRED.load(Ordering::Relaxed) {
+        let (started, finished) = crate::host::submissions();
+        if finished >= started {
+            crate::queue::wake_idle();
+        }
+    }
 }
 
 fn watch(slot: &mut slot::Slot, now: Instant) {

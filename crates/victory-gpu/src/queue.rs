@@ -63,6 +63,13 @@ pub(crate) fn line_moved() {
     behind::wake();
 }
 
+/// Wakes the submitting lane even when its queue is empty (e.g. when the GPU
+/// catches up while a direct-framegen real present is deferred).
+#[cfg(windows)]
+pub(crate) fn wake_idle() {
+    behind::wake_idle();
+}
+
 /// This thread does work the line waits for: it does not wait for the line.
 #[cfg(windows)]
 pub(crate) fn no_drain_here() {
