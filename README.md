@@ -143,6 +143,9 @@ left off at the next start. When fewer than 20,000 pipelines are known, the game
 presses Enter by itself, says so in a box at the bottom left, closes, prepares them and opens again. Leave it alone
 until then.
 
+If the game still stutters once pipelines are ready, see [Command-list workers](#command-list-workers) and
+[Direct GPU Descriptors](#try-the-descriptor-compatibility-path). Try one setting at a time.
+
 Saves, caches and logs all stay in the `local/` folder of your checkout.
 
 ### Other ways to install the launcher
@@ -352,6 +355,13 @@ Every other setting is listed under [All settings](#all-settings).
 `F1` in the game opens a menu with these settings: it shows what is in `run.conf`, writes a change there and leaves
 your other lines alone. Most changes apply at the next start, which the menu offers. `F3` hides the performance panel.
 Keyboard, mouse and Sony controllers are covered in [docs/CONTROLS.md](docs/CONTROLS.md).
+
+### Command-list workers
+
+Start with **Default (Auto)** under **Game Settings → Performance & Memory → Command-List Workers**. Once
+pipelines are ready, try a lower count if the game still stutters. For example, try **8** on a 16-thread CPU.
+Restart the game and compare the same scene. Select **Default (Auto)** to restore the automatic count.
+From a terminal, try a single launch with `./run.sh play VICTORY_LIST_JOBS=8`.
 
 ### Frame generation
 
@@ -650,6 +660,7 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_LOW_SHADOWS`, `VICTORY_SHADOW_CASCADES`, `VICTORY_SHADOW_DIST`, `VICTORY_GRASS_SHADOWS`, `VICTORY_SHADOW_EXTRAS`, `VICTORY_LOW_VOLUMETRIC`, `VICTORY_VOLUMETRIC_QUALITY`, `VICTORY_TREE_QUALITY`, `VICTORY_TREE_TESS`, `VICTORY_FOLIAGE_TIER`, `VICTORY_TESS_LOW`, `VICTORY_ITER_TIER`, `VICTORY_WORLD_DIST_SCALE` | The engine's own shadow, volumetric, foliage and world distance settings; values and what each does are in `run.conf.default`. Unset: the title's own |
 | `VICTORY_GLASS_DITHER_OFF=1`, `VICTORY_GLASS_DIRT_OPACITY=0.4`, `VICTORY_KILL_CONTINUE=1` | House window glass: no stripes that blink every other frame, no grey drips, no frosted-glass lines. Each changes the shader cache key. Off by default |
 | `VICTORY_WARM_JOBS=<n>`, `VICTORY_WARM_SYNC=1` | Processes that prepare pipelines (half the processors, at most 16; lower it if preparing stalls); sync each prepared file to the disk as before |
+| `VICTORY_LIST_JOBS=<n>` | Threads that translate command lists during play. Accepts 1–16 and uses at most the available logical CPUs. Automatic uses up to 10 |
 | `VICTORY_KEEP_HOST_BUFFERS=0` | On by default. Keeps host list and prelude command memory instead of recreating allocators every 60 s while VRAM stays within 92% of budget, avoiding AMDGPU GPUVM unmap/TLB flush bursts |
 | `VICTORY_BATCH_FINAL=0`, `VICTORY_RENEW_IN_PASS=0` | Both on by default: keep indirect clamp batches across title barriers that do not finalize indirect arguments, and fold the list's first budget renewal into its single-group clamp pass |
 | `VICTORY_INDIRECT_SPLIT_AFTER_WRITE=0` | On by default. Reclamps indirect draw and mesh arguments after compute writes to avoid reusing stale culling counts. |

@@ -386,8 +386,18 @@ fn back_list(kind: u32) -> This {
     list
 }
 
+fn worker_count(processors: usize, setting: Option<&str>) -> usize {
+    let limit = setting
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| (1..=16).contains(&count))
+        .unwrap_or(THREADS);
+    processors.min(limit)
+}
+
 fn start() {
-    let threads = std::thread::available_parallelism().map_or(THREADS, |n| n.get().min(THREADS));
+    let processors = std::thread::available_parallelism().map_or(THREADS, |n| n.get());
+    let setting = std::env::var("VICTORY_LIST_JOBS").ok();
+    let threads = worker_count(processors, setting.as_deref());
     // Run at normal priority (still below `victory-submit` ABOVE_NORMAL, but above
     // background `dstorage`, `page residency`, and `pipeline` workers) so critical-path
     // list translation is not preempted during heavy world streaming.
@@ -438,6 +448,18 @@ fn start() {
         threads,
         "list calls are written down and translated by threads of ours"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn list_jobs_keep_the_default_and_respect_the_processor_count() {
+    assert_eq!(worker_count(16, None), 10);
+    assert_eq!(worker_count(4, None), 4);
+    assert_eq!(worker_count(16, Some("6")), 6);
+    assert_eq!(worker_count(16, Some("12")), 12);
+    assert_eq!(worker_count(8, Some("12")), 8);
+    assert_eq!(worker_count(16, Some("0")), 10);
+    assert_eq!(worker_count(16, Some("17")), 10);
 }
 
 /// The recordings of submitted lists, in order (one that was not begun is left

@@ -873,6 +873,17 @@ _CURATED: dict[str, SettingMeta] = {
         choice_labels={},
         kind="text",
     ),
+    "VICTORY_LIST_JOBS": SettingMeta(
+        key="VICTORY_LIST_JOBS",
+        title="Command-List Workers",
+        group="Performance & Memory",
+        summary=(
+            "Threads that prepare graphics commands during play. Automatic uses up to 10. "
+            "Once pipelines are ready, try fewer workers if the game still stutters. "
+            "Applies on the next launch."
+        ),
+        default_label="Default (Auto)",
+    ),
     "VICTORY_RECORD_PLACES": SettingMeta(
         key="VICTORY_RECORD_PLACES",
         title="Fast Texture Descriptor Lookup",
