@@ -741,6 +741,21 @@ _CURATED: dict[str, SettingMeta] = {
         rewarms_pipelines=True,
     ),
     # --- Performance & Memory ---
+    "VICTORY_DETILE_AVX2": SettingMeta(
+        key="VICTORY_DETILE_AVX2",
+        title="AVX2 BCn Texture Detiling",
+        group="Performance & Memory",
+        summary=(
+            "Uses the opt-in zero-allocation AVX2 64 KiB BCn texture detiler instead of the legacy detile path. "
+            "Off by default to avoid regressions on high-end HWRT rigs; useful on low-power or CPU-limited systems."
+        ),
+        default_label="Default (Off — Legacy detile)",
+        choice_labels={
+            "0": "Off — Legacy texture detiler (default)",
+            "1": "On — Zero-alloc AVX2 64 KiB BCn detiler",
+        },
+        impacts=("CPU texture streaming",),
+    ),
     "VICTORY_CROSS_QUEUE_JOIN": SettingMeta(
         key="VICTORY_CROSS_QUEUE_JOIN",
         title="Cross-Queue Submission Joining",

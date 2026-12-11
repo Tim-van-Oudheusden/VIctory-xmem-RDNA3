@@ -289,6 +289,11 @@ VICTORY_PAGES_SEEN=0
 # label: Compact texture memory
 VICTORY_POOL_MOVE=1
 
+# Opt-in zero-alloc AVX2 64 KiB BCn texture detiling (default off; preserves the
+# legacy detile path by default; aimed at low-power or CPU-limited systems).
+# label: AVX2 BCn texture detiling
+VICTORY_DETILE_AVX2=
+
 # Share GPU-written mips with compatible placed views.
 # label: Share GPU-written mips
 VICTORY_PLACED_COPIED=

@@ -1772,12 +1772,27 @@ pub(crate) fn card_over_budget_lately() -> bool {
     over
 }
 
-/// Whether shared (NonLocal / GTT) memory usage is at or above 80% of its
-/// reported budget.
-pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+/// Whether shared (NonLocal / GTT) memory usage is at or above the pressure
+/// threshold (`80%` normally; `96%` when unified memory is active on constrained
+/// GTT budgets `<= 10 GiB` — e.g. 16 GiB RAM hosts where UM's pinned pools
+/// permanently occupy ~95% of GTT — while keeping 80% / ~3 GiB headroom on
+/// 32+ GiB hosts for HWRT).
+pub(crate) fn shared_memory_pressed_for(memory: Option<[u64; 4]>, um_active: bool) -> bool {
+    const SMALL_GTT_BUDGET: u64 = 10 << 30;
     memory.is_some_and(|[_, _, shared_budget, shared_used]| {
-        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 80
+        let pct: u128 = if um_active && shared_budget <= SMALL_GTT_BUDGET {
+            96
+        } else {
+            80
+        };
+        shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * pct
     })
+}
+
+/// Whether shared (NonLocal / GTT) memory usage is at or above its pressure
+/// threshold for the current memory mode.
+pub(crate) fn shared_memory_pressed_at(memory: Option<[u64; 4]>) -> bool {
+    shared_memory_pressed_for(memory, crate::um::active())
 }
 
 /// Cached check (100 ms window, matching [`card_over_budget_lately`]) for
@@ -4176,34 +4191,126 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| {
+#[inline]
+fn joinable_precheck(next: &[&HostList]) -> bool {
+    !next.iter().any(|l| {
         l.deferred()
             .copies
             .iter()
             .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
-    }) {
+    })
+}
+
+/// For a single nonempty normalized range, combine the unconditional
+/// Copy/Run rejection with the range-dependent hazard scan.
+#[inline]
+fn joinable_single_range(range: (usize, usize), next: &[&HostList]) -> bool {
+    let written = [range];
+    let mut placed = false;
+    for list in next {
+        let deferred = list.deferred();
+        if let [Step::Fill(_, src, len)] = deferred.copies.as_slice() {
+            let end = *src + *len;
+            if *src < end && *src < range.1 && range.0 < end {
+                return false;
+            }
+            continue;
+        }
+        for step in &deferred.copies {
+            match step {
+                Step::Copy(..) | Step::Run(_) => return false,
+                &Step::Fill(_, src, len) => {
+                    let end = src + len;
+                    if src < end && src < range.1 && range.0 < end {
+                        return false;
+                    }
+                }
+                Step::Texture(upload) => {
+                    let (at, len) = upload.staging.memory();
+                    let end = at + len;
+                    if at < end && at < range.1 && range.0 < end {
+                        return false;
+                    }
+                }
+                Step::Placed(p) => match p.waits(&written) {
+                    place::Waits::No => {}
+                    place::Waits::ForReaders => placed = true,
+                    place::Waits::Yes => return false,
+                },
+                Step::Refresh(..) | Step::Host(..) | Step::BvhLand(..) => {}
+            }
+        }
+    }
+    !placed || !place::read_by(next, &written)
+}
+
+pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    let Some(first) = ahead.next() else {
+        return joinable_precheck(next);
+    };
+    let deferred = first.deferred();
+    if ahead.size_hint() == (0, Some(0)) && deferred.backs.is_empty() {
+        match deferred.writes.as_slice() {
+            [] => {
+                drop(deferred);
+                return joinable_precheck(next);
+            }
+            [(at, _, bytes)] => {
+                let range = (*at, *at + *bytes);
+                drop(deferred);
+                return if range.0 < range.1 {
+                    joinable_single_range(range, next)
+                } else {
+                    joinable_precheck(next)
+                };
+            }
+            [(a, _, a_bytes), (b, _, b_bytes)] => {
+                let first = (*a, *a + *a_bytes);
+                let second = (*b, *b + *b_bytes);
+                drop(deferred);
+                let valid_a = first.0 < first.1;
+                let valid_b = second.0 < second.1;
+                return match (valid_a, valid_b) {
+                    (false, false) => joinable_precheck(next),
+                    (true, false) => joinable_single_range(first, next),
+                    (false, true) => joinable_single_range(second, next),
+                    (true, true) => {
+                        let (lo, hi) = if first.0 <= second.0 {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        if hi.0 <= lo.1 {
+                            joinable_single_range((lo.0, lo.1.max(hi.1)), next)
+                        } else {
+                            joinable_precheck(next)
+                                && blocked_by(&[lo, hi], next, false).is_none()
+                        }
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+        (at, at + rows.saturating_sub(1) * pitch + row)
+    }));
+    drop(deferred);
+    if !joinable_precheck(next) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    for list in ahead {
         let deferred = list.deferred();
-        written.extend(
-            deferred
-                .writes
-                .iter()
-                .map(|&(at, _, bytes)| (at, at + bytes)),
-        );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }),
-        );
+        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    written.retain(|&(from, to)| from < to);
+    join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -12022,6 +12129,39 @@ mod batch {
         assert_eq!(ram_idle_for_pressure(Some(16 * gib), true), 5_000);
         // Very low physical RAM (< 2 GiB) keeps its tighter 2s limit.
         assert_eq!(ram_idle_for_pressure(Some(gib), true), 2_000);
+    }
+
+    #[test]
+    fn shared_memory_pressure_threshold_accounts_for_um_gtt_occupancy() {
+        use super::shared_memory_pressed_for;
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Without UM: 80% threshold (7.8 GiB / 8 GiB is pressed).
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 8 * gib, 6 * gib]), false));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            false
+        ));
+        // With UM active: 96% threshold (~95.3% baseline UM GTT is not pressed, >= 96% is).
+        assert!(!shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_805 * mib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([8 * gib, 6 * gib, 8 * gib, 7_865 * mib]),
+            true
+        ));
+        // With UM active on 32+ GiB hosts (shared budget > 10 GiB): keep 80% guard.
+        assert!(!shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 11 * gib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 12 * gib]),
+            true
+        ));
+        assert!(!shared_memory_pressed_for(None, true));
+        assert!(!shared_memory_pressed_for(Some([8 * gib, 6 * gib, 0, 8 * gib]), true));
     }
 
     #[test]

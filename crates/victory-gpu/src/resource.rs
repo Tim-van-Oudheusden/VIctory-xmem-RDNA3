@@ -3973,11 +3973,15 @@ pub(crate) fn let_go_idle() {
                 .and_then(|p| fate.get(p.block()).copied())
                 .unwrap_or(Fate::Kept)
         };
-        // Evict idle textures from BOTH `Fate::Emptied` and `Fate::WaitedOut`
-        // blocks so draining blocks do not stay pinned by idle textures.
+        // Evict idle textures from `Fate::Emptied` blocks always, and from
+        // `Fate::WaitedOut` blocks only when admission is closed (`!open`),
+        // avoiding premature eviction/re-upload churn on 8 GiB VRAM systems.
         let to_empty: Vec<usize> = idle
             .iter()
-            .filter(|i| fate_of(i) != Fate::Kept)
+            .filter(|i| {
+                let f = fate_of(i);
+                f == Fate::Emptied || (!open && f == Fate::WaitedOut)
+            })
             .map(|i| i.at)
             .collect();
         for chunk in to_empty.chunks(EVICT_CHUNK) {

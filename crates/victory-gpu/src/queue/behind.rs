@@ -115,9 +115,14 @@ pub(super) trait Work: Send {
     }
     /// Right after a submission, before anything else in the line goes.
     fn submitted(_units: usize) {}
-    /// After each look at the line; true asks for another call within a millisecond.
+    /// After each look at the line; true asks for another call before sleeping indefinitely.
     fn idle() -> bool {
         false
+    }
+    /// How long `Lane::serve` may sleep before re-checking [`Work::idle`] when
+    /// the queue is empty and `idle()` returned true. Defaults to 1 ms.
+    fn idle_wait() -> Option<Duration> {
+        Some(Duration::from_millis(1))
     }
 }
 
@@ -266,6 +271,14 @@ impl<W: Work> Lane<W> {
         self.work.notify_one();
     }
 
+    /// Wakes `serve` even when `items` is empty (for `Work::idle` deadline changes).
+    pub(super) fn wake_idle(&self) {
+        let mut state = self.lock();
+        state.asked += 1;
+        drop(state);
+        self.work.notify_one();
+    }
+
     /// Waits until everything in the line that is free to run has been done
     /// (what comes in after this call may not be).
     pub(super) fn drain(&self) {
@@ -309,12 +322,29 @@ impl<W: Work> Lane<W> {
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
         let mut idling = false;
+        let mut idle_wait: Option<Duration> = None;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
-                    if state.items.is_empty() && !idling {
-                        state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                    if state.items.is_empty() {
+                        if !idling {
+                            state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        } else if let Some(wait) = idle_wait {
+                            if wait.is_zero() {
+                                break;
+                            }
+                            let (back, out) = self
+                                .work
+                                .wait_timeout(state, wait)
+                                .unwrap_or_else(|e| e.into_inner());
+                            state = back;
+                            if out.timed_out() {
+                                break;
+                            }
+                        } else {
+                            state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        }
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -336,6 +366,7 @@ impl<W: Work> Lane<W> {
             drop(state);
             self.moved.notify_all();
             idling = W::idle();
+            idle_wait = if idling { W::idle_wait() } else { None };
         }
     }
 
@@ -734,6 +765,14 @@ impl Work for Job {
         crate::framegen::direct() && crate::framegen::idle()
     }
 
+    fn idle_wait() -> Option<Duration> {
+        if crate::framegen::direct() {
+            crate::framegen::idle_wait()
+        } else {
+            None
+        }
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             Ask::Wait(fence, value) => crate::fence::completed(fence.as_this()) >= *value,
@@ -754,6 +793,32 @@ impl Work for Job {
         let (most, most_lists) = crate::host::JOINS;
         if most < 2 {
             return Err(next);
+        }
+        // A single ordered list on either side needs no general Job reconstruction.
+        if let (Job::Run(queue, lists, order), Job::Run(next_queue, more, then)) = (&mut *self, &next)
+            && order.len() == 1 && then.len() == 1
+        {
+            if 2 > most_lists || !crate::host::joinable(
+                std::iter::once(lists[order[0]].host()), &[more[then[0]].host()]
+            ) {
+                return Err(next);
+            }
+            let split = *queue != *next_queue;
+            let Job::Run(next_queue, mut more, mut then) = next else { unreachable!() };
+            let mut joined_lists = std::mem::take(lists);
+            let mut joined_order = std::mem::take(order);
+            joined_order.push(then[0] + joined_lists.len());
+            joined_lists.append(&mut more);
+            let parts = if split {
+                then[0] = 1;
+                then
+            } else {
+                crate::host::note_same_queue_joint_skipped();
+                Vec::new()
+            };
+            STATS[JOINED].fetch_add(1, Relaxed);
+            *self = Job::Joined(next_queue, joined_lists, joined_order, parts, Vec::new(), false, 1);
+            return Ok(true);
         }
         // Nothing but waits and signals that a submission may follow.
         let (count, lists, signals) = match self {
@@ -1090,6 +1155,10 @@ pub(super) fn queued() -> u64 {
 /// Something a queue may stand at moved.
 pub(super) fn wake() {
     LANE.wake();
+}
+
+pub(super) fn wake_idle() {
+    LANE.wake_idle();
 }
 
 /// This thread does work the line waits for.

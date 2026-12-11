@@ -643,6 +643,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_DSTORAGE_ORDER=fair`, `VICTORY_DSTORAGE_WAKE=all` | DirectStorage shares its workers between queues and wakes them all for a read, as before. By default the oldest batch goes first and one worker wakes for each read |
 | `VICTORY_DSTORAGE_LIBDEFLATE=0` | On by default: DirectStorage zlib streams are inflated by libdeflate (C, MIT; Rust bindings libdeflater, Apache-2.0; pinned 1.26.1) in one call instead of by zlib-rs. Set to `0` to revert to zlib-rs |
 | `VICTORY_BCPACK_SCALAR=1` | Force the scalar BCPack decoder instead of the default AVX2/SSE4.1/SSSE3 SIMD path |
+| `VICTORY_DETILE_AVX2=1` | Opt-in zero-alloc AVX2 64 KiB BCn texture detiling (default off; preserves legacy detile path by default; aimed at low-power/CPU-limited systems) |
 | `VICTORY_SKIP_SDK_CHECK=1` | Skip the `clang-cl`/`lld-link` Windows SDK compiler probe in `build.sh`/`setup.sh` (still checks `VC` and `Windows Kits` exist) |
 | `VICTORY_SKIP_LIB32_CHECK=1` | Skip the old-WoW64 32-bit `glibc`/`FreeType` check before creating a fresh Wine prefix in `setup.sh prefix` |
 | `PATCHED_WINESERVER=/path/to/wineserver` | Explicit wineserver override for the selected Wine runtime. Must match the client's protocol version. Do not mix Wine builds in a running prefix; close its other sessions before switching. |
