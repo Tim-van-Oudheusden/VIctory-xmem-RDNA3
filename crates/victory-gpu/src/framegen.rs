@@ -117,19 +117,29 @@ pub(crate) fn same_family(texture_format: DXGI_FORMAT, swap_format: DXGI_FORMAT)
     }
 }
 
-fn is_hdr(format: DXGI_FORMAT) -> bool {
+fn is_hdr_with(format: DXGI_FORMAT, hdr_enabled: bool) -> bool {
     format == DXGI_FORMAT_R16G16B16A16_FLOAT
-        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && crate::host::hdr())
+        || (format == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_enabled)
+}
+
+fn is_hdr(format: DXGI_FORMAT) -> bool {
+    is_hdr_with(format, crate::host::hdr())
+}
+
+fn transfer_and_luminance_with(
+    format: DXGI_FORMAT,
+    hdr_enabled: bool,
+    hdr_nits: f32,
+) -> (u32, [f32; 2]) {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT => (TRANSFER_SCRGB, [0.0, 80.0]),
+        DXGI_FORMAT_R10G10B10A2_UNORM if hdr_enabled => (TRANSFER_PQ, [0.0, hdr_nits]),
+        _ => (TRANSFER_SRGB, [0.0, 0.0]),
+    }
 }
 
 fn transfer_and_luminance(format: DXGI_FORMAT) -> (u32, [f32; 2]) {
-    match format {
-        DXGI_FORMAT_R16G16B16A16_FLOAT => (TRANSFER_SCRGB, [0.0, 80.0]),
-        DXGI_FORMAT_R10G10B10A2_UNORM if crate::host::hdr() => {
-            (TRANSFER_PQ, [0.0, crate::host::hdr_nits()])
-        }
-        _ => (TRANSFER_SRGB, [0.0, 0.0]),
-    }
+    transfer_and_luminance_with(format, crate::host::hdr(), crate::host::hdr_nits())
 }
 const NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 const DEBUG_PACING_LINES: u32 = 1 << 4;
@@ -983,6 +993,58 @@ impl Presentation {
         ARMED.store(false, Ordering::Relaxed);
     }
 
+    /// Updates cached format/resolution state after `ResizeBuffers` on the
+    /// swap chain (`PengVIn #1957`): a format transition (e.g. SDR `RGBA8` to
+    /// HDR10 `R10G10B10A2` or scRGB `RGBA16F`) invalidates the FFX generator
+    /// context so the next `renew()` recreates it with the matching
+    /// `HIGH_DYNAMIC_RANGE` flag and `ffx_surface_format`, and drops stale
+    /// `Direct` / `UiPlane` textures.
+    pub(crate) fn on_format_or_size_changed(
+        &mut self,
+        chain: &IDXGISwapChain3,
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) {
+        self.disable(chain);
+        if self.ui_registered {
+            self.set_ui(None);
+        }
+        let format_changed = self.reset_for_format_or_size(format);
+        tracing::info!(
+            width,
+            height,
+            format = format.0,
+            hdr = is_hdr(format),
+            format_changed,
+            direct = self.direct.is_some(),
+            "FidelityFX frame generation: invalidated state after swap chain resize/format change"
+        );
+    }
+
+    fn reset_for_format_or_size(&mut self, format: DXGI_FORMAT) -> bool {
+        let format_changed = self.format != format;
+        self.ui_texture = None;
+        if let Some(d) = &mut self.direct {
+            d.scene = None;
+            d.generated = None;
+            d.real = None;
+            d.cleared = None;
+            d.pending = None;
+        }
+        if format_changed {
+            self.format = format;
+            self.generator = None;
+            self.key = None;
+            self.retry_after = None;
+            self.next_id = 0;
+            self.continuous = 0;
+            self.logged = false;
+            self.held = None;
+        }
+        format_changed
+    }
+
     /// `rect`: where the frame is in the back buffer (left, top, width,
     /// height); the rest is black bars, which the generator leaves alone.
     fn config(&self, chain: &IDXGISwapChain3, armed: bool, rect: [u32; 4]) -> Configure {
@@ -1025,6 +1087,10 @@ impl Presentation {
         rect: [u32; 4],
         frame: u64,
     ) -> bool {
+        if !supports_format(self.format) {
+            self.disable(chain);
+            return false;
+        }
         let Some(input) = take_inputs().filter(|i| {
             i.frame
                 .render
@@ -1246,6 +1312,8 @@ impl Presentation {
                     provider = context.provider(),
                     ?screen,
                     ?render,
+                    format = self.format.0,
+                    hdr = is_hdr(self.format),
                     "FidelityFX frame generation: generator for the upscaled frames"
                 );
                 self.generator = Some(Box::new(Generator {
@@ -2170,5 +2238,98 @@ mod tests {
         assert_eq!(transfer_and_luminance(DXGI_FORMAT_R16G16B16A16_FLOAT), (TRANSFER_SCRGB, [0.0, 80.0]));
         assert!(same_family(DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R10G10B10A2_UNORM));
         assert!(same_family(DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R16G16B16A16_FLOAT));
+    }
+
+    #[test]
+    fn format_transitions_update_hdr_flags_and_invalidate_generator_state() {
+        unsafe extern "C" fn noop_create(_: *mut *mut c_void, _: *mut Header, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn noop_destroy(_: *mut *mut c_void, _: *const c_void) -> u32 {
+            OK
+        }
+        unsafe extern "C" fn noop_call(_: *mut *mut c_void, _: *mut Header) -> u32 {
+            OK
+        }
+        static SDK: Api = Api {
+            create: noop_create,
+            destroy: noop_destroy,
+            configure: noop_call,
+            query: noop_call,
+            dispatch: noop_call,
+            generator: 0,
+            swapchain: 0,
+        };
+        let mut p = Presentation {
+            api: &SDK,
+            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            proxy: None,
+            direct: Some(Direct {
+                latency: "6".into(),
+                pending: Some((7, false)),
+                scene: None,
+                generated: None,
+                real: None,
+                cleared: Some([0, 0, 2560, 1440]),
+                marks: Vec::new(),
+                us_per_tick: 0.0,
+            }),
+            generator: None,
+            key: Some(([2560, 1440], [1706, 960], 0)),
+            armed: false,
+            next_id: 42,
+            continuous: 10,
+            last_frame: 100,
+            base_presents: 0,
+            logged: true,
+            held: None,
+            ui_registered: false,
+            ui_texture: None,
+            retry_after: Some(Instant::now()),
+        };
+
+        // Size-only change keeps format and generator key (next prepare renews for new display size),
+        // while dropping direct cached surfaces and pending state.
+        assert!(!p.reset_for_format_or_size(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(p.format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert!(!is_hdr(p.format));
+        assert_eq!(ffx_surface_format(p.format), Some(RGBA8_UNORM));
+        assert!(p.key.is_some());
+        assert_eq!(p.direct.as_ref().unwrap().pending, None);
+        assert_eq!(p.direct.as_ref().unwrap().cleared, None);
+
+        // SDR -> R10G10B10A2 transition updates format, FFX surface format, HDR/transfer mapping,
+        // and invalidates generator key/id so renew recreates the FFX context with the new format.
+        assert!(p.reset_for_format_or_size(DXGI_FORMAT_R10G10B10A2_UNORM));
+        assert_eq!(p.format, DXGI_FORMAT_R10G10B10A2_UNORM);
+        assert!(!is_hdr_with(p.format, false));
+        assert!(is_hdr_with(p.format, true));
+        assert_eq!(ffx_surface_format(p.format), Some(R10G10B10A2_UNORM));
+        assert_eq!(
+            transfer_and_luminance_with(p.format, false, 1000.0),
+            (TRANSFER_SRGB, [0.0, 0.0])
+        );
+        assert_eq!(
+            transfer_and_luminance_with(p.format, true, 1000.0),
+            (TRANSFER_PQ, [0.0, 1000.0])
+        );
+        assert!(p.key.is_none());
+        assert!(p.retry_after.is_none());
+        assert_eq!(p.next_id, 0);
+        assert_eq!(p.continuous, 0);
+        assert!(!p.logged);
+
+        // HDR10 -> scRGB float transition updates format and transfer again (always HDR).
+        p.key = Some(([2560, 1440], [1706, 960], HIGH_DYNAMIC_RANGE));
+        assert!(p.reset_for_format_or_size(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert_eq!(p.format, DXGI_FORMAT_R16G16B16A16_FLOAT);
+        assert!(is_hdr_with(p.format, false));
+        assert!(is_hdr_with(p.format, true));
+        assert_eq!(ffx_surface_format(p.format), Some(RGBA16_FLOAT));
+        assert_eq!(
+            transfer_and_luminance_with(p.format, false, 1000.0),
+            (TRANSFER_SCRGB, [0.0, 80.0])
+        );
+        assert!(p.key.is_none());
     }
 }

@@ -9847,6 +9847,21 @@ impl Host {
             settle_now(WHY_SYNC);
             *presenter = None;
         }
+        // AMD's proxy swap chain caches creation-time image format internally:
+        // resizing in-place across SDR <-> HDR10 leaves the proxy reading 10-bit
+        // frames as 8-bit noise (PengVIn #1957). Recreate it cleanly on format change.
+        if presenter
+            .as_ref()
+            .is_some_and(|p| p.framegen.is_some() && p.format != format)
+        {
+            if let Some(p) = presenter.as_mut() {
+                if let Some(fg) = &mut p.framegen {
+                    fg.disable(&p.swap_chain);
+                }
+            }
+            settle_now(WHY_SYNC);
+            *presenter = None;
+        }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
                 Ok(p) => Some(p),
@@ -9928,12 +9943,21 @@ impl Host {
             };
             match resized {
                 Ok(()) => {
-                    if p.format != format {
+                    let old_format = p.format;
+                    if old_format != format {
                         p.composer = None;
+                        p.direct_composer = None;
+                        p.direct_composer_failed = false;
                     }
                     (p.width, p.height, p.format) = (back_width, back_height, format);
                     p.prev_present_flown = 0;
                     set_hdr_space(&p.swap_chain, format);
+                    if let Some(fg) = &mut p.framegen {
+                        fg.on_format_or_size_changed(&p.swap_chain, back_width, back_height, format);
+                    }
+                    if let Some(fg) = &mut p.direct {
+                        fg.on_format_or_size_changed(&p.swap_chain, back_width, back_height, format);
+                    }
                     tracing::info!(
                         width = back_width,
                         height = back_height,
