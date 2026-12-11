@@ -6348,4 +6348,33 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
   1. **DirectStorage buffer cap:** `CAP = 4 MiB` missed GTA VI's `~6.83 MB` average asset chunks (`1,961` allocations = `13.4 GB` / `2,971 ms` in 5.5 min). Raising `CAP` to `16 MiB` collapsed allocations by **`-98.8%`** (`1,961 → 23`, `13.4 GB → 381 MB`, `2,971 → 119 ms`).
   2. **Recording-thread `auto` threshold on 8C/16T:** Defaulting to `8` recording threads on `>= 16` logical CPUs placed recording workers onto `0xFF00` (SMT siblings of all 8 physical cores on the 7800X3D) and added `+0.5 GB` VRAM, consistently degrading `median_ms` (`20.0 → 20.8–20.9 ms`), `0.1%` low (`24.3 → 21.3–21.7`), and `>50 ms` hitches (`1 → 9–11`) across two runs. Raising the `auto` threshold to `>= 20` logical CPUs (`6` on 20–23, `8` on 24+, built-in `5` on `< 20`, with explicit `VICTORY_RECORDING_THREADS=6|7|8` override retained) delivered the cleanest frame pacing recorded so far: **`20.0 ms` median (`50.0 fps`), `24.3 fps` `0.1%` low, only `1` frame `>50 ms` in 5.5 minutes (`-87.5%`), `-30.4%` BCPack worker load, `-7.2%` `preparing_ms`, `-16.1%` `heaps_wait`, and `-0.1 GB` VRAM/RAM** with spotless visuals.
 
+---
+
+## Wave 6: Mouse Camera Polish, Native Ultrawide & Benchmark Route Hardening (`feat/wave6-ux-ultrawide-bench-tooling`)
+
+### What Changed (Conservative Audit & Selection)
+
+1. **Direct 1:1 mouse camera stale-delta cancellation & re-centre hold (`crates/victory-hle/src/mousehook.rs`):**
+   - Added `LastTurn` / `apply_look_delta` running *before* the idle `dx == 0 && dy == 0` early-out so retained `LookInputBlock` deltas (when the title skips clearing between ticks and multiplies `[+0x00, +0x04]` in place by `[+0x20]*[+0x30]`, `[+0x24]*[+0x34]`) are subtracted out cleanly, eliminating phantom camera drift and double-turn frames.
+   - Added a 2-second re-centre hold (`RECENTER_HOLD_US = 2_000_000`) refreshing `[+0x90]` after mouse motion pauses so on-foot running does not immediately snap the camera back.
+2. **Native ultrawide & custom aspect-ratio patching (`crates/victory-loader/src/{ultrawide.rs,resolution.rs,lib.rs}`, `apps/victory/src/run.rs`, `run.sh`, `README.md`, `run.conf.default`):**
+   - Ported all 118 build 1.0.2.1 ultrawide patches (`21:9`, `32:9`, `16:10`, FOV, 66 HUD layout sites, map cursor bounds, dedicated HUD depth buffer, 4K-proportion HUD scaling via `VICTORY_HUD_SCALE`) to Windows/Wine using `VirtualProtect` + `FlushInstructionCache` + near `VirtualAlloc`.
+   - Strictly opt-in via `VICTORY_ULTRAWIDE=1` (allowing custom even `<w>x<h>` in `VICTORY_OUTPUT`), mutually exclusive with `resolution::apply_asked`/`apply_output` and `pool_sizes::apply` (while keeping `apply_even_render_size`), and explicitly unset in standardized `run.sh` benchmark profiles so default 16:9 remains 100% untouched.
+3. **Benchmark route stability & fast-gate (`crates/victory-loader/src/bench_route.rs`):**
+   - Removed `PAUSE_CLOCK` from `fix_time_and_weather()` (known title hang trigger).
+   - Added a `.data` `FRAME_NUMBER` (`0xa94_37ac`) fast-gate in `tick()` so repeated `PLAYER_PED_ID` calls within the same frame short-circuit without invoking two SEH-guarded native queries.
+   - Filtered script-thread election by cached `token_for(VEHICLE_TASK)` eligibility so ineligible script threads are never elected.
+   - Preserved `bench_stats.txt` `low_1pct`/`low_01pct` formulas for continuity with `#1036` historical tracking (`panel.rs` F3 HUD and `tools/analyze.py` already compute true harmonic means of the slowest 1%/0.1% frames).
+4. **Conservatively deferred / skipped:**
+   - Full live Scaleform ABC prompt rewriter (~10k+ LOC), Wayland-specific wheel cursor, and `victory-probe`/`victory-profile` (~18k LOC Linux/ELF/eBPF-specific; `VICTORY_RT_STAMPS=1`, `VICTORY_CARD_SPANS=1`, `VICTORY_TIMELINE`, `tools/analyze.py`, and `MESA_VK_TRACE=rgp` already provide per-dispatch RT GPU profiling).
+
+### Verification & Measured Runs (RX 7900 XT 20 GB / 7800X3D)
+
+- **Unit tests (Wine release, `0` failures):** `victory-loader` **`146 / 146` passed** (including `ultrawide::*` and `bench_route::*` eligibility tests), `victory-hle` **`291 / 291` passed** (including `mousehook::*` stale-delta and re-centre hold tests).
+- **Live 21:9 ultrawide smoke test (`20261211-071151-nort-conf`, `play-wave6-ultrawide-smoke.log`, `VICTORY_ULTRAWIDE=1 VICTORY_OUTPUT=2560x1080 VICTORY_FSR=quality`):** all **`118` patches applied** (`aspect=2.3704, ui=5120x2160, hud_k=2.0`), exited `0`, `0` log errors, screenshot visually confirmed unstretched native 21:9 framing with crisp corner-aligned HUD (`58.7 FPS / 17.0 ms` at `6,119` draws).
+- **6-min BuildWatch 1440p FSR 4 Quality RT `downtown` (`20261211-071338-rt-buildwatch`, `play-wave6-rt-6m.log`, `samples-20261211-071340.csv`, go `2026-12-11T06:14:19`, `BENCH_NO_RESTART=1`):**
+  - Pre-run expectation `[inference]`: parity with Wave 5 (`48.3` raw / `21.15 ms` norm@6.5k) with clean route completion and zero 16:9 side effects.
+  - Result: **`50.4 FPS` raw avg** (`16,640` frames, `6,093` mean draws, **`20.88 ms` norm@6.5k / `47.89 FPS`** — `-0.27 ms` vs Wave 5 / `-0.14 ms` vs Wave 4), **`19.4 ms` median**, **`32.6 / 24.0` 1%/0.1% lows**, `p99 = 30.7 ms`, `>50 / >100 ms = 8 / 0`, `card busy 99.6%` (`sysfs gpu_busy 98.1%`, `2,747 MHz`, `198.0 W`), `15.6 GB` VRAM, `4.5 GB` RAM, `23` `dstorage` staging allocs, `0` HWRT losses, `0` errors, clean lap completion (`lap 1 at 320 s`).
+
+
 
