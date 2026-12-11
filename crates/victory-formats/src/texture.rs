@@ -3109,6 +3109,11 @@ mod tests {
             for &pbx in &[0u32, 1, 7, 31] {
                 for &swizzle in &swizzles {
                     for &(width, height, depth, mips, element_bytes) in &configs {
+                        // Z-order swizzles only apply to non-BC depth/stencil (`block == 1 && element_bytes <= 8`).
+                        if swizzle == Swizzle::SW_64KB_Z_X && element_bytes > 8 {
+                            continue;
+                        }
+                        let block = if swizzle == Swizzle::SW_64KB_Z_X { 1 } else { 4 };
                         let d = Desc {
                             dimension: Dimension::Tex2d,
                             width,
@@ -3116,7 +3121,7 @@ mod tests {
                             depth,
                             mips,
                             element_bytes,
-                            block: 4,
+                            block,
                             samples: 1,
                             swizzle,
                         };
