@@ -82,7 +82,7 @@ project does not help you get one.
 | Graphics card | An AMD card of the RDNA 2, RDNA 3 or RDNA 4 generation (RX 6000, RX 7000 or RX 9000). Measured on an RX 7900 XT with 20 GB (RDNA 3), confirmed on an RX 6900 XT (RDNA 2), and first written for an RX 9070 XT (RDNA 4). On RX 9000 cards set `VICTORY_CROSS_QUEUE_JOIN=0`, as the launcher suggests when it finds one. NVIDIA and Intel cards do not work, because the driver patch is for AMD's RADV driver. |
 | Resizable BAR | On, in the PC's firmware settings (often called "Resizable BAR" or "Above 4G decoding"). Without it the game's memory stays in RAM, which is slower. The launcher's Hardware & Tuning page shows whether it is on. |
 | RAM | 32 GB is what it is tested with. 16 GB is tight: the launcher notices it and suggests settings that use less memory, such as the Series S streaming heap (`VICTORY_TILE_HEAP_MB=3977`). |
-| Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. |
+| Disk | About 20 GB free on top of the game dump: 9 GB for what gets built and 8 GB for prepared pipelines. Each update that changes the pipeline cache key adds another 8 GB folder until you prune the old one. Prefer an NVMe SSD for the game dump: SATA SSD streaming stalls were reported in [#636](https://github.com/lobomfz/VIctory-xmem/issues/636) (the comparison also changed the filesystem/cache state). |
 | Linux | Any recent distribution, with Flatpak for the launcher. Tested on Bazzite 45 with kernel 7.3.5. |
 | Steam with Proton | GE-Proton or Proton Experimental, installed through Steam. The scripts find it by themselves. Tested with GE-Proton11-16. Without Proton the system's Wine is used, which is untested here. |
 | The game | Your own dump, in a folder on your disk. |
@@ -408,6 +408,7 @@ it. If you would rather not post logs in public, send the file in a private mess
 | `the game is built from an older version: ...` | The code is newer than the build, as after `git pull`. Run `./setup.sh victory`, or Rebuild VIctory in the launcher. `RUN_STALE=1` starts the old build anyway |
 | `frame generation is not installed: ...` | `VICTORY_FIDELITYFX_FRAMEGEN=1` is set and its file is not there. Run `./setup.sh fsr4` |
 | The game does not start from Steam or a launcher and nothing shows | These messages also come as a desktop notification. Run `./run.sh play` in a terminal to read them |
+| Menus or benchmarks work, but story loading never finishes in Distrobox | Run `./run.sh play` on the host, not inside the build container. Check that the host audio service (PipeWire/PulseAudio) is available. Missing Wine audio libraries caused this symptom in [#619](https://github.com/lobomfz/VIctory-xmem/issues/619); not every loading hang has that cause. |
 | A build step fails | The last 30 lines of that step's log are printed. The full log is `deps/<name>.log` |
 | The log says the CPU reaches too little of the card's memory | Resizable BAR is off. Turn it on in the firmware settings |
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
@@ -682,6 +683,8 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_LMB_MELEE=1` | Off by default: on foot while unarmed, LMB also presses `X` (melee punch) |
 | `VICTORY_PROMPTS=auto` | On-screen button prompts: `auto` (default: PlayStation for connected DualSense/DualShock or Sony flags, Xbox for XInput/HID gamepads, else PC keyboard keycaps), `xbox` (stock), `keyboard` (PC keycaps), or `playstation` (PS symbols) |
 | `VICTORY_KBM_PC=1` | Static controller-style PC keyboard/mouse layout when paired with `VICTORY_NATIVE_INPUT=0` (setting `VICTORY_KBM_PC=1` alone keeps Native PC mode active); see [docs/CONTROLS.md](docs/CONTROLS.md) |
+| `VICTORY_PAD_FOCUS=0` | On by default (`1`): physical controller input is neutral while the window is unfocused, without disconnecting the controller. Set `0` to accept input while unfocused. |
+| `VICTORY_ONE_PAD=0` | On by default (`1`): merge keyboard and host controllers into one persistent gamepad. Set `0` to expose individual controllers and a stand-in only when none are connected. |
 | `VICTORY_DEBUG_PAD=1` | Diagnostic: logs stand-in pad state changes; see [docs/CONTROLS.md](docs/CONTROLS.md) |
 | `VICTORY_INPUT_TIMING=1` | Diagnostic: logs one bounded 1 s GameInput timing aggregate per second (poll/source/publish/callback/lock/backlog microseconds; no input values logged). Off by default |
 | `VICTORY_DUALSENSE=1` | DualSense on USB: light bar, adaptive triggers and haptics as the PS5 build sends them (`VICTORY_HAPTICS_GAIN_DB`, 8), with its notch on R2 in vehicles, its split of rumble between the motors and vibration per zone (`VICTORY_PAD_EFFECTS_LOG=1` logs each change of a trigger's effect) |
