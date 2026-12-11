@@ -196,6 +196,11 @@ fi
 if [ "${VICTORY_DISABLE_DCC_STORES:-1}" != 0 ] && [ -z "${radv_disable_dcc_stores:-}" ]; then
   export radv_disable_dcc_stores=true
 fi
+# RDNA 4 (GFX12) HiZ workaround mode (PengVIn f0370ca6): partial avoids full
+# HiZ disables on GFX12 while remaining a clean no-op on RDNA 2/3 (GFX10-11.5).
+if [ "${VICTORY_GFX12_HIZ_WA:-1}" != 0 ] && [ -z "${radv_gfx12_hiz_wa:-}" ]; then
+  export radv_gfx12_hiz_wa=partial
+fi
 if [ "$mode" = play ] && [ -n "${VICTORY_BENCH_ROUTE:-}" ]; then
   route=${VICTORY_BENCH_ROUTE}
   route=${route#"${route%%[![:space:]]*}"}
