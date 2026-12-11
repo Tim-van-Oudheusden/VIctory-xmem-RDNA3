@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
-const MAX_SIZE: u64 = 1 << 20;
+// Only the measured allocation size is admitted.
+const REUSE_SIZE: u64 = 256 << 10;
 const CAP: u64 = 64 << 20;
 const IDLE: Duration = Duration::from_secs(10);
 
@@ -38,7 +39,7 @@ fn eligible(size: u64) -> bool {
     if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    size != 0 && size <= MAX_SIZE && size.is_multiple_of(1 << 16)
+    size == REUSE_SIZE
 }
 
 pub(super) fn take(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
