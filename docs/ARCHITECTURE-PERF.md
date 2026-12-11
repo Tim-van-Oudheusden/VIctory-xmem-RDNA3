@@ -6293,3 +6293,59 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
 
 - **What the expectation got wrong:** Expected all-GPU meshlet IB decoding to outperform `DecodedCache` outright; live measurement proved that for recurring skinned meshlets (~88% cache hit rate), keeping compact `R16_UINT` hits in `DecodedCache` avoids 600k+/run GPU dispatches and `+2,596` extra 4 MiB lease allocations. With the hybrid split, `BLAS prep` still drops `-43.4%`, CPU staging drops `-88.1%`, 1%/0.1% lows jump `+1.4/+1.7 FPS`, lowest 1 s jumps `+3.4 FPS`, p99 drops `-1.5 ms`, longest spike drops `-8.9 ms`, `>50 ms` hitches halve (`16 → 8`), HWRT structure memory drops `-92 MB`, and `0` HWRT losses occur across `77.61M` BLAS lookups with a spotless screenshot.
 
+---
+
+## Wave 5: CPU Formats, Audio DSP/APU, DirectStorage, Worker Affinity, HLE Hardening & Recording Threads (`feat/wave5-cpu-formats-hle-threads`)
+
+### What Changed
+
+1. **16-lane AVX2 BCPack decoder (`crates/victory-formats/src/bcpack.rs`, `bcpack/avx2.rs`):**
+   - Replaced the 8-lane memory-backed SIMD scheduler with a 16-lane register-resident AVX2+POPCNT schedule feeding directly into SSE4.1/SSSE3 `x86::blocks`; added 64B-aligned `ModelTable` for scalar; fixed the `over` final-position byte-stealing bug on short streams (with regression test `final_position_finished_lanes_do_not_steal_bytes`).
+   - Release microbenchmark (`bcpack_throughput`, 16,384 blocks on 7800X3D): BC1 `112.5 → 174.1 MB/s` (`+54.8%`), BC3 `119.0 → 201.2 MB/s` (`+69.1%`), BC4 `111.7 → 190.3 MB/s` (`+70.4%`), BC5 `114.6 → 199.5 MB/s` (`+74.1%`), BC6 `78.3 → 133.4 MB/s` (`+70.4%`), BC7 `77.6 → 138.4 MB/s` (`+78.4%`).
+2. **Unified texture layout & XG metadata (`crates/victory-formats/src/texture.rs`, `texture/resource.rs`, `crates/victory-hle/src/modules/xg.rs`, `crates/victory-gpu/src/resource.rs`):**
+   - Consolidated `Resource::pick`/`swizzle`/`planes` and `Texture::of`/`plane`/`report` (including bank rotation) into `victory-formats`, fixed plane-relative `element_offset` in `xg.rs`, and switched `victory-gpu/src/resource.rs` in lockstep.
+3. **Convolution DSP AVX2+FMA & zero-copy Opus APU (`crates/victory-hle/src/modules/{dsp/convolve.rs,dsp.rs,apu.rs}`):**
+   - Upgraded `convolve.rs` to mixed radix-4/radix-2 complex `Fft` + packed half-length `Rfft` (cached via `shared()` for title block sizes) + flat SoA `PartsData` + runtime-dispatched AVX2+FMA butterflies and 2-partition tiled MAC + sparse-partition skipping + Nyquist-bin recovery + null-output delay-line tail updates (`a_block_of_a_long_reverb_costs`: `0.028 ms` per 21.3 ms block for 103-partition reverb, 760× faster than real time). Fixed `XDspConnectWithMaximumStreamLimit` rejecting `max_channels == 0`.
+   - Upgraded `apu.rs` with zero-copy direct aligned Opus decode, exact-sized scratch fallback, monotonic non-reused `CONNECTIONS` handles, and RAII `Vec<u128>`/`Event` inside `Arc<Shared>`.
+4. **DirectStorage per-worker buffer reuse & COM `FileRef` hardening (`crates/victory-hle/src/modules/dstorage.rs`):**
+   - Added thread-local `SOURCE`/`PACKED`/`STAGING` reusable buffers (`CAP = 16 MiB`, matching `WC_BOUNCE`'s `16 MiB` retention cap after initial 4 MiB telemetry caught `1,961` allocations = `13.4 GB` / `2.97 s` averaging `6.83 MB`), COM `FileRef` `AddRef`/`Drop` guards across queued `Read`/`Job`s, and per-stage (`READ`/`ZLIB`/`BCPACK`/`LAND`) + `BatchStats` telemetry.
+5. **HLE concurrency & lifecycle hardening (`crates/victory-hle/src/modules/{xasync,xgamesave,xmem,xuser,xgameui,xstore,xnetworking,speech,xpackage}.rs`):**
+   - Replaced per-delayed-item thread spawns in `xasync` with a single `victory-xtaskqueue-timer` wheel, monotonic non-reused queue handles, `QueueLifecycle`/`block_cookie`/`ACTIVE` pinning, and safe cancellation.
+   - Hardened `xgamesave` blob readability validation, cleanup recovery, hard-link fallback, and widened `VTABLE` (`30 → 41`); widened runtime vtables across `xuser` (`35 → 47`), `xgameui` (`20 → 59`), `xstore` (`77 → 92`), `xnetworking` (`18 → 29`), `speech` (`22 → 30`), and `xpackage` (`40 → 50`).
+   - Added reservation tracking + `VirtualQueryEx` `allocation_len` and `unmap_released` on `VirtualFree(MEM_RELEASE)` in `xmem` (passing real allocation extents to `lazy::eager` and `title_memory_freed` instead of `0`), plus `n == 0` fast-path in `XMemMapPhysicalPagesScatter`.
+6. **Secondary-core background worker pinning (`crates/victory-gpu/src/{lib.rs,cores.rs}` and background worker call sites):**
+   - Added `victory_gpu::cores::pin_background_worker` using `SetThreadAffinityMask` (mapped to `sched_setaffinity` under Wine) to pin I/O, decompression, audio decode, cache persistence, and telemetry threads off primary V-Cache / P-cores on heterogeneous CPUs (`VICTORY_CORES=free` disables; no-op on uniform single-CCD CPUs like 7800X3D), and closed the `OpenThread` handle leak in `keep_on_fast_cores`.
+7. **Parallel command recording threads (`crates/victory-loader/src/{after,detour,x86_decode,replay,relocate,recording_threads,recording_threads_table,windows}.rs`, `crates/victory-hle/src/modules/placement.rs`):**
+   - Added `VICTORY_RECORDING_THREADS=auto|5|6|7|8` (with `VICTORY_RECORDING_ASYNC_COMPUTE=1` default) for retail 1.0.2.1 and updated `placement::SetThreadGroupAffinity` to drop out-of-range group-0 masks on uniform hosts.
+   - Tuned `default_threads_for_cpus` (`auto`) conservatively (`8` on `>= 24` logical CPUs, `6` on `20–23`, built-in `5` on `< 20`) based on the 8C/16T A/B below.
+
+### Offline & Wine Verification (`0` failures across all suites)
+
+- `victory-formats` (Linux release): **`86 / 86` passed (`0` failed)**.
+- `victory-loader` (Wine release): **`142 / 142` passed (`0` failed)** (including `after::*`, `x86_decode::*`, `relocate::*`, `recording_threads::*`).
+- `victory-hle` (Wine release): **`289 / 289` passed (`0` failed)** (including `xasync::*`, `xgamesave::*`, `xmem::*`, `dstorage::*`, `dsp::*`, `apu::*`, `xg::*`, `placement::*`).
+- `victory-gpu` (Wine release): **`636 / 636` passed (`0` failed)** (including `cores::*`).
+
+### Measured Runs (RX 7900 XT 20 GB / Ryzen 7 7800X3D 8C/16T, 2560×1440 FSR 4 Quality, BuildWatch 6-min RT `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** AVX2 BCPack, DirectStorage buffer reuse, AVX2+FMA DSP/Opus, and 8 recording threads should cut CPU `preparing_ms` and background streaming overhead, improving 1%/0.1% lows and `>50 ms` hitches while keeping GPU-bound average FPS flat-to-slightly-up and `0` HWRT losses.
+
+| Metric | Wave 4 hybrid (`20261211-054045`, `t=5`) | Wave 5 4M cap (`20261211-062914`, `t=8`) | Wave 5 16M cap (`20261211-063939`, `t=8`) | **Wave 5 16M cap (`20261211-064729`, `t=5` default)** | Wave 5 default vs Wave 4 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Raw avg FPS / **median ms** | 48.9 / 20.5 ms | 48.3 / 20.8 ms | 47.4 / 20.9 ms | **48.3 / 20.0 ms** | -0.6 raw / **-0.5 ms median** |
+| Draws-norm @ 6.5k (71w) | 21.02 ms (`47.58 fps`) | 21.25 ms (`47.07 fps`) | 21.34 ms (`46.86 fps`) | **21.15 ms (`47.28 fps`)** | +0.13 ms (within ±0.3 fps run noise) |
+| **1% / 0.1% low FPS** | 32.3 / 22.9 | 31.2 / 21.3 | 31.1 / 21.7 | **31.5 / 24.3** | -0.8 / **+1.4 FPS (all-time best 0.1%)** |
+| **Frames `>50 ms` / `>100 ms`** | `8 / 0` | `9 / 0` | `11 / 1` | **`1 / 0`** | **`-87.5%` hitches (`8 → 1`)** |
+| **`preparing_ms` / `heaps_wait`** | `4.18` / `2.17 ms` | `3.89` / `1.93 ms` | `4.09` / `2.02 ms` | **`3.88` / `1.82 ms`** | **`-7.2%` / `-16.1%`** |
+| `picked_textures` pass ms | `7.41 ms` | `7.63 ms` | `7.77 ms` | `7.50 ms` | +0.09 ms |
+| **`dstorage` `bcpack_workers`** | `0.138` | `0.099` | `0.099` | **`0.096`** | **`-30.4%` CPU decode load** |
+| **`dstorage` staging allocs (MB / ms)** | uncounted (`vec!` per req) | `1,961` (`13.4 GB`, `2,971 ms`) | `24` (`407 MB`, `113 ms`) | **`23` (`381 MB`, `119 ms`)** | **`-98.8%` allocs vs 4M cap** |
+| `BLAS prep` / `TLAS prep` | `6,364` / `6,799 ms` | `6,016` / `6,309 ms` | `6,422` / `6,442 ms` | **`6,188` / `6,655 ms`** | **`-2.8%` / `-2.1%`** |
+| Peak VRAM / Process RAM | `15.7` / `4.6 GB` | `15.6` / `4.6 GB` | `16.1` / `4.7 GB` | **`15.6` / `4.5 GB`** | **`-0.1 GB` / `-0.1 GB`** |
+| HWRT losses / Log errors | `0` / `0` | `0` / `0` | `0` / `0` | **`0` / `0`** | Clean |
+
+- **What the expectation got wrong (two empirical catches fixed before merge):**
+  1. **DirectStorage buffer cap:** `CAP = 4 MiB` missed GTA VI's `~6.83 MB` average asset chunks (`1,961` allocations = `13.4 GB` / `2,971 ms` in 5.5 min). Raising `CAP` to `16 MiB` collapsed allocations by **`-98.8%`** (`1,961 → 23`, `13.4 GB → 381 MB`, `2,971 → 119 ms`).
+  2. **Recording-thread `auto` threshold on 8C/16T:** Defaulting to `8` recording threads on `>= 16` logical CPUs placed recording workers onto `0xFF00` (SMT siblings of all 8 physical cores on the 7800X3D) and added `+0.5 GB` VRAM, consistently degrading `median_ms` (`20.0 → 20.8–20.9 ms`), `0.1%` low (`24.3 → 21.3–21.7`), and `>50 ms` hitches (`1 → 9–11`) across two runs. Raising the `auto` threshold to `>= 20` logical CPUs (`6` on 20–23, `8` on 24+, built-in `5` on `< 20`, with explicit `VICTORY_RECORDING_THREADS=6|7|8` override retained) delivered the cleanest frame pacing recorded so far: **`20.0 ms` median (`50.0 fps`), `24.3 fps` `0.1%` low, only `1` frame `>50 ms` in 5.5 minutes (`-87.5%`), `-30.4%` BCPack worker load, `-7.2%` `preparing_ms`, `-16.1%` `heaps_wait`, and `-0.1 GB` VRAM/RAM** with spotless visuals.
+
+

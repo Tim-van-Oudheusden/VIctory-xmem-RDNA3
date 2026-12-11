@@ -84,8 +84,8 @@ pub fn load(prepared: &PreparedImage, dir: &Path) -> Result<LoadedImage> {
         // SAFETY: just mapped, and no title code has run.
         unsafe { crate::tls::redirect(loaded.base(), &loaded.info) }?;
         // Raise the recording thread count when active (`VICTORY_RECORDING_THREADS=5..=8`
-        // or `auto`; unset/`auto` scales by host logical CPUs: 6 on 12–15, 8 on 16+,
-        // built-in 5 on <12; `5` disables), before any other title-code patch/detour
+        // or `auto`; unset/`auto` scales by host logical CPUs: 6 on 20–23, 8 on 24+,
+        // built-in 5 on <20; `5` disables), before any other title-code patch/detour
         // is placed.
         let hash = prepared.original_hash.to_hex();
         // SAFETY: just mapped, TLS index recorded above, and no title code or

@@ -2,10 +2,11 @@
 //! built-in five (`VICTORY_RECORDING_THREADS=5..=8` or `auto`) with async
 //! compute kept enabled.
 //!
-//! By default (when unset or `auto`), the count scales cleanly to the host's
-//! logical CPU count (`6` on 12–15 logical CPUs, `8` on 16+ logical CPUs;
-//! built-in `5` on fewer than 12). Setting `VICTORY_RECORDING_THREADS=5` leaves
-//! the title completely untouched for A/B comparison.
+//! By default (when unset or `auto`), the count scales conservatively to the
+//! host's logical CPU count (`6` on 20–23 logical CPUs, `8` on 24+ logical
+//! CPUs; built-in `5` on fewer than 20 so 6C/12T and 8C/16T hosts do not
+//! saturate every physical core's SMT sibling or spend extra VRAM). Setting
+//! `VICTORY_RECORDING_THREADS=5|6|7|8` selects an explicit count directly.
 //!
 //! When raised to `6`, `7`, or `8` on the known 1.0.2.1 build, the loader:
 //! 1. Relocates the 52 per-thread static tables, the 12 unified context-ID
@@ -878,12 +879,18 @@ pub(crate) fn release_async_slot_to(mask: &std::sync::atomic::AtomicU16, slot: u
     }
 }
 
-/// Default recording thread count scaled cleanly to host logical CPUs when
-/// `VICTORY_RECORDING_THREADS` is unset or `auto`.
+/// Default recording thread count scaled conservatively to host logical CPUs
+/// when `VICTORY_RECORDING_THREADS` is unset or `auto`.
+///
+/// Only raises above built-in 5 on 20+ logical CPU hosts (10C/20T+ → 6,
+/// 12C/24T+ → 8): measured 6-min RT `downtown` runs on 8C/16T (7800X3D) showed
+/// 8 recording threads on `0xFF00` saturating every physical core's SMT
+/// sibling and adding +0.5 GB VRAM (`over_50ms` 1 → 9–11, `0.1%` low 24.3 →
+/// 21.3–21.7, `median_ms` 20.0 → 20.8–20.9 ms).
 pub fn default_threads_for_cpus(logical_cpus: usize, most: usize) -> Option<usize> {
-    let target = if logical_cpus >= 16 {
+    let target = if logical_cpus >= 24 {
         8
-    } else if logical_cpus >= 12 {
+    } else if logical_cpus >= 20 {
         6
     } else {
         return None;
@@ -2451,16 +2458,19 @@ mod tests {
     fn switches_scale_with_cpus_and_preserve_async_compute() {
         assert_eq!(default_threads_for_cpus(4, 8), None);
         assert_eq!(default_threads_for_cpus(8, 8), None);
-        assert_eq!(default_threads_for_cpus(12, 8), Some(6));
-        assert_eq!(default_threads_for_cpus(16, 8), Some(8));
+        assert_eq!(default_threads_for_cpus(12, 8), None);
+        assert_eq!(default_threads_for_cpus(16, 8), None);
+        assert_eq!(default_threads_for_cpus(20, 8), Some(6));
+        assert_eq!(default_threads_for_cpus(24, 8), Some(8));
         assert_eq!(default_threads_for_cpus(32, 8), Some(8));
         assert_eq!(default_threads_for_cpus(32, 7), Some(7));
 
         assert_eq!(parse_threads_for_cpus(None, 8, 8), None);
-        assert_eq!(parse_threads_for_cpus(None, 8, 12), Some(6));
+        assert_eq!(parse_threads_for_cpus(None, 8, 16), None);
+        assert_eq!(parse_threads_for_cpus(None, 8, 20), Some(6));
         assert_eq!(parse_threads_for_cpus(None, 8, 32), Some(8));
         assert_eq!(parse_threads_for_cpus(Some(""), 8, 32), Some(8));
-        assert_eq!(parse_threads_for_cpus(Some("auto"), 8, 16), Some(8));
+        assert_eq!(parse_threads_for_cpus(Some("auto"), 8, 24), Some(8));
         assert_eq!(parse_threads_for_cpus(Some("5"), 8, 32), None);
         assert_eq!(parse_threads_for_cpus(Some("6"), 8, 8), Some(6));
         assert_eq!(parse_threads_for_cpus(Some(" 7 "), 8, 8), Some(7));

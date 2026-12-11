@@ -334,7 +334,7 @@ VICTORY_CROSS_QUEUE_JOIN=1
 VICTORY_CORES=fast
 
 # Parallel title command-recording worker threads on build 1.0.2.1: auto picks
-# 8 on >=16 logical CPUs, 6 on 12-15, and built-in 5 below 12; 5 leaves the
+# 8 on >=24 logical CPUs, 6 on 20-23, and built-in 5 below 20; 5 leaves the
 # title untouched.
 # choices: auto|5|6|7|8
 # label: Recording threads
