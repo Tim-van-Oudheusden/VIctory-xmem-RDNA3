@@ -169,8 +169,8 @@ class SettingsPage(Gtk.Box):
 
         self._render_scale_banner = Adw.Banner(
             title=(
-                "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's "
-                "2,199 MiB render-target heap — startup will use default 2/3 (2560×1440 internal)."
+                "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                "and transient page budgets (recommended: 16 GiB+ VRAM)."
             ),
             button_label="Reset Render Scale",
             revealed=False,
@@ -351,13 +351,13 @@ class SettingsPage(Gtk.Box):
             fsr_on = (fsr_val or "").strip().lower() not in ("", "0", "off", "false", "none")
             if fsr_on:
                 self._render_scale_banner.set_title(
-                    "Built-in Render Scale above 0.67 has no effect while FSR 4 is active, and exceeds "
-                    "the 4K (3840×2160) render-target heap if FSR 4 DLLs are missing — reset to Default (2/3)."
+                    "Built-in Render Scale has no effect while FSR 4 is active; if FSR 4 DLLs are "
+                    "missing, scales above 0.67 at 4K auto-expand Pool 2 (16 GiB+ VRAM recommended)."
                 )
             else:
                 self._render_scale_banner.set_title(
-                    "Built-in Render Scale above 0.67 at 4K (3840×2160) exceeds the game's 2,199 MiB "
-                    "render-target heap — startup will fall back to default 2/3 (2560×1440 internal)."
+                    "Built-in Render Scale above 0.67 at 4K (3840×2160) automatically expands Pool 2 "
+                    "and transient page budgets — 16 GiB+ VRAM is recommended for native 4K."
                 )
         self._render_scale_banner.set_revealed(need_scale_hint)
         self._hdr_banner.set_revealed(hdr_val == "1")

@@ -43,56 +43,35 @@ fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
-/// The largest built-in render scale that fits in Series X's fixed 2,199 MiB
-/// write-combined GPU heap (image `+0x61862b8`, allocator `0x1471c2808`) at
-/// `3840x2160` output. Stock Series X uses `2/3` (`2560x1440` internal);
-/// `0.67` (`2572x1447`) boots, while `0.75`, `0.85`, and `1.0` overflow the
-/// heap and hit the title's allocator OOM `int3` at `+0x2219650` during init
-/// (#1017).
+/// Computes the internal render dimensions the title will create targets at,
+/// used to expand Series X Pool 2 and transient page budgets automatically
+/// whenever internal resolution exceeds `2560x1440` (`#1017`).
 #[cfg(any(windows, test))]
-const SERIES_X_4K_MAX_RENDER_SCALE: f32 = 0.67;
-
-/// Returns `Some(scale)` when `VICTORY_RENDER_SCALE` would make the Series X
-/// built-in upscaler exceed the title's 2,199 MiB GPU render-target heap
-/// (`3840x2160` output with scale > `0.67`), so startup can clear it back to
-/// stock `2/3` (`2560x1440` internal) instead of crashing at `+0x2219650`
-/// (#1017).
-#[cfg(any(windows, test))]
-fn ignore_4k_render_scale(
+fn configured_render_size(
     console: Console,
-    fsr_active: bool,
-    output: Option<&str>,
-    asked_scale: Option<&str>,
-) -> Option<f32> {
-    if !matches!(console, Console::SeriesX) || fsr_active {
-        return None;
-    }
-    let scale = asked_scale
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f32>().ok())
-        .filter(|s| (0.5..=1.0).contains(s))?;
-    if scale <= SERIES_X_4K_MAX_RENDER_SCALE {
-        return None;
-    }
-    // Match `victory_loader::resolution::asked_output`: unset defaults to
-    // 2560x1440, while `native` or any unrecognized value leaves the title's
-    // stock 3840x2160 output.
-    let (w, h) = match output.map(str::trim) {
-        None => (2560, 1440),
-        Some(spec) if spec.eq_ignore_ascii_case("native") => (3840, 2160),
-        Some(spec) => spec
-            .split_once(['x', 'X'])
-            .and_then(|(w, h)| Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?)))
-            .filter(|size| {
-                matches!(
-                    size,
-                    (1280, 720) | (1664, 936) | (1920, 1080) | (2560, 1440) | (3840, 2160)
-                )
-            })
-            .unwrap_or((3840, 2160)),
+    fsr_scale: Option<f32>,
+    output: Option<(u32, u32)>,
+    upscaler: Option<u32>,
+    render_scale: Option<f32>,
+    ffx_scale: Option<f32>,
+) -> (u32, u32) {
+    let default_output = match console {
+        Console::SeriesX => (3840, 2160),
+        Console::SeriesS => SERIES_S_LARGEST_OUTPUT,
     };
-    (w > 2560 || h > 1440).then_some(scale)
+    let output = output.unwrap_or(default_output);
+    let scale = if let Some(scale) = fsr_scale {
+        scale
+    } else if upscaler == Some(7) {
+        let default_ffx = match console {
+            Console::SeriesX => 1.0,
+            Console::SeriesS => 2.0 / 3.0,
+        };
+        ffx_scale.unwrap_or(default_ffx)
+    } else {
+        render_scale.unwrap_or(2.0 / 3.0)
+    };
+    victory_loader::pool_sizes::render_size(output, scale)
 }
 
 /// For the Series S profile: the output size to set when none was asked
@@ -210,24 +189,6 @@ pub fn run(
         );
         // SAFETY: the title has not started.
         unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
-    }
-    // Guard Series X 4K against built-in render scales above 0.67 (including
-    // when FSR fell back above for missing deps/fsr4/ DLLs): larger-than-1440p
-    // internal targets overflow the title's 2,199 MiB GPU heap (#1017).
-    if let Some(scale) = ignore_4k_render_scale(
-        console,
-        fsr.is_some(),
-        std::env::var("VICTORY_OUTPUT").ok().as_deref(),
-        std::env::var("VICTORY_RENDER_SCALE").ok().as_deref(),
-    ) {
-        let why = format!(
-            "scale {scale} at 3840x2160 exceeds the title's 2199 MiB render-target heap \
-             (max {SERIES_X_4K_MAX_RENDER_SCALE} at 4K; using default 2/3 = 2560x1440 internal)"
-        );
-        tracing::warn!(scale, "VICTORY_RENDER_SCALE ignored: {why}");
-        victory_core::menu::needs_attention("VICTORY_RENDER_SCALE", &why);
-        // SAFETY: nothing else is running yet; the title has not started.
-        unsafe { std::env::remove_var("VICTORY_RENDER_SCALE") };
     }
     // With FSR the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
@@ -1077,53 +1038,48 @@ pub fn run(_: &Path, _: Unimplemented, _: bool, _: bool, _: Console) -> Result<(
 
 #[cfg(test)]
 mod series_s_output_tests {
-    use super::{ignore_4k_render_scale, ignore_ffx_scale, series_s_output, Console};
+    use super::{configured_render_size, ignore_ffx_scale, series_s_output, Console};
 
     #[test]
-    fn series_x_4k_guards_render_scale_above_067_without_fsr() {
-        for output in [Some("3840x2160"), Some("3840X2160"), Some("native"), Some(""), Some("bad")] {
-            for scale in ["0.75", "0.85", "1.0", " 1.0 "] {
-                assert!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)).is_some(),
-                    "expected guard for output={output:?} scale={scale}"
-                );
-                // Active FSR ignores VICTORY_RENDER_SCALE; do not emit a false warning.
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, true, output, Some(scale)),
-                    None,
-                    "expected no guard when FSR active for output={output:?} scale={scale}"
-                );
-            }
-            for safe in [None, Some(""), Some(" "), Some("0.5"), Some("0.6666667"), Some("0.67"), Some("0.4"), Some("1.5"), Some("bad")] {
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, safe),
-                    None,
-                    "expected safe/ignored scale for output={output:?} scale={safe:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn series_x_1440p_and_below_keep_native_render_scale() {
-        for output in [
-            None,
-            Some("2560x1440"),
-            Some("1920x1080"),
-            Some("1664x936"),
-            Some("1280x720"),
-        ] {
-            for scale in ["0.5", "0.67", "0.75", "0.85", "1.0"] {
-                assert_eq!(
-                    ignore_4k_render_scale(Console::SeriesX, false, output, Some(scale)),
-                    None,
-                    "expected allowed scale for output={output:?} scale={scale}"
-                );
-            }
-        }
+    fn configured_render_size_matches_active_upscaler_and_rounds_even() {
+        // Default Series X 4K uses 2/3 -> 2560x1440 (no Pool 2 expansion).
         assert_eq!(
-            ignore_4k_render_scale(Console::SeriesS, false, Some("3840x2160"), Some("1.0")),
-            None
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, None, None),
+            (2560, 1440)
+        );
+        // Native 4K with VICTORY_RENDER_SCALE=1.0 -> 3840x2160 (triggers Pool 2 + transient).
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, None, None, Some(1.0), None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, Some(0.85), None),
+            (3264, 1836)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), None, Some(0.67), None),
+            (2572, 1446)
+        );
+        // Active FSR overrides VICTORY_RENDER_SCALE (e.g. Balanced at 1440p -> 1504x846 even).
+        assert_eq!(
+            configured_render_size(
+                Console::SeriesX,
+                Some(1.0 / 1.7),
+                Some((2560, 1440)),
+                None,
+                Some(1.0),
+                None,
+            ),
+            (1504, 846)
+        );
+        // Upscaler 7 (FidelityFX) defaults to 1.0 on Series X and 2/3 on Series S.
+        assert_eq!(
+            configured_render_size(Console::SeriesX, None, Some((3840, 2160)), Some(7), None, None),
+            (3840, 2160)
+        );
+        assert_eq!(
+            configured_render_size(Console::SeriesS, None, None, Some(7), None, None),
+            (1280, 720)
         );
     }
 

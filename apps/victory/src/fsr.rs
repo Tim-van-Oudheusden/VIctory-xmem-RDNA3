@@ -63,9 +63,10 @@ impl FsrPreset {
     }
 
     /// The size FidelityFX renders at for `output`: the output times the
-    /// preset's scale, as the title's render size method computes it.
+    /// preset's scale, rounded down to even (matching
+    /// `victory_loader::resolution::apply_even_render_size`).
     pub(super) fn render_size(self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|size| (size as f32 * self.render_scale()) as u32)
+        output.map(|size| ((size as f32 * self.render_scale()) as u32) & !1)
     }
 }
 
@@ -169,7 +170,7 @@ mod tests {
     fn presets_render_at_their_share_of_the_output() {
         for (preset, at_4k, at_1440p) in [
             (FsrPreset::Quality, [2560, 1440], [1706, 960]),
-            (FsrPreset::Balanced, [2258, 1270], [1505, 847]),
+            (FsrPreset::Balanced, [2258, 1270], [1504, 846]),
             (FsrPreset::Performance, [1920, 1080], [1280, 720]),
         ] {
             assert_eq!(preset.render_size([3840, 2160]), at_4k);
@@ -208,7 +209,7 @@ mod tests {
             let scale = f32::from_le_bytes(*field::<4>(&mut image, reference).unwrap());
             for output in [[3840, 2160], [2560, 1440]] {
                 assert_eq!(
-                    output.map(|w| (w as f32 * scale) as u32),
+                    output.map(|w| ((w as f32 * scale) as u32) & !1),
                     preset.render_size(output)
                 );
             }

@@ -39,7 +39,9 @@ pub mod weather;
 pub mod haptics;
 pub mod keyboard_events;
 pub mod memory_budget;
+pub(crate) mod near;
 pub mod pad_effects;
+pub mod pool_sizes;
 pub mod prepare;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;

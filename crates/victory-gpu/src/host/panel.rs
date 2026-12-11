@@ -845,9 +845,10 @@ struct Upscaler {
 }
 
 impl Upscaler {
-    /// The title's render size for `output`, as it computes it (truncated).
+    /// The title's render size for `output`, rounded down to even (matching
+    /// `victory_loader::resolution::apply_even_render_size`).
     fn render_size(&self, output: [u32; 2]) -> [u32; 2] {
-        output.map(|v| (v as f32 * self.scale) as u32)
+        output.map(|v| ((v as f32 * self.scale) as u32) & !1)
     }
 }
 
