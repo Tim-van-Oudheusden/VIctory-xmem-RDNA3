@@ -962,6 +962,7 @@ impl Counters {
 
 struct Snapshot {
     fps: f64,
+    fg_fps: Option<f64>,
     ms: f64,
     low_1pct_fps: f64,
     low_01pct_fps: f64,
@@ -1506,7 +1507,15 @@ impl GdiSurface {
             );
             self.fill_rect(195, 8, 196, 18, COL_RULE);
             if fg_tag != "FG:OFF" {
-                self.text_right(self.font_bold, self.wide - 10, 9, 66, fg_tag, fg_col(fg_tag));
+                let fg_text;
+                let label = match s.fg_fps {
+                    Some(disp) => {
+                        fg_text = format!("FG {disp:.1}");
+                        fg_text.as_str()
+                    }
+                    None => fg_tag,
+                };
+                self.text_right(self.font_bold, self.wide - 10, 9, 66, label, fg_col(fg_tag));
             } else {
                 self.text(self.font_reg, 202, 9, 26, "0.1%", COL_DIM);
                 self.text(
@@ -1558,9 +1567,9 @@ impl GdiSurface {
             &format!("{:.1}", s.fps),
             COL_WHITE,
         );
-        self.text(self.font_reg, x0 + 8 + u_fps + 2, 12, 24, "FPS", COL_DIM);
+        let u_lbl = self.text(self.font_reg, x0 + 8 + u_fps + 2, 12, 24, "FPS", COL_DIM);
 
-        self.text_right(
+        let ms_w = self.text_right(
             self.font_head,
             right_lim,
             6,
@@ -1568,6 +1577,28 @@ impl GdiSurface {
             &format!("{:.1} ms", s.ms),
             ms_col(s.ms),
         );
+        if let Some(disp) = s.fg_fps {
+            let fg_x = x0 + 8 + u_fps + 2 + u_lbl + 4;
+            let avail = right_lim - ms_w - 6 - fg_x;
+            if avail >= 34 {
+                let u_arr = self.text(self.font_reg, fg_x, 9, 14, "->", COL_DIM);
+                let val_x = fg_x + u_arr + 2;
+                let val_avail = (right_lim - ms_w - 6 - val_x).max(0);
+                let u_fg = self.text(
+                    self.font_head,
+                    val_x,
+                    6,
+                    (val_avail - 14).max(20),
+                    &format!("{disp:.1}"),
+                    COL_JADE,
+                );
+                let tag_x = val_x + u_fg + 2;
+                let tag_avail = right_lim - ms_w - 6 - tag_x;
+                if tag_avail >= 12 {
+                    self.text(self.font_reg, tag_x, 9, tag_avail, "FG", COL_JADE);
+                }
+            }
+        }
         if fg_tag != "FG:OFF" {
             let fg_w = self.text_right(self.font_bold, right_lim, 18, 64, fg_tag, fg_col(fg_tag));
             let dot_w = self.text_right(self.font_reg, right_lim - fg_w - 3, 18, 8, "·", COL_OTHER);
@@ -2643,6 +2674,7 @@ pub(super) struct Panel {
     worst: f64,
     cost: Duration,
     before: Counters,
+    fg_gen_before: u64,
     cpu: CpuClock,
     frame_times_ms: VecDeque<f32>,
     hitches: VecDeque<Instant>,
@@ -2709,6 +2741,7 @@ impl Panel {
             worst: 0.0,
             cost: Duration::ZERO,
             before: Counters::default(),
+            fg_gen_before: crate::framegen::generated_total(),
             cpu: CpuClock::default(),
             frame_times_ms: VecDeque::with_capacity(WINDOW_SAMPLES + 8),
             hitches: VecDeque::new(),
@@ -2750,6 +2783,7 @@ impl Panel {
             self.last = now;
             self.worst = 0.0;
             self.before = Counters::now();
+            self.fg_gen_before = crate::framegen::generated_total();
             self.cpu.sample(now);
             self.frames = 0;
         }
@@ -2788,6 +2822,12 @@ impl Panel {
         let counters = Counters::now();
         let c = counters.since(self.before, frames);
         self.before = counters;
+
+        let fg_gen_now = crate::framegen::generated_total();
+        let fg_gen_delta = fg_gen_now.saturating_sub(self.fg_gen_before);
+        self.fg_gen_before = fg_gen_now;
+        let fg_fps = (fg_gen_delta > 0 && crate::framegen::hud_tag() != "FG:OFF")
+            .then(|| (frames + fg_gen_delta as f64) / secs);
 
         self.cpu.sample(now);
 
@@ -2835,6 +2875,7 @@ impl Panel {
 
         self.snapshot = Some(Snapshot {
             fps,
+            fg_fps,
             ms,
             low_1pct_fps,
             low_01pct_fps,
@@ -3064,6 +3105,7 @@ mod tests {
             .collect();
         Snapshot {
             fps: if stress { 9.4 } else { 24.8 },
+            fg_fps: None,
             ms: if stress { 106.7 } else { 40.3 },
             low_1pct_fps: if stress { 4.1 } else { 14.3 },
             low_01pct_fps: if stress { 2.4 } else { 9.8 },
@@ -3148,6 +3190,7 @@ mod tests {
             .collect();
         Snapshot {
             fps: 61.4,
+            fg_fps: None,
             ms: 16.3,
             low_1pct_fps: 49.8,
             low_01pct_fps: 38.2,

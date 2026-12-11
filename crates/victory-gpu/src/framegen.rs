@@ -465,6 +465,14 @@ pub(crate) fn hud_tag() -> &'static str {
     }
 }
 
+/// Monotonic count of generated frames (direct presents + proxy dispatches) for
+/// the live HUD's displayed-FPS readout. Never reset by periodic log snapshots.
+static GENERATED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn generated_total() -> u64 {
+    GENERATED_TOTAL.load(Ordering::Relaxed)
+}
+
 // Exactly "1", as run.conf writes an empty `VAR=` for off.
 fn direct_switch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -495,6 +503,9 @@ static DIRECT_STATS: [AtomicU64; MARK_US + MARKS - 1] =
 
 /// A present of the direct path: `generated` or real, `us` inside `Present`.
 pub(crate) fn direct_presented(generated: bool, us: u64) {
+    if generated {
+        GENERATED_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
     DIRECT_STATS[if generated { GEN } else { REAL }].fetch_add(1, Ordering::Relaxed);
     DIRECT_STATS[PRESENT_US].fetch_add(us, Ordering::Relaxed);
     DIRECT_STATS[PRESENT_MAX_US].fetch_max(us, Ordering::Relaxed);
@@ -848,6 +859,7 @@ unsafe extern "C" fn generate(desc: *mut Generate, user: *mut c_void) -> u32 {
         // SAFETY: as above; the SDK may have updated the count.
         let count = unsafe { std::ptr::addr_of!((*desc).count).read() };
         g.generated.fetch_add(u64::from(count), Ordering::Relaxed);
+        GENERATED_TOTAL.fetch_add(u64::from(count), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::GeneratedFrames, u64::from(count));
     } else {
