@@ -1773,11 +1773,18 @@ pub(crate) fn card_over_budget_lately() -> bool {
 }
 
 /// Whether shared (NonLocal / GTT) memory usage is at or above the pressure
-/// threshold (`80%` normally, `96%` when unified memory is active because UM
-/// holds a fixed multi-GiB share of GTT permanently).
+/// threshold (`80%` normally; `96%` when unified memory is active on constrained
+/// GTT budgets `<= 10 GiB` — e.g. 16 GiB RAM hosts where UM's pinned pools
+/// permanently occupy ~95% of GTT — while keeping 80% / ~3 GiB headroom on
+/// 32+ GiB hosts for HWRT).
 pub(crate) fn shared_memory_pressed_for(memory: Option<[u64; 4]>, um_active: bool) -> bool {
-    let pct: u128 = if um_active { 96 } else { 80 };
+    const SMALL_GTT_BUDGET: u64 = 10 << 30;
     memory.is_some_and(|[_, _, shared_budget, shared_used]| {
+        let pct: u128 = if um_active && shared_budget <= SMALL_GTT_BUDGET {
+            96
+        } else {
+            80
+        };
         shared_budget != 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * pct
     })
 }
@@ -12142,6 +12149,15 @@ mod batch {
         ));
         assert!(shared_memory_pressed_for(
             Some([8 * gib, 6 * gib, 8 * gib, 7_865 * mib]),
+            true
+        ));
+        // With UM active on 32+ GiB hosts (shared budget > 10 GiB): keep 80% guard.
+        assert!(!shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 11 * gib]),
+            true
+        ));
+        assert!(shared_memory_pressed_for(
+            Some([20 * gib, 10 * gib, 15 * gib, 12 * gib]),
             true
         ));
         assert!(!shared_memory_pressed_for(None, true));
