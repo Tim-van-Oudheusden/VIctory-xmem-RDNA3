@@ -985,6 +985,30 @@ class ReadinessAndCommandsTests(unittest.TestCase):
                 0.0,
             )
 
+            # 7. Verify legacy `victory shaders` logs (before `.translated-sets` / translator summary)
+            # are still recognized via the host HWRT line, while a mismatched translator summary is NOT
+            # overridden by that legacy line.
+            slog.write_text(
+                "2026-12-11T16:51:45.715275Z  INFO victory_gpu::host: the ray-tracing node test by the card's own instruction on=true\n"
+                f"translator   source={h_main} version=20 fork=15 hw_rt=hwrt\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+            slog.write_text(
+                "\x1b[2m2026-12-11T16:51:45.715275Z\x1b[0m \x1b[32m INFO\x1b[0m "
+                "\x1b[2mvictory_gpu::host\x1b[0m\x1b[2m:\x1b[0m the ray-tracing node test by the card's "
+                "own instruction \x1b[3mon\x1b[0m\x1b[2m=\x1b[0mtrue\n"
+                "25694 shaders in the cache, 195 do not translate, 122 s\n",
+                encoding="utf-8",
+            )
+            self.assertGreater(
+                detect_hwrt_shader_log_mtime(repo, expected_source=h_unstable, hwrt_mode="hwrt"),
+                0.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -52,6 +52,11 @@
   <releases>
     <release version="@VERSION@" date="2026-12-11">
       <description>
+        <p>Add optional Native Wayland, Wayland Primary Monitor, VRR present mode, and HDR guidance in Upscaling and Display; add Intel XeSS and hardware VRS settings; classify Phoenix integrated GPUs as RDNA 3; improve GPU fault and Gamescope exit diagnostics; and fix HWRT shader-log detection when ./run.sh shaders is run from the terminal.</p>
+      </description>
+    </release>
+    <release version="0.2.8" date="2026-12-11">
+      <description>
         <p>Fix shader cache staleness getting stuck in a Translate Shaders loop after switching back from unstable to main: inspect coexisting multi-branch VSH2 shader sets across bucket modification times, read the victory shaders completion marker and log line, and serialize step stamp writes across queued preparation steps.</p>
       </description>
     </release>

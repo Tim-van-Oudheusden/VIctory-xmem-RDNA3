@@ -29,6 +29,7 @@ _SHADER_LOG_TRANSLATOR_RE = re.compile(
     r"^translator\s+source=([0-9a-f]{32})\b.*\bhw_rt=(std|hwrt|hwrt-nolift)\b",
     re.MULTILINE,
 )
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -133,13 +134,17 @@ def detect_hwrt_shader_log_mtime(
     want_mode = hwrt_mode or "hwrt"
     for log_path in matched[:5]:
         try:
-            text = log_path.read_text(encoding="utf-8", errors="replace")
+            text = _ANSI_ESCAPE_RE.sub("", log_path.read_text(encoding="utf-8", errors="replace"))
             m = _SHADER_LOG_TRANSLATOR_RE.search(text)
             if m:
                 log_src, log_mode = m.group(1), m.group(2)
                 if log_mode == want_mode and (not expected_source or log_src == expected_source):
                     return log_path.stat().st_mtime
-            if "compute programs with traversal loops:" in text:
+                continue
+            if want_mode == "hwrt" and (
+                "compute programs with traversal loops:" in text
+                or "the ray-tracing node test by the card's own instruction on=true" in text
+            ):
                 return log_path.stat().st_mtime
         except OSError:
             continue
