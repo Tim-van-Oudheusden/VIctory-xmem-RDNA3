@@ -704,17 +704,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if code == 0:
             self.toast(f"{label} finished cleanly.")
             if self._queued_steps:
+                next_step = self._queued_steps.pop(0)
                 if completed_step and self._repo is not None:
-                    # Non-warm steps (sdk/dlls/mesa/vkd3d/prefix/shaders) are cheap to stamp off-thread.
                     repo = self._repo
                     doc = self._doc
-                    threading.Thread(
-                        target=record_completed_step_stamp,
-                        args=(repo, completed_step),
-                        kwargs={"doc": doc},
-                        daemon=True,
-                    ).start()
-                next_step = self._queued_steps.pop(0)
+
+                    def _stamp_then_next() -> None:
+                        raw_cache = inspect_cache(repo) if completed_step == "warm" else None
+                        record_completed_step_stamp(repo, completed_step, cache=raw_cache, doc=doc)
+                        GLib.idle_add(self._run_prepare_step_idle, next_step)
+
+                    threading.Thread(target=_stamp_then_next, daemon=True).start()
+                    return GLib.SOURCE_REMOVE
                 self._run_prepare_step(next_step)
                 return GLib.SOURCE_REMOVE
             self.refresh_all(completed_step=completed_step)
@@ -850,6 +851,10 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         first = steps.pop(0)
         self._queued_steps = steps
         self._run_prepare_step(first)
+
+    def _run_prepare_step_idle(self, step_id: str) -> bool:
+        self._run_prepare_step(step_id)
+        return GLib.SOURCE_REMOVE
 
     def _run_prepare_step(self, step_id: str) -> None:
         if self._repo is None:
