@@ -899,14 +899,15 @@ impl HostPipeline {
             };
         let preclamped = preclamped_heap_enabled();
         if preclamped {
-            let one: u32 = 1;
+            let (res_slots, smp_slots) = crate::descriptor::host::preclamped_heap_slots();
+            let payload: [u32; 3] = [1, res_slots, smp_slots];
             // SAFETY: standard COM ID3D12Object::SetPrivateData on a live root
             // signature; ignored by drivers that do not recognize this GUID.
             let _ = unsafe {
                 root.SetPrivateData(
                     &GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP,
-                    std::mem::size_of::<u32>() as u32,
-                    Some((&raw const one).cast()),
+                    std::mem::size_of::<[u32; 3]>() as u32,
+                    Some(payload.as_ptr().cast()),
                 )
             };
         }

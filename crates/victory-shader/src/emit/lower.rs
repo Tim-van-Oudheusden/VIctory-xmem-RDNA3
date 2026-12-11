@@ -876,7 +876,7 @@ struct Lower<'a> {
     record_ranges_tabled: u32,
     #[cfg(test)]
     record_ranges_carried: u32,
-    root_views: HashMap<(usize, u8, bool), V>,
+    root_views: HashMap<(u8, bool), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -13825,13 +13825,15 @@ impl<'a> Lower<'a> {
 
     fn root_view(&mut self, slot: u8, written: bool) -> V {
         use super::shader::USER_ROOT_ADDRESS;
-        let key = (self.cur, slot, written);
+        let key = (slot, written);
         if let Some(&h) = self.root_views.get(&key) {
             return h;
         }
+        let here = std::mem::replace(&mut self.cur, self.s.entry);
         let lo = self.host_word(RootType::Other(USER_ROOT_ADDRESS), slot, 0);
         let hi = self.host_word(RootType::Other(USER_ROOT_ADDRESS + 1), slot, 0);
         let h = self.address_handle(lo, hi, None, false, if written { 0x1000 } else { 0 });
+        self.cur = here;
         self.root_views.insert(key, h);
         h
     }
@@ -15355,11 +15357,22 @@ impl<'a> Lower<'a> {
             }
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                let lo = self.f16_toward_zero(a);
-                let hi = self.f16_toward_zero(bb);
-                let sh = self.s.m.i32(16);
-                let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
-                let r = self.s.m.bin(c, Bin::Or, lo, hi);
+                let r = if host_radv() & super::radv_bridge::ALU_EXTRA != 0 {
+                    self.s.op(
+                        c,
+                        "radvPack2xF16Rtz",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        super::shader::OP_RADV_PACK_2XF16_RTZ,
+                        &[a, bb],
+                    )
+                } else {
+                    let lo = self.f16_toward_zero(a);
+                    let hi = self.f16_toward_zero(bb);
+                    let sh = self.s.m.i32(16);
+                    let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
+                    self.s.m.bin(c, Bin::Or, lo, hi)
+                };
                 int(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
@@ -16749,19 +16762,29 @@ impl<'a> Lower<'a> {
             }
             "v_mul_u32_u24" | "v_mul_i32_i24" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mul_i32_i24" {
-                        Bin::AShr
+                if host_radv() & super::radv_bridge::ALU_EXTRA != 0 {
+                    let (op_name, opcode) = if name == "v_mul_i32_i24" {
+                        ("radvIMul24", super::shader::OP_RADV_IMUL24)
                     } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                self.s.m.bin(c, Bin::Mul, a, b)
+                        ("radvUMul24", super::shader::OP_RADV_UMUL24)
+                    };
+                    self.s
+                        .op(c, op_name, Attr::ReadNone, self.s.t.i32, opcode, &[a, b])
+                } else {
+                    let (sh, op) = (
+                        k(self, 8),
+                        if name == "v_mul_i32_i24" {
+                            Bin::AShr
+                        } else {
+                            Bin::LShr
+                        },
+                    );
+                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
+                    let a = self.s.m.bin(c, op, a, sh);
+                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
+                    let b = self.s.m.bin(c, op, b, sh);
+                    self.s.m.bin(c, Bin::Mul, a, b)
+                }
             }
             "v_mul_hi_u32_u24" | "v_mul_hi_i32_i24" => {
                 // The high dword of the same 48-bit product: the low 24 bits
@@ -16806,23 +16829,39 @@ impl<'a> Lower<'a> {
             "v_alignbit_b32" | "v_alignbyte_b32" => {
                 // The low dword of {a, b} >> shift.
                 let (a, b, sh) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let sh = if name == "v_alignbyte_b32" {
-                    let three = k(self, 3);
-                    let t = self.s.m.bin(c, Bin::And, sh, three);
-                    let k3 = k(self, 3);
-                    self.s.m.bin(c, Bin::Shl, t, k3)
+                if host_radv() & super::radv_bridge::ALU_EXTRA != 0 {
+                    let (op_name, opcode) = if name == "v_alignbyte_b32" {
+                        ("radvAlignByte", super::shader::OP_RADV_ALIGNBYTE)
+                    } else {
+                        ("radvAlignBit", super::shader::OP_RADV_ALIGNBIT)
+                    };
+                    self.s.op(
+                        c,
+                        op_name,
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        opcode,
+                        &[a, b, sh],
+                    )
                 } else {
-                    m31(self, sh)
-                };
-                let k32 = k(self, 32);
-                let lo = self.s.m.bin(c, Bin::LShr, b, sh);
-                let left = self.s.m.bin(c, Bin::Sub, k32, sh);
-                let left = m31(self, left);
-                let hi = self.s.m.bin(c, Bin::Shl, a, left);
-                let zero = k(self, 0);
-                let none = self.s.m.cmp(c, pred::EQ, sh, zero);
-                let hi = self.s.m.select(c, none, zero, hi);
-                self.s.m.bin(c, Bin::Or, lo, hi)
+                    let sh = if name == "v_alignbyte_b32" {
+                        let three = k(self, 3);
+                        let t = self.s.m.bin(c, Bin::And, sh, three);
+                        let k3 = k(self, 3);
+                        self.s.m.bin(c, Bin::Shl, t, k3)
+                    } else {
+                        m31(self, sh)
+                    };
+                    let k32 = k(self, 32);
+                    let lo = self.s.m.bin(c, Bin::LShr, b, sh);
+                    let left = self.s.m.bin(c, Bin::Sub, k32, sh);
+                    let left = m31(self, left);
+                    let hi = self.s.m.bin(c, Bin::Shl, a, left);
+                    let zero = k(self, 0);
+                    let none = self.s.m.cmp(c, pred::EQ, sh, zero);
+                    let hi = self.s.m.select(c, none, zero, hi);
+                    self.s.m.bin(c, Bin::Or, lo, hi)
+                }
             }
             "v_bfrev_b32" => {
                 let a = s(self, 0)?;
@@ -16872,19 +16911,29 @@ impl<'a> Lower<'a> {
             }
             "v_mad_u32_u24" | "v_mad_i32_i24" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let (sh, op) = (
-                    k(self, 8),
-                    if name == "v_mad_i32_i24" {
-                        Bin::AShr
+                let m = if host_radv() & super::radv_bridge::ALU_EXTRA != 0 {
+                    let (op_name, opcode) = if name == "v_mad_i32_i24" {
+                        ("radvIMul24", super::shader::OP_RADV_IMUL24)
                     } else {
-                        Bin::LShr
-                    },
-                );
-                let a = self.s.m.bin(c, Bin::Shl, a, sh);
-                let a = self.s.m.bin(c, op, a, sh);
-                let b = self.s.m.bin(c, Bin::Shl, b, sh);
-                let b = self.s.m.bin(c, op, b, sh);
-                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                        ("radvUMul24", super::shader::OP_RADV_UMUL24)
+                    };
+                    self.s
+                        .op(c, op_name, Attr::ReadNone, self.s.t.i32, opcode, &[a, b])
+                } else {
+                    let (sh, op) = (
+                        k(self, 8),
+                        if name == "v_mad_i32_i24" {
+                            Bin::AShr
+                        } else {
+                            Bin::LShr
+                        },
+                    );
+                    let a = self.s.m.bin(c, Bin::Shl, a, sh);
+                    let a = self.s.m.bin(c, op, a, sh);
+                    let b = self.s.m.bin(c, Bin::Shl, b, sh);
+                    let b = self.s.m.bin(c, op, b, sh);
+                    self.s.m.bin(c, Bin::Mul, a, b)
+                };
                 self.s.m.bin(c, Bin::Add, m, d)
             }
             "v_sad_u8" | "v_sad_hi_u8" | "v_sad_u16" | "v_sad_u32" | "v_msad_u8" => {
@@ -16960,6 +17009,17 @@ impl<'a> Lower<'a> {
                 // low dword) for selector byte S below 8; 8-11 repeat the
                 // sign of bytes 1 and 3 of src1, then of src0; 12 is 0x00,
                 // higher 0xFF.
+                if host_radv() & super::radv_bridge::ALU_EXTRA != 0 {
+                    let (a, b, sv) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                    return Ok(self.s.op(
+                        c,
+                        "radvBytePerm",
+                        Attr::ReadNone,
+                        self.s.t.i32,
+                        super::shader::OP_RADV_BYTE_PERM,
+                        &[a, b, sv],
+                    ));
+                }
                 let Fields::Valu(v) = &inst.fields else {
                     unreachable!()
                 };
@@ -18280,7 +18340,7 @@ impl<'a> Lower<'a> {
                     let f = self
                         .s
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                    (f, NanGuard::FloatStore)
+                    (f, NanGuard::Color16)
                 } else {
                     let known_float = self.floats.contains_key(&v);
                     (
