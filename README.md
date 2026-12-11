@@ -412,6 +412,7 @@ it. If you would rather not post logs in public, send the file in a private mess
 | A build step fails | The last 30 lines of that step's log are printed. The full log is `deps/<name>.log` |
 | The log says the CPU reaches too little of the card's memory | Resizable BAR is off. Turn it on in the firmware settings |
 | The game is very slow or closes | Look at the newest file in `local/run/`. `local/run/last.log` always points at it |
+| Repeated `x86/split lock detection` / `bus_lock trap` messages (reported on Zen 5) | See [#570](https://github.com/lobomfz/VIctory-xmem/issues/570). These are kernel bus-lock diagnostics, not GPU resets. The kernel's [bus-lock documentation](https://docs.kernel.org/arch/x86/buslock.html) explains `split_lock_detect` and `kernel.split_lock_mitigate`. Changing these affects the entire host and weakens protection against bus-lock-induced denial of service; keep the defaults on shared systems. The report confirmed reduced log spam, not a measured FPS gain or crash fix. |
 | Poor frame rate on a 6-core CPU, Ryzen 5800X3D, or an RDNA 4 (RX 9000) card | Set `VICTORY_CROSS_QUEUE_JOIN=0` in `run.conf`. Cross-queue submission joining is on by default (`1`) and can cost a lot of frame rate on those setups |
 
 ### Try the descriptor compatibility path
