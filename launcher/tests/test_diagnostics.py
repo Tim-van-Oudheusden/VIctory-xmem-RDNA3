@@ -193,6 +193,42 @@ class DiagnosticsTests(unittest.TestCase):
         ).query)
         self.assertIn(exit_line, query["title"][0])
 
+    def test_gpu_recovery_title_preserves_nearby_fault(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        fault = "2026-12-11T00:56:03+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault (src_id:0 ring:24 vmid:5)"
+        timeout = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        lines = [fault, timeout, reset]
+        report = DiagnosticReport(text="", highlights=find_highlights(lines))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("[gfxhub] page fault", query["title"][0])
+        self.assertNotIn("reset succeeded", query["title"][0])
+        for line in lines:
+            self.assertIn(line, query["body"][0])
+
+    def test_gpu_recovery_title_ignores_old_or_other_adapter_fault(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        old = "2026-12-11T00:55:03+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault"
+        other = "2026-12-11T00:56:04+00:00 host kernel: amdgpu 0000:04:00.0: [gfxhub] page fault"
+        timeout = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: ring gfx_0.0.0 timeout"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        report = DiagnosticReport(text="", highlights=[old, other, timeout, reset])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("ring gfx_0.0.0 timeout", query["title"][0])
+        self.assertNotIn("page fault", query["title"][0])
+        report.highlights = [old, other, reset]
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("reset succeeded", query["title"][0])
+        self.assertNotIn("page fault", query["title"][0])
+
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 
