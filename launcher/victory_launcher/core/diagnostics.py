@@ -351,7 +351,9 @@ _GPU_FAULT_RE = re.compile(r"\bpage fault\b", re.IGNORECASE)
 _GPU_TIMEOUT_RE = re.compile(r"\bring\s+\S+\s+timeout\b", re.IGNORECASE)
 
 
-def _gpu_incident_title(first: str, highlights: Sequence[str]) -> tuple[str, str]:
+def _gpu_incident_title(
+    first: str, highlights: Sequence[str], *, index: int | None = None
+) -> tuple[str, str]:
     """Prefer a nearby fault/timeout on the same adapter over its recovery message."""
     reset = _GPU_JOURNAL_RE.match(first)
     if reset is None or not _GPU_RESET_RE.search(reset["message"]):
@@ -361,8 +363,10 @@ def _gpu_incident_title(first: str, highlights: Sequence[str]) -> tuple[str, str
     except ValueError:
         return first, first
 
+    if index is None:
+        index = next((i for i in range(len(highlights) - 1, -1, -1) if highlights[i] == first), 0)
     fault = timeout = None
-    for line in reversed(highlights[:highlights.index(first)]):
+    for line in reversed(highlights[:index]):
         entry = _GPU_JOURNAL_RE.match(line)
         if entry is None or entry["device"].lower() != reset["device"].lower():
             continue
@@ -383,11 +387,15 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
     """Prefilled 'new issue' URL: summary table and the first error lines; the file is attached by hand."""
     title = "Crash report: "
     # a launcher exit status is a symptom; prefer an actual preceding error
-    first = next(
-        (line for line in reversed(report.highlights) if not _PLAY_EXIT_RE.fullmatch(line.strip())),
-        report.highlights[-1] if report.highlights else "",
+    first_idx, first = next(
+        (
+            (i, line)
+            for i in range(len(report.highlights) - 1, -1, -1)
+            if not _PLAY_EXIT_RE.fullmatch((line := report.highlights[i]).strip())
+        ),
+        (len(report.highlights) - 1, report.highlights[-1]) if report.highlights else (0, ""),
     )
-    first, title_text = _gpu_incident_title(first, report.highlights)
+    first, title_text = _gpu_incident_title(first, report.highlights, index=first_idx)
     title += (title_text[:80] + "…") if len(title_text) > 80 else (title_text or "describe what happened")
 
     def body_for(n_highlights: int) -> str:

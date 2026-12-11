@@ -253,6 +253,18 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertIn("reset succeeded", query["title"][0])
         self.assertNotIn("page fault", query["title"][0])
 
+    def test_gpu_recovery_title_uses_selected_last_duplicate_reset_index(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        fault = "2026-12-11T00:56:04+00:00 host kernel: amdgpu 0000:03:00.0: [gfxhub] page fault"
+        reset = "2026-12-11T00:56:05+00:00 host kernel: amdgpu 0000:03:00.0: Ring gfx_0.0.0 reset succeeded"
+        report = DiagnosticReport(text="", highlights=[reset, fault, reset])
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn("[gfxhub] page fault", query["title"][0])
+        self.assertNotIn("reset succeeded", query["title"][0])
+
     def test_issue_url_shrinks_to_fit(self) -> None:
         from victory_launcher.core.diagnostics import DiagnosticReport
 
