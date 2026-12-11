@@ -244,6 +244,12 @@ VICTORY_KILL_CONTINUE=
 # label: Weather
 VICTORY_WEATHER=game
 
+# Hardware Variable Rate Shading (off by default; UI, MSAA, quad-mask, screen
+# passes, and unsafe pixel shaders always stay 1x1).
+# choices: off|native|opaque_1x2|opaque_2x1|blended|opaque_1x2_blended_1x2|opaque_1x2_blended_2x2|force_opaque_2x2|force_opaque_2x2_blended_2x2
+# label: Hardware VRS
+VICTORY_VRS=off
+
 # group: Performance
 
 # Frame interval in ms: 33.333 is 30 fps, 16.667 is 60, 0 is no wait.

@@ -605,6 +605,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
 | `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native; internal render sizes above `2560x1440` automatically expand Pool 2 and transient page budgets — 16 GiB+ VRAM recommended at 4K) |
 | `VICTORY_POOL2_MB=<MB>`, `VICTORY_TRANSIENT_MB=<MB>` | Manual overrides for the title's Pool 2 (`2199`–`4095` MiB) and transient page pool (`710`–`4095` MiB, auto-relocating the transient page pointer array above `1024` MiB); normally sized automatically when internal render resolution exceeds `2560x1440` |
+| `VICTORY_VRS=<mode>` | Opt-in hardware Variable Rate Shading (`off`, `native`, `opaque_1x2`, `opaque_2x1`, `blended`, `opaque_1x2_blended_1x2`, `opaque_1x2_blended_2x2`, `force_opaque_2x2`, `force_opaque_2x2_blended_2x2`; default `off`). Blacklisted draws (UI, MSAA, quad-mask, screen passes, UAV/discard/oMask/sample-rate shaders) always stay at `1x1` |
 | `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |

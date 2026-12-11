@@ -790,6 +790,12 @@ pub(crate) struct State {
     index: IndexView,
     /// Bound render target and depth resources, for their host states.
     targets: Vec<usize>,
+    /// True if any bound RTV has `3840x2160` dimensions (UI plane VRS exclusion).
+    target_is_ui_4k: bool,
+    /// True if any bound RTV has `sample_count > 1` (MSAA VRS exclusion).
+    target_msaa: bool,
+    /// Separate title-requested and host-emitted VRS state (reset on command-list reset).
+    vrs: crate::vrs::VrsTracker,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -1636,6 +1642,51 @@ impl State {
         self.quad_classed = None;
     }
 
+    /// Slot 124 (newer 0x3f0): title `RSSetShadingRate`.
+    pub(crate) fn set_shading_rate(&mut self, base: u32, combiners: [u32; 2]) {
+        let changed = self.vrs.set_title(base, combiners);
+        self.rebound(OTHERS, changed);
+    }
+
+    fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2]), tier: u32) {
+        if tier >= 2 {
+            let comb = [
+                D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
+                D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
+            ];
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), Some(&comb));
+        } else {
+            // D3D12 VRS Tier 1 requires pCombiners == NULL.
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), None);
+        }
+    }
+
+    fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
+        let mode = crate::vrs::mode();
+        if mode == crate::vrs::VrsMode::Off {
+            return;
+        }
+        let tier = crate::vrs::device_vrs_tier();
+        if tier == 0 {
+            return;
+        }
+        let partial_quad =
+            self.quad_mask.is_some() && !matches!(self.quad_class(p), Quad::Whole);
+        let draw_unsafe = p.vrs_pso_unsafe
+            || partial_quad
+            || self.target_is_ui_4k
+            || self.target_msaa
+            || self.targets.is_empty();
+        if let Some(rate) =
+            self.vrs
+                .resolve_for_draw_tier(mode, tier, draw_unsafe, p.vrs_blended, p.vrs_opaque)
+        {
+            Self::emit_shading_rate(list, rate, tier);
+        }
+    }
+
     /// Classifies the active quad sample mask against `p`'s sample count and mask.
     #[inline(always)]
     fn quad_class(&mut self, p: &HostPipeline) -> Quad {
@@ -1890,6 +1941,8 @@ impl State {
         };
         self.settled = (u64::MAX, 0, 0);
         self.targets.clear();
+        self.target_is_ui_4k = false;
+        self.target_msaa = false;
         let mut views = Vec::with_capacity(self.target_views.len());
         let mut keys = Vec::with_capacity(self.target_views.len());
         for &record in &self.target_views {
@@ -1910,6 +1963,14 @@ impl State {
                 continue;
             };
             self.targets.push(record.resource as usize);
+            if let Some((w, h, samples)) = crate::resource::target_info(record.resource) {
+                if w >= 3840 && h == 2160 {
+                    self.target_is_ui_4k = true;
+                }
+                if samples > 1 {
+                    self.target_msaa = true;
+                }
+            }
             // A drawn target of a kind copied back goes to title memory as
             // one a shader writes through unordered access does
             // ([`crate::texback`]): the phone camera's photo is drawn, and
@@ -2012,6 +2073,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.vrs.on_host_list_cut();
         self.sent.begin(false);
         self.sent.begin(true);
         if self.topology_set {
@@ -2313,6 +2375,12 @@ impl State {
                 );
             }
         }
+        if let Some(rate) = self.vrs.reset_host_to_default() {
+            let tier = crate::vrs::device_vrs_tier();
+            if tier > 0 {
+                Self::emit_shading_rate(list, rate, tier);
+            }
+        }
         list.planes_now(&late);
         let set = self.targets_set.then(|| self.host_targets.clone());
         self.replay(list);
@@ -2497,18 +2565,18 @@ impl State {
             DEPTH_WRITE
         };
         let settled_state = state | 0;
-        if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+        if self.settled != (list.epoch(), self.depth, settled_state) {
+            for &t in &self.targets {
+                crate::list::ensure_state(list, t as This, RENDER_TARGET);
+            }
+            if self.depth != 0 {
+                // A depth texture shaders also write: what they wrote, first.
+                list.twin_use(self.depth as This, false, true);
+                crate::list::ensure_state(list, self.depth as This, state);
+            }
+            self.settled = (list.epoch(), self.depth, settled_state);
         }
-        for &t in &self.targets {
-            crate::list::ensure_state(list, t as This, RENDER_TARGET);
-        }
-        if self.depth != 0 {
-            // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
-            crate::list::ensure_state(list, self.depth as This, state);
-        }
-        self.settled = (list.epoch(), self.depth, settled_state);
+        self.apply_shading_rate(list, p);
         true
     }
 
@@ -7950,6 +8018,20 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn state_reset_clears_vrs_tracking() {
+        let mut s = super::State::default();
+        s.set_shading_rate(crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.vrs.emitted_shading_rate = (crate::vrs::SHADING_RATE_2X2, [1, 3]);
+        s.target_is_ui_4k = true;
+        s.target_msaa = true;
+        s.reset(std::ptr::null_mut());
+        assert_eq!(s.vrs.title_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert_eq!(s.vrs.emitted_shading_rate, crate::vrs::DEFAULT_SHADING_RATE);
+        assert!(!s.target_is_ui_4k);
+        assert!(!s.target_msaa);
+    }
+
     use super::staging_budget_per_frame;
 
     #[test]

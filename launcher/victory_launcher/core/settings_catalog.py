@@ -740,6 +740,28 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_VRS": SettingMeta(
+        key="VICTORY_VRS",
+        title="Hardware Variable Rate Shading",
+        group="Performance & Memory",
+        summary=(
+            "Opt-in hardware Variable Rate Shading (D3D12 Tier 1/2 RSSetShadingRate) for fragment-bound GPUs. "
+            "UI, MSAA, quad-mask, screen passes, and unsafe pixel shaders always remain at 1×1."
+        ),
+        default_label="Default (Off — 1×1)",
+        choice_labels={
+            "off": "Off — 1×1 shading (default)",
+            "native": "Native — Honor title VRS calls only",
+            "opaque_1x2": "Opaque 1×2 — Safe opaque draws at 1×2",
+            "opaque_2x1": "Opaque 2×1 — Safe opaque draws at 2×1",
+            "blended": "Blended 2×2 — Safe blended draws at 2×2",
+            "opaque_1x2_blended_1x2": "Opaque 1×2 + Blend 1×2 — Both at 1×2",
+            "opaque_1x2_blended_2x2": "Opaque 1×2 + Blend 2×2 — Opaque 1×2, blended 2×2",
+            "force_opaque_2x2": "Opaque 2×2 — Safe opaque draws at 2×2",
+            "force_opaque_2x2_blended_2x2": "Opaque 2×2 + Blend 2×2 — Both at 2×2",
+        },
+        impacts=("FPS: Higher when pixel-bound",),
+    ),
     # --- Performance & Memory ---
     "VICTORY_DETILE_AVX2": SettingMeta(
         key="VICTORY_DETILE_AVX2",

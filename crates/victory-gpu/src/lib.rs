@@ -28,6 +28,7 @@ mod capture;
 #[cfg(windows)]
 mod compose;
 pub mod console;
+pub(crate) mod vrs;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;
 #[cfg(windows)]
