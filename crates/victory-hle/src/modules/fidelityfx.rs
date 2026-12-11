@@ -778,6 +778,10 @@ fn record_dispatch(
         dispatch.settings[0] = 1;
         dispatch.settings[1] = sharpness.to_bits();
     }
+    let has_exposure = !dispatch.resources[3].resource.is_null();
+    let title_pre_exposure = f32::from_bits(dispatch.settings[3]);
+    let pre_exposure = effective_pre_exposure(title_pre_exposure, has_exposure);
+    dispatch.settings[3] = pre_exposure.to_bits();
     dispatch.list = list.commands().as_raw();
     // SAFETY: the PC dispatch on host objects. The context is live and locked.
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
@@ -794,6 +798,7 @@ fn record_dispatch(
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
+                exposure = has_exposure, title_pre_exposure, pre_exposure,
                 "FidelityFX 4 recorded the title's temporal dispatch");
         });
     } else {
@@ -804,6 +809,29 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// `2^10`: the title's exposure writer subtracts 10.0 EV before `v_exp_f32`,
+/// so `colour_p50 * exposure.r` stays near `2^-10` (`PengVIn #1378`).
+const TITLE_EXPOSURE_EV_OFFSET: f32 = 1024.0;
+
+/// FidelityFX's `ComputeAutoExposureFromLavg` aims `(colour / pre_exposure) * exposure` at `1 / 9.6`.
+const FFX_EXPOSED_COLOUR_DIVISOR: f32 = 9.6;
+
+/// Scale on `pre_exposure` for the title's 1x1 exposure texture: restores the
+/// exposed colour to FSR's range while its final multiply keeps output brightness.
+const TITLE_EXPOSURE_PRE_SCALE: f32 = FFX_EXPOSED_COLOUR_DIVISOR / TITLE_EXPOSURE_EV_OFFSET;
+
+fn effective_pre_exposure(title_pre_exposure: f32, has_exposure_texture: bool) -> f32 {
+    if !has_exposure_texture {
+        return title_pre_exposure;
+    }
+    let base = if title_pre_exposure.is_finite() && title_pre_exposure > 0.0 {
+        title_pre_exposure
+    } else {
+        1.0
+    };
+    base * TITLE_EXPOSURE_PRE_SCALE
 }
 
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
@@ -950,5 +978,23 @@ mod tests {
         assert_eq!(parse_sharpness(Some("NaN")), 0.0);
         assert_eq!(parse_sharpness(Some("0.4")), 0.4);
         assert_eq!(parse_sharpness(Some("2.5")), 1.0);
+    }
+
+    #[test]
+    fn pre_exposure_scales_only_when_exposure_texture_is_bound() {
+        // Without a bound exposure texture, the title's pre_exposure passes through unchanged.
+        assert_eq!(effective_pre_exposure(0.0, false), 0.0);
+        assert_eq!(effective_pre_exposure(1.0, false), 1.0);
+        assert_eq!(effective_pre_exposure(2.5, false), 2.5);
+
+        // With a bound 1x1 exposure texture, non-positive/non-finite defaults to 1.0 * (9.6 / 1024.0),
+        // and positive values scale proportionally.
+        let expected_unit = 9.6_f32 / 1024.0_f32;
+        assert_eq!(effective_pre_exposure(0.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(-1.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(f32::NAN, true), expected_unit);
+        assert_eq!(effective_pre_exposure(f32::INFINITY, true), expected_unit);
+        assert_eq!(effective_pre_exposure(1.0, true), expected_unit);
+        assert_eq!(effective_pre_exposure(2.0, true), 2.0 * expected_unit);
     }
 }
