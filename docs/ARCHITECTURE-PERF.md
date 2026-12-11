@@ -6376,5 +6376,15 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
   - Pre-run expectation `[inference]`: parity with Wave 5 (`48.3` raw / `21.15 ms` norm@6.5k) with clean route completion and zero 16:9 side effects.
   - Result: **`50.4 FPS` raw avg** (`16,640` frames, `6,093` mean draws, **`20.88 ms` norm@6.5k / `47.89 FPS`** — `-0.27 ms` vs Wave 5 / `-0.14 ms` vs Wave 4), **`19.4 ms` median**, **`32.6 / 24.0` 1%/0.1% lows**, `p99 = 30.7 ms`, `>50 / >100 ms = 8 / 0`, `card busy 99.6%` (`sysfs gpu_busy 98.1%`, `2,747 MHz`, `198.0 W`), `15.6 GB` VRAM, `4.5 GB` RAM, `23` `dstorage` staging allocs, `0` HWRT losses, `0` errors, clean lap completion (`lap 1 at 320 s`).
 
+### Post-Stages 1–6 Full Baseline Summary (`unstable` `42e30460`, RX 7900 XT 20 GB / 7800X3D, 2560×1440 FSR 4 Quality, 6-min `downtown`)
+
+| Mode | Run Dir | Raw Avg FPS | Draws-Norm @ 6.5k | Median ms | 1% / 0.1% Low | p99 / Longest ms | `>50` / `>100 ms` | `prep` / `gpu_wait` | `gpu_busy` / `sclk` | Peak VRAM / RAM | Errors / HWRT Lost |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **RT On (HWRT)** | `20261211-071338-rt-buildwatch` | **50.4** (`16,640` f) | **20.88 ms** (`47.89 fps`) @ 6,093 dr | **19.4** | **32.6 / 24.0** | `30.7 / 74.1` | `8 / 0` | `3.99 / 6.85 ms` | `98.1%` / `2,747 MHz` | `15.6 / 4.5 GB` | `0` / `0` |
+| **RT Off (`nort`)** | `20261211-072222-nort-buildwatch` | **51.3** (`16,945` f) | **20.07 ms** (`49.81 fps`) @ 6,283 dr | **19.3** | **32.9 / 21.3** | `30.4 / 101.4` | `12 / 1` | `3.28 / 6.53 ms` | `98.1%` / `2,698 MHz` | `16.1 / 4.6 GB` | `0` / N/A |
+
+- **Key architectural takeaway going into the 60 FPS RT push:** Both RT On and RT Off are **98.1% GPU-busy** (`99.0%` median) with `6.5–6.9 ms` `gpu_wait_ms` and only **`0.81 ms`** separating RT On (`20.88 ms`) from RT Off (`20.07 ms`) at 6.5k draws. Reaching 60 FPS RT (`16.67 ms`) requires GPU-side shader, barrier, descriptor/indirect, or rendering-pipeline efficiency gains rather than CPU-only changes.
+
+
 
 
