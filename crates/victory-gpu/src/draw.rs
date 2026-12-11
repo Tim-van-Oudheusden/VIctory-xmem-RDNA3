@@ -578,6 +578,122 @@ struct Window {
 /// The most records clamped in one pass ([`windows`]).
 const WINDOW_MOST: u64 = 64;
 
+/// The records clamped when the title walks its records `step` bytes apart
+/// ([`Window`]): how far apart they are taken and how many, for a record of
+/// `stride` bytes with `left` bytes from it to its buffer's end
+/// (`crate::shadow::Shadow::left`), after a window of `before` records.
+///
+/// The clamp reads a whole step for each record, not its stride: it copies
+/// the record's place, `step` bytes, into the scratch buffer
+/// (`crate::indirect::bound`, whose stride this step is). So a window is as
+/// many whole steps as are left, twice the last window's records at most (16
+/// after one record) and [`WINDOW_MOST`]: `step * records` bytes, all in the
+/// buffer.
+///
+/// With less than one step left there is no window: the record alone, by
+/// its stride, which the caller found whole in the buffer
+/// (`crate::shadow::find`). That was one record of a whole step all the
+/// same, and the clamp read up to `step - left` bytes past the buffer's end
+/// in its host copy, through a root view, which has no size. They went into
+/// bytes of the scratch buffer nothing draws from (the execution reads the
+/// record's own words), so no draw was wrong; but they were read from
+/// outside the buffer, and from outside its host copy where that ends with
+/// the buffer (a length of whole 64 KiB). The refresh of the same range
+/// never left the buffer: it is cut to it
+/// (`crate::shadow::Shadow::refresh`).
+fn walked_window(left: u64, step: u64, stride: u32, before: u32) -> (u32, u32) {
+    let fit = (left / step).min(WINDOW_MOST) as u32;
+    if fit == 0 {
+        return (stride, 1);
+    }
+    (
+        step as u32,
+        (if before == 1 { 16 } else { before * 2 }).min(fit).max(1),
+    )
+}
+
+/// Since the start (diagnostics): the records the title walked to after a
+/// window ([`walked_window`]), and those of them with less than one step
+/// left to their buffer's end, which are clamped alone. Said with the line
+/// of the arguments in place ([`in_place_indirect_line`]).
+#[cfg(feature = "diagnostics")]
+static WINDOWS_WALKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Counts a record the title walked to ([`WINDOWS_WALKED`]); `short`: of
+/// one step to its buffer's end.
+#[cfg(feature = "diagnostics")]
+fn window_walked(short: bool) {
+    WINDOWS_WALKED[0].fetch_add(1, Ordering::Relaxed);
+    WINDOWS_WALKED[1].fetch_add(u64::from(short), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::{WINDOW_MOST, walked_window};
+
+    /// The window as it was: one record of a whole step even with less than
+    /// one step left.
+    fn as_before(left: u64, step: u64, before: u32) -> (u32, u32) {
+        let fit = (left / step).min(WINDOW_MOST) as u32;
+        (
+            step as u32,
+            (if before == 1 { 16 } else { before * 2 }).min(fit).max(1),
+        )
+    }
+
+    /// A walked window never takes more bytes than are left of the buffer
+    /// (the clamp reads `step * records`), and it is what it was wherever
+    /// that stayed in the buffer: only the record with less than one step
+    /// left changed, to the record alone by its stride.
+    #[test]
+    fn a_walked_window_stays_in_its_buffer() {
+        for stride in [12u32, 16, 20, 32] {
+            // What walks: a step of the stride at least, 256 at most, in
+            // dwords.
+            for step in (u64::from(stride)..=256).step_by(4) {
+                // The caller found the record whole in the buffer: its
+                // stride is left at least.
+                let near = u64::from(stride)..=3 * step;
+                let around = |k: u64| [k * step - 1, k * step, k * step + 1];
+                let far = (3..=WINDOW_MOST + 2).flat_map(around);
+                for left in near.chain(far) {
+                    for before in [1u32, 2, 3, 16, 32, 64] {
+                        let (apart, records) = walked_window(left, step, stride, before);
+                        let bytes = u64::from(apart) * u64::from(records);
+                        assert!(
+                            bytes <= left,
+                            "{bytes} bytes of {left} left (step {step}, stride {stride}, after {before})"
+                        );
+                        assert!(records >= 1 && u64::from(records) <= WINDOW_MOST);
+                        let was = as_before(left, step, before);
+                        if u64::from(was.0) * u64::from(was.1) <= left {
+                            assert_eq!((apart, records), was);
+                        } else {
+                            assert!(left < step, "it left the buffer with a whole step left");
+                            assert_eq!((apart, records), (stride, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The case: records of 16 bytes walked 32 apart, the last one 16 bytes
+    /// before its buffer's end. And with whole steps left, as before: twice
+    /// the last window (16 after one record), as far as steps are left and
+    /// up to the most.
+    #[test]
+    fn the_last_record_of_a_buffer_is_clamped_by_its_stride() {
+        assert_eq!(as_before(16, 32, 16), (32, 1), "32 bytes read of 16");
+        assert_eq!(walked_window(16, 32, 16, 16), (16, 1));
+        assert_eq!(walked_window(32, 32, 16, 1), (32, 1));
+        assert_eq!(walked_window(32 * 100, 32, 16, 1), (32, 16));
+        assert_eq!(walked_window(32 * 100, 32, 16, 16), (32, 32));
+        assert_eq!(walked_window(32 * 100, 32, 16, 64), (32, 64));
+        assert_eq!(walked_window(32 * 5 + 16, 32, 16, 16), (32, 5));
+    }
+}
+
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
 static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -608,8 +724,26 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
+    // What the windows met ([`WINDOWS_WALKED`]): at the line's end, or alone
+    // where no arguments are in place and records were walked to.
+    #[cfg(feature = "diagnostics")]
+    let (walked, windows) = {
+        let [walked, short] = [0, 1].map(|i| WINDOWS_WALKED[i].load(Ordering::Relaxed));
+        let said = format!(
+            "; indirect records walked to after a window since the start: {walked}, {short} of them with less than a step left to their buffer's end (clamped alone, by their stride)"
+        );
+        (walked, said)
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let windows = "";
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
+        #[cfg(feature = "diagnostics")]
+        if walked > 0 {
+            tracing::info!(
+                "renderer port 1: no indirect execution with arguments or count in place{windows}"
+            );
+        }
         return;
     }
     let ranges = std::mem::take(&mut *IN_PLACE_RANGES.lock().unwrap_or_else(|e| e.into_inner()));
@@ -629,7 +763,7 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
         })
         .collect();
     tracing::info!(
-        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}",
+        "renderer port 1: indirect executions with arguments or count in place per frame: {:.0}, of them {:.0} clamped after every shader write before them; from {} ranges of 1 MiB, the busiest: {}{windows}",
         all as f64 / frames,
         alone as f64 / frames,
         by.len(),
@@ -7301,7 +7435,9 @@ impl State {
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
-                // after it are clamped with it.
+                // after it are clamped with it, as far as whole steps are
+                // left in the buffer ([`walked_window`]: else the record
+                // alone, as `(stride, max)` below, `max` being 1 here).
                 let (step, records) = match &self.window {
                     Some(w) if windowed && same(w) => {
                         let last = w.base + u64::from(w.records - 1) * u64::from(w.step);
@@ -7311,13 +7447,10 @@ impl State {
                             && step % 4 == 0
                             && (w.records == 1 || step == u64::from(w.step));
                         if walks {
-                            let fit = (args.left(arguments) / step).min(WINDOW_MOST) as u32;
-                            (
-                                step as u32,
-                                (if w.records == 1 { 16 } else { w.records * 2 })
-                                    .min(fit)
-                                    .max(1),
-                            )
+                            let left = args.left(arguments);
+                            #[cfg(feature = "diagnostics")]
+                            window_walked(left < step);
+                            walked_window(left, step, stride, w.records)
                         } else {
                             (stride, max)
                         }

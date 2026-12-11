@@ -9400,6 +9400,8 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
 
 struct Meter {
     last_present: windows::core::HRESULT,
+    /// A covered window's frames count too (`VICTORY_METER_OCCLUDED=1`).
+    occluded: bool,
     since: crate::clock::Instant,
     frames: u32,
     /// Frames since the last 5 s lines: what their counters, taken every
@@ -9420,6 +9422,7 @@ impl Meter {
         let now = crate::clock::Instant::now();
         Meter {
             last_present: windows::Win32::Foundation::S_OK,
+            occluded: crate::switch::on("VICTORY_METER_OCCLUDED"),
             since: now,
             frames: 0,
             five_frames: 0,
@@ -9436,14 +9439,20 @@ impl Meter {
         self.since.elapsed() >= std::time::Duration::from_secs(1)
     }
 
-    /// Record a frame once the swap chain has accepted it.
+    /// Record a frame once the swap chain has accepted it. A frame the swap
+    /// chain did not show because the window is covered is made like any
+    /// other: it counts for the meter's lines when asked (for timing runs
+    /// behind other windows), and is still not a shown one.
     fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
-        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
         if status != S_OK {
+            if self.occluded && status == DXGI_STATUS_OCCLUDED {
+                self.frame(hwnd);
+            }
             return false;
         }
         self.frame(hwnd);
@@ -9463,6 +9472,7 @@ impl Meter {
         self.lengths
             .count(now.duration_since(self.last_frame).as_micros() as u64);
         self.last_frame = now;
+        long_frame();
         let elapsed = self.since.elapsed();
         if elapsed < std::time::Duration::from_secs(1) {
             return;
@@ -9926,6 +9936,7 @@ mod present_status_tests {
     #[test]
     fn the_meter_counts_successful_presents_across_a_failure() {
         let mut meter = Meter::new();
+        meter.occluded = false;
         let hwnd = HWND::default();
         assert!(meter.record_present(hwnd, S_OK));
         assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
@@ -9934,6 +9945,19 @@ mod present_status_tests {
         assert!(meter.record_present(hwnd, S_OK));
         assert_eq!(meter.frames, 2);
         assert_eq!(meter.last_present, S_OK);
+    }
+
+    #[test]
+    fn a_covered_windows_frames_count_when_asked() {
+        let mut meter = Meter::new();
+        meter.occluded = true;
+        let hwnd = HWND::default();
+        assert!(meter.record_present(hwnd, S_OK));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, DXGI_STATUS_OCCLUDED));
+        assert!(!meter.record_present(hwnd, E_FAIL));
+        assert_eq!(meter.frames, 3);
+        assert_eq!(meter.last_present, E_FAIL);
     }
 }
 
@@ -12227,5 +12251,56 @@ mod batch {
         assert!(allocator_remake_allowed(&state, 1100, 2));
         assert!(allocator_remake_allowed(&state, 1150, 2));
         assert!(!allocator_remake_allowed(&state, 1199, 2));
+    }
+}
+
+/// How many long frames get a line (`VICTORY_LONG_FRAMES`, 50,000 by
+/// default: hours of play at two a second; 5,000 ran out 20 minutes in).
+fn long_frames_told() -> u64 {
+    static TOLD_MOST: OnceLock<u64> = OnceLock::new();
+    *TOLD_MOST.get_or_init(|| {
+        std::env::var("VICTORY_LONG_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50_000)
+    })
+}
+
+/// A frame that took 50 ms or more from the present before it, with what
+/// its own time went to (counters the second's line takes and clears are
+/// read here as they stand: a frame across that take shows less): to find
+/// what the hitches are, by the lines around them.
+fn long_frame() {
+    static LAST: Mutex<Option<(crate::clock::Instant, [u64; 6])>> = Mutex::new(None);
+    static TOLD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = crate::clock::Instant::now();
+    let counts = [
+        SUBMISSION_US[0].load(Ordering::Relaxed),
+        SUBMISSION_US[1].load(Ordering::Relaxed),
+        PREPARING[0].load(Ordering::Relaxed),
+        PREPARING[1].load(Ordering::Relaxed),
+        PREPARING[2].load(Ordering::Relaxed),
+        PREPARING[3].load(Ordering::Relaxed),
+    ];
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, before)) = last.replace((now, counts)) {
+        let ms = now.duration_since(at).as_secs_f64() * 1000.0;
+        if ms >= 50.0 && TOLD.fetch_add(1, Ordering::Relaxed) < long_frames_told() {
+            let d: Vec<u64> = counts
+                .iter()
+                .zip(before)
+                .map(|(&c, b)| if c >= b { c - b } else { c })
+                .collect();
+            tracing::info!(
+                ms = crate::two(ms),
+                preparing_ms = crate::two(d[0] as f64 / 1000.0),
+                gpu_wait_ms = crate::two(d[1] as f64 / 1000.0),
+                copy_ms = crate::two(d[2] as f64 / 1000.0),
+                copy_mb = crate::two(d[3] as f64 / 1e6),
+                texture_ms = crate::two(d[4] as f64 / 1000.0),
+                texture_mb = crate::two(d[5] as f64 / 1e6),
+                "long frame"
+            );
+        }
     }
 }

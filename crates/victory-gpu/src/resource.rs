@@ -866,21 +866,77 @@ pub(crate) extern "system" fn allocation_info(
         unsafe { std::slice::from_raw_parts(descs, count as usize) }
     };
     // SAFETY: the caller passes room for the value.
-    unsafe { out.write(place(descs.iter(), |_, _| ())) };
+    unsafe { out.write(place(descs.iter().copied(), |_, _| ())) };
     out
 }
 
-/// The newer description: the plain one, then a sampler feedback mip
-/// region (width, height, depth).
+/// The newer description (`D3D12_RESOURCE_DESC1`): the plain one's fields,
+/// then a sampler feedback mip region (width, height, depth). The region
+/// starts in the four bytes of padding the plain description ends with, so
+/// this one is 64 bytes and those of a row lie 64 bytes apart. (Not the
+/// plain one with the region after it, which is 72: as that,
+/// [`allocation_info2`] read every description after the first 8 bytes
+/// further on than it lies, for each one before it.)
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResourceDesc1 {
-    desc: ResourceDesc,
+    dimension: u32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: u32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: u32,
+    flags: u32,
     mip_region: [u32; 3],
 }
-const _: () = assert!(size_of::<ResourceDesc1>() == 72);
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+// Field for field the host's own type.
+#[cfg(windows)]
+const _: () = {
+    use std::mem::offset_of;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1 as Host;
+    assert!(size_of::<ResourceDesc1>() == size_of::<Host>());
+    assert!(align_of::<ResourceDesc1>() == align_of::<Host>());
+    assert!(offset_of!(ResourceDesc1, dimension) == offset_of!(Host, Dimension));
+    assert!(offset_of!(ResourceDesc1, alignment) == offset_of!(Host, Alignment));
+    assert!(offset_of!(ResourceDesc1, width) == offset_of!(Host, Width));
+    assert!(offset_of!(ResourceDesc1, height) == offset_of!(Host, Height));
+    assert!(offset_of!(ResourceDesc1, depth_or_array_size) == offset_of!(Host, DepthOrArraySize));
+    assert!(offset_of!(ResourceDesc1, mip_levels) == offset_of!(Host, MipLevels));
+    assert!(offset_of!(ResourceDesc1, format) == offset_of!(Host, Format));
+    assert!(offset_of!(ResourceDesc1, sample_count) == offset_of!(Host, SampleDesc.Count));
+    assert!(offset_of!(ResourceDesc1, sample_quality) == offset_of!(Host, SampleDesc.Quality));
+    assert!(offset_of!(ResourceDesc1, layout) == offset_of!(Host, Layout));
+    assert!(offset_of!(ResourceDesc1, flags) == offset_of!(Host, Flags));
+    assert!(offset_of!(ResourceDesc1, mip_region) == offset_of!(Host, SamplerFeedbackMipRegion));
+};
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
 
 /// Where one resource goes in [`allocation_info2`]'s placement.
 #[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo1 {
     offset: u64,
     alignment: u64,
@@ -897,13 +953,11 @@ pub(crate) extern "system" fn allocation_info2(
     descs: *const ResourceDesc1,
     each: *mut AllocationInfo1,
 ) -> *mut AllocationInfo {
-    let descs = if descs.is_null() {
-        &[][..]
-    } else {
-        // SAFETY: the title passes `count` descriptions.
-        unsafe { std::slice::from_raw_parts(descs, count as usize) }
-    };
-    let total = place(descs.iter().map(|d| &d.desc), |i, info| {
+    let count = if descs.is_null() { 0 } else { count as usize };
+    // SAFETY: the title passes `count` descriptions, 64 bytes apart (read as
+    // bytes: nothing here needs them aligned).
+    let descs = (0..count).map(|i| unsafe { descs.add(i).read_unaligned() }.plain());
+    let total = place(descs, |i, info| {
         if !each.is_null() {
             // SAFETY: the title passes room for `count` entries.
             unsafe { each.add(i).write(info) };
@@ -916,8 +970,8 @@ pub(crate) extern "system" fn allocation_info2(
 
 /// Resources placed one after another: the whole footprint, telling `each`
 /// where every resource goes. Unknown sizes give the documented `u64::MAX`.
-fn place<'a>(
-    descs: impl Iterator<Item = &'a ResourceDesc>,
+fn place(
+    descs: impl Iterator<Item = ResourceDesc>,
     mut each: impl FnMut(usize, AllocationInfo1),
 ) -> AllocationInfo {
     let mut total = AllocationInfo {
@@ -925,7 +979,7 @@ fn place<'a>(
         alignment: KIB_64,
     };
     for (i, desc) in descs.enumerate() {
-        let Some(one) = footprint(desc) else {
+        let Some(one) = footprint(&desc) else {
             tracing::warn!(?desc, "no size for this resource");
             each(
                 i,
@@ -2312,42 +2366,142 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// 238), and the queue was refused from the first world frame on. With
 /// their room kept, the queue stops that much earlier while the world
 /// loads and gets it back as the targets are made.
+#[cfg(any(windows, test))]
+const TARGETS_ROOM_MOST: u64 = 3221225472;
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_MS: u64 = 20_000;
+#[cfg(any(windows, test))]
+const TARGETS_SETTLE_STEP: u64 = 64 << 20;
+/// Lower settle floor once the world is actively drawing: above the ~652 MiB
+/// pre-world footprint and below Series S 720p (~1.0-1.25 GiB) and Series X
+/// 1080p (~1.45-1.53 GiB) in-world footprints (neither of which reaches
+/// `TARGETS_ROOM_MOST / 2` = 1,536 MiB).
+#[cfg(any(windows, test))]
+const TARGETS_WORLD_FLOOR: u64 = 768 << 20;
+/// Average draws per frame that distinguish an active world from menus,
+/// pause/map screens, and loading transitions (~7-85 draws/frame in menus,
+/// ~250-420 in pause/reload screens, vs 1,050-7,500+ in gameplay).
+#[cfg(any(windows, test))]
+const WORLD_DRAWS_PER_FRAME: u64 = 1_000;
+/// Duration below [`WORLD_DRAWS_PER_FRAME`] before treating the title as
+/// having left the world (restoring the full pre-world reserve for the next load,
+/// unless it has latched: [`TargetsRoomTracker::latched`]).
+#[cfg(any(windows, test))]
+const WORLD_LEAVE_MS: u64 = 5_000;
+/// Minimum frames between draw-rate samples to avoid single-frame jitter.
+#[cfg(any(windows, test))]
+const WORLD_SAMPLE_FRAMES: u64 = 10;
+
+#[cfg(any(windows, test))]
+struct TargetsRoomTracker {
+    last_targets: u64,
+    grew_at: u64,
+    sample_frames: u64,
+    sample_drawn: u64,
+    world_since: Option<u64>,
+    non_world_since: Option<u64>,
+    in_world: bool,
+    /// Set when [`Self::kept`] first gives 0 because the targets have settled
+    /// (upstream 0627ba69's `SETTLED`). From then on `kept` gives 0 whatever the
+    /// targets and the draws do: a later growth during play, and a return to a
+    /// menu or a reload, do not bring the reserve back.
+    latched: bool,
+}
+
+#[cfg(any(windows, test))]
+impl TargetsRoomTracker {
+    const fn new() -> Self {
+        Self {
+            last_targets: 0,
+            grew_at: 0,
+            sample_frames: 0,
+            sample_drawn: 0,
+            world_since: None,
+            non_world_since: None,
+            in_world: false,
+            latched: false,
+        }
+    }
+
+    fn kept(&mut self, targets: u64, frames: u64, drawn: u64, now: u64) -> u64 {
+        if self.latched {
+            return 0;
+        }
+        if targets >= self.last_targets.saturating_add(TARGETS_SETTLE_STEP) {
+            self.last_targets = targets;
+            self.grew_at = now;
+        } else if targets.saturating_add(TARGETS_SETTLE_STEP) <= self.last_targets {
+            self.last_targets = targets;
+        }
+
+        let df = frames.saturating_sub(self.sample_frames);
+        if df >= WORLD_SAMPLE_FRAMES {
+            let avg_draws = drawn.saturating_sub(self.sample_drawn) / df;
+            self.sample_frames = frames;
+            self.sample_drawn = drawn;
+            if avg_draws >= WORLD_DRAWS_PER_FRAME {
+                self.non_world_since = None;
+                let ws = *self.world_since.get_or_insert(now);
+                if now.saturating_sub(ws) >= TARGETS_SETTLE_MS {
+                    self.in_world = true;
+                }
+            } else {
+                self.world_since = None;
+                let nws = *self.non_world_since.get_or_insert(now);
+                if now.saturating_sub(nws) >= WORLD_LEAVE_MS {
+                    self.in_world = false;
+                }
+            }
+        }
+
+        let settled = now.saturating_sub(self.grew_at) >= TARGETS_SETTLE_MS;
+        let above_legacy = targets >= TARGETS_ROOM_MOST / 2;
+        let above_world = self.in_world && targets >= TARGETS_WORLD_FLOOR;
+        if settled && (above_legacy || above_world) {
+            self.latched = true;
+            0
+        } else {
+            TARGETS_ROOM_MOST.saturating_sub(targets)
+        }
+    }
+}
+
+/// The reserve [`TargetsRoomTracker::kept`] gives for what the targets hold
+/// now. Once it has latched to 0 it stays 0, and callers read that without
+/// the tracker's lock: [`room`] asks at each pass of `heap_textures` and every
+/// 32 MiB it uploads, not only through [`room_flags_lately`]'s 100 ms cache.
 #[cfg(windows)]
 pub(crate) fn targets_room_kept() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    let most = 3221225472;
-    let settle = 20000;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    // `TargetsRoomTracker::latched` as stored under the lock, where it is set
+    // and never cleared; nothing else is read with it. Seen set, 0 is what the
+    // tracker would give; seen clear late, the lock is taken and it gives 0.
+    static LATCHED: AtomicBool = AtomicBool::new(false);
+    if LATCHED.load(Relaxed) {
+        return 0;
+    }
     // Every host texture's bytes less those of the copies the title fills.
     let targets = HOST_TEXTURES[1]
         .load(Relaxed)
         .saturating_sub(KINDS[1].load(Relaxed));
-    // Once render targets have settled (no >= 64 MiB growth for `settle` ms),
-    // latch the reserve permanently to 0 so later small RT resizes during play
-    // do not suddenly re-impose a ~1.2 GiB phantom reserve and trigger full-table
-    // eviction sweeps while gigabytes of VRAM remain free.
-    static GREW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-    static SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if SETTLED.load(Relaxed) {
-        return 0;
+    // Once render targets have settled (no >= 64 MiB growth for `TARGETS_SETTLE_MS`),
+    // return the unused reserve back to the texture budget (Vertex / HotScarlett), and
+    // latch it there for good (0627ba69) so later small RT resizes during play do not
+    // re-impose a ~1.2 GiB phantom reserve and trigger full-table eviction sweeps while
+    // gigabytes of VRAM remain free.
+    static TRACKER: std::sync::Mutex<TargetsRoomTracker> =
+        std::sync::Mutex::new(TargetsRoomTracker::new());
+    let mut tracker = TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = tracker.kept(
+        targets,
+        crate::frame::current(),
+        crate::draw::drawn(),
+        crate::host::now_ms(),
+    );
+    if tracker.latched {
+        LATCHED.store(true, Relaxed);
     }
-    const STEP: u64 = 64 << 20;
-    let now = crate::host::now_ms();
-    let (last, since) = (GREW[0].load(Relaxed), GREW[1].load(Relaxed));
-    let (last, since) = if targets >= last.saturating_add(STEP) {
-        (targets, now)
-    } else if targets.saturating_add(STEP) <= last {
-        (targets, since)
-    } else {
-        (last, since)
-    };
-    GREW[0].store(last, Relaxed);
-    GREW[1].store(since, Relaxed);
-    if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
-        SETTLED.store(true, Relaxed);
-        0
-    } else {
-        most.saturating_sub(targets)
-    }
+    kept
 }
 
 /// [`room`] as it was at most a tenth of a second ago, for a question
@@ -6050,6 +6204,155 @@ mod tests {
         assert_eq!(family(66), 66);
     }
 
+    #[test]
+    fn targets_room_settles_at_720p_but_not_pre_world() {
+        const MIB: u64 = 1 << 20;
+
+        // 1. High-res menu/loading/pause screen holding 1,100 MiB (between 768 and 1,536 MiB)
+        //    with low menu (~80 draws/f) or pause/reload (~400 draws/f) draw counts must NOT
+        //    release the reserve early.
+        let mut menu = TargetsRoomTracker::new();
+        assert_eq!(
+            menu.kept(1_100 * MIB, 0, 0, 1_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+        assert_eq!(
+            menu.kept(1_100 * MIB, 300, 300 * 80, 31_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+        assert_eq!(
+            menu.kept(1_100 * MIB, 600, 300 * 80 + 300 * 400, 61_000),
+            TARGETS_ROOM_MOST - 1_100 * MIB
+        );
+
+        // 2. Series S 720p in-world sequence (~1,260 MiB, ~1,200-3,500 draws/frame):
+        //    stays reserved while settling, releases at 20 s and latches there (0627ba69):
+        //    stays released in smaller interiors (~1,200 draws/f), after a +64 MiB growth,
+        //    and after 5 s back in a menu/reload (<1,000 draws/frame).
+        let mut s720 = TargetsRoomTracker::new();
+        // Pre-world menu (652 MiB, 80 draws/f)
+        assert_eq!(
+            s720.kept(652 * MIB, 10, 800, 1_000),
+            TARGETS_ROOM_MOST - 652 * MIB
+        );
+        // First world frame jumps to 1,260 MiB and >=1,000 draws/f
+        let mut frames = 20u64;
+        let mut drawn = 800 + 10 * 3_500;
+        assert_eq!(
+            s720.kept(1_260 * MIB, frames, drawn, 10_000),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // 19.999 s later: still reserved
+        frames += 300;
+        drawn += 300 * 3_500;
+        assert_eq!(
+            s720.kept(1_260 * MIB, frames, drawn, 29_999),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // At 20.000 s: both targets and world settled -> released to 0, and latched
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(s720.kept(1_260 * MIB, frames, drawn, 30_000), 0);
+        assert!(s720.latched);
+        // Small interior (~1,200 draws/f) and slow <64 MiB creep stay released
+        frames += 150;
+        drawn += 150 * 1_200;
+        assert_eq!(s720.kept(1_320 * MIB, frames, drawn, 36_000), 0);
+        // Latched: crossing the +64 MiB step no longer re-arms the reserve
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 40_000), 0);
+        frames += 10;
+        drawn += 10 * 3_500;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 60_000), 0);
+        // Latched: leaving the world to a menu/save reload (<1,000 draws/f for 5 s) no
+        // longer restores the reserve either
+        frames += 10;
+        drawn += 10 * 400;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 61_000), 0);
+        frames += 150;
+        drawn += 150 * 80;
+        assert_eq!(s720.kept(1_324 * MIB, frames, drawn, 66_000), 0);
+
+        // 3. Legacy 1080p/1440p path (>=1,536 MiB) behaves identically to main even without world flag.
+        let mut hi = TargetsRoomTracker::new();
+        assert_eq!(
+            hi.kept(2_350 * MIB, 0, 0, 10_000),
+            TARGETS_ROOM_MOST - 2_350 * MIB
+        );
+        assert_eq!(hi.kept(2_350 * MIB, 0, 0, 30_000), 0);
+        // and latches as upstream's `SETTLED` does: a later growth of 100 MiB keeps 0
+        assert_eq!(hi.kept(2_450 * MIB, 0, 0, 31_000), 0);
+
+        // 4. Before the reserve has latched, a +64 MiB growth still restarts the 20 s and
+        //    leaving the world still takes the 768 MiB floor away.
+        let mut early = TargetsRoomTracker::new();
+        // In the world (3,500 draws/f) from 10 s, at 1,260 MiB
+        frames = 10;
+        drawn = 10 * 3_500;
+        assert_eq!(
+            early.kept(1_260 * MIB, frames, drawn, 10_000),
+            TARGETS_ROOM_MOST - 1_260 * MIB
+        );
+        // +64 MiB at 25 s: the 20 s start again there
+        frames += 450;
+        drawn += 450 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 25_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        // 30 s: in the world for 20 s, but grown 5 s ago
+        frames += 150;
+        drawn += 150 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 30_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        // A menu (80 draws/f) from 40 s: out of the world at 45 s, as the targets reach
+        // 20 s without growth; not released, not latched
+        frames += 300;
+        drawn += 300 * 80;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 40_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        frames += 150;
+        drawn += 150 * 80;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 45_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        assert!(!early.latched);
+        // Back in the world from 50 s: released and latched 20 s on
+        frames += 150;
+        drawn += 150 * 3_500;
+        assert_eq!(
+            early.kept(1_324 * MIB, frames, drawn, 50_000),
+            TARGETS_ROOM_MOST - 1_324 * MIB
+        );
+        frames += 600;
+        drawn += 600 * 3_500;
+        assert_eq!(early.kept(1_324 * MIB, frames, drawn, 70_000), 0);
+        assert!(early.latched);
+
+        // 5. Before the world, a 1,500 MiB menu (under the 1,536 MiB legacy floor, over the
+        //    768 MiB world floor) keeps the reserve however long it stays, and does not latch.
+        let mut menu_hi = TargetsRoomTracker::new();
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 10, 10 * 80, 1_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 3_610, 3_610 * 80, 61_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert_eq!(
+            menu_hi.kept(1_500 * MIB, 7_210, 3_610 * 80 + 3_600 * 400, 121_000),
+            TARGETS_ROOM_MOST - 1_500 * MIB
+        );
+        assert!(!menu_hi.latched);
+    }
+
     type Release = extern "system" fn(This) -> u32;
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;
     type Address = extern "system" fn(This) -> u64;
@@ -6286,6 +6589,111 @@ mod tests {
         );
         allocation_info(&mut info, std::ptr::null(), 0, 1, &texture(1, 1, 999, 1));
         assert_eq!(info.size, u64::MAX);
+    }
+
+    /// Newer descriptions in a row lie 64 bytes apart, the mip region of
+    /// each in the plain description's last four bytes and the eight after
+    /// them: they are placed as their plain descriptions are.
+    #[test]
+    fn newer_descriptions_lie_64_bytes_apart() {
+        let plain = [buffer(100), texture(256, 256, 28, 0), buffer(3 * KIB_64)];
+        // As the title's memory holds them: 16 words each, the last three
+        // the region (which nothing says is zero).
+        let mut memory = [[0u32; 16]; 3];
+        for (words, d) in memory.iter_mut().zip(&plain) {
+            words[0] = d.dimension;
+            words[2] = d.alignment as u32;
+            words[3] = (d.alignment >> 32) as u32;
+            words[4] = d.width as u32;
+            words[5] = (d.width >> 32) as u32;
+            words[6] = d.height;
+            words[7] = u32::from(d.depth_or_array_size) | u32::from(d.mip_levels) << 16;
+            words[8] = d.format;
+            words[9] = d.sample_count;
+            words[10] = d.sample_quality;
+            words[11] = d.layout;
+            words[12] = d.flags;
+            words[13..].copy_from_slice(&[0x1111_1111, 0x2222_2222, 0x3333_3333]);
+        }
+        assert_eq!(size_of_val(&memory), 3 * 64);
+        let none = AllocationInfo {
+            size: 0,
+            alignment: 0,
+        };
+        let nowhere = AllocationInfo1 {
+            offset: 0,
+            alignment: 0,
+            size: 0,
+        };
+        let mut expected = none;
+        allocation_info(&mut expected, std::ptr::null(), 0, 3, plain.as_ptr());
+        let (mut total, mut each) = (none, [nowhere; 3]);
+        let descs = memory.as_ptr().cast::<ResourceDesc1>();
+        allocation_info2(&mut total, std::ptr::null(), 0, 3, descs, each.as_mut_ptr());
+        assert_eq!(total, expected);
+        let second = footprint(&plain[1]).unwrap();
+        assert_eq!(
+            each,
+            [
+                AllocationInfo1 {
+                    offset: 0,
+                    alignment: KIB_64,
+                    size: KIB_64,
+                },
+                AllocationInfo1 {
+                    offset: KIB_64.next_multiple_of(second.alignment),
+                    alignment: second.alignment,
+                    size: second.size,
+                },
+                AllocationInfo1 {
+                    offset: (KIB_64.next_multiple_of(second.alignment) + second.size)
+                        .next_multiple_of(KIB_64),
+                    alignment: KIB_64,
+                    size: 3 * KIB_64,
+                },
+            ]
+        );
+        assert_eq!(total.size, each[2].offset + each[2].size);
+        // The same at an address that is no multiple of 8, and without the
+        // places asked for.
+        #[repr(align(8))]
+        struct Shifted([u32; 1 + 3 * 16]);
+        let mut shifted = Shifted([0; 1 + 3 * 16]);
+        shifted.0[1..].copy_from_slice(memory.as_flattened());
+        let descs = shifted.0[1..].as_ptr().cast::<ResourceDesc1>();
+        assert_eq!(descs as usize % 8, 4);
+        let (mut again, mut each_again) = (none, [nowhere; 3]);
+        allocation_info2(
+            &mut again,
+            std::ptr::null(),
+            0,
+            3,
+            descs,
+            each_again.as_mut_ptr(),
+        );
+        assert_eq!((again, each_again), (total, each));
+        let mut alone = none;
+        allocation_info2(
+            &mut alone,
+            std::ptr::null(),
+            0,
+            3,
+            descs,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(alone, total);
+        // None at all: nothing is read.
+        let mut empty = none;
+        let no_descs = std::ptr::null();
+        allocation_info2(
+            &mut empty,
+            std::ptr::null(),
+            0,
+            3,
+            no_descs,
+            std::ptr::null_mut(),
+        );
+        assert_eq!(empty.size, 0);
     }
 
     #[test]

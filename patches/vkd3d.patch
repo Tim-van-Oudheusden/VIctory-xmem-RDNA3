@@ -135,7 +135,7 @@ index 8894a6e..27f4aa3 100644
  
  static bool convert_copy_mode(
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
-index 2fa163c..151b621 100644
+index 2fa163c..f85b42f 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
 @@ -44,11 +44,14 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
@@ -765,7 +765,17 @@ index 2fa163c..151b621 100644
  
                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
-@@ -17976,6 +18222,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
+@@ -15204,7 +15450,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_IASetVertexBuffers(d3d12_comman
+ 
+     dyn_state->dirty_flags |= VKD3D_DYNAMIC_STATE_VERTEX_BUFFER_STRIDE;
+ 
+-    vbo_invalidate_mask = ((1u << view_count) - 1u) << start_slot;
++    /* A full-range binding starts at slot zero and invalidates every slot. */
++    vbo_invalidate_mask = view_count == 32 ? UINT32_MAX : ((1u << view_count) - 1u) << start_slot;
+     dyn_state->dirty_vbos |= vbo_invalidate_mask;
+ 
+     if (invalidate)
+@@ -17976,6 +18223,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
          resolve_args.dst_va = scratch.va;
          resolve_args.invert = operation != D3D12_PREDICATION_OP_EQUAL_ZERO;
  
@@ -785,7 +795,7 @@ index 2fa163c..151b621 100644
          VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                  predicate_ops->vk_resolve_pipeline));
          d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
-@@ -22508,10 +22767,14 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
+@@ -22508,10 +22768,14 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
  
      if (sync & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT) /* PREDICATION is alias for EXECUTE_INDIRECT */
      {
@@ -803,7 +813,7 @@ index 2fa163c..151b621 100644
      }
  
      if (sync & D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE)
-@@ -22564,13 +22827,15 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
+@@ -22564,13 +22828,15 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
      }
      if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)
      {
@@ -824,7 +834,7 @@ index 2fa163c..151b621 100644
      }
  
      if (access & D3D12_BARRIER_ACCESS_COPY_DEST)
-@@ -22792,13 +23057,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
+@@ -22792,13 +23058,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
  {
@@ -893,7 +903,7 @@ index 2fa163c..151b621 100644
  
      if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
      {
-@@ -25513,10 +25826,41 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+@@ -25513,10 +25827,41 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
      }
  
      if (pool->barriers_count)
@@ -935,7 +945,7 @@ index 2fa163c..151b621 100644
      VK_CALL(vkEndCommandBuffer(cmd));
  
      *vk_cmd_buffer = cmd;
-@@ -25668,7 +26012,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+@@ -25668,7 +26013,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
      VkLatencySubmissionPresentIdNV latency_submit_present_info;
      VkSemaphoreSubmitInfo transition_wait_semaphore_info;
      struct dxgi_vk_swap_chain *low_latency_swapchain;
@@ -944,7 +954,7 @@ index 2fa163c..151b621 100644
      VkSemaphoreSubmitInfo *binary_semaphore_info;
      bool stagger_submissions, is_first, is_last;
      VkSemaphoreSubmitInfo wait_semaphore_info;
-@@ -25678,6 +26022,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+@@ -25678,6 +26023,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
      bool need_fallback_wait_semaphore;
      VKD3D_UNUSED bool debug_capture;
      bool serialize_transition;
@@ -952,7 +962,7 @@ index 2fa163c..151b621 100644
      uint32_t num_submits;
      VkQueue vk_queue;
      unsigned int i;
-@@ -25723,8 +26068,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+@@ -25723,8 +26069,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
      memset(submit_desc, 0, sizeof(submit_desc));
      num_submits = 0;
      serialize_transition = false;
@@ -965,7 +975,7 @@ index 2fa163c..151b621 100644
      {
          /* The transition cmd must happen in-order, since with the advanced aliasing model in D3D12,
           * it is enough to separate aliases with an ExecuteCommandLists.
-@@ -25822,18 +26170,53 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+@@ -25822,18 +26171,53 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
                      break;
          }
  
@@ -1024,7 +1034,7 @@ index 2fa163c..151b621 100644
          {
              submit->waitSemaphoreInfoCount = 1;
              submit->pWaitSemaphoreInfos = transition_semaphore;
-@@ -25911,6 +26294,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+@@ -25911,6 +26295,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
              ERR("Failed to submit queue(s), vr %d.\n", vr);
          }
  

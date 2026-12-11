@@ -6571,6 +6571,43 @@ All 10 most recent open PRs were by `tommiehansen` (`delacor`'s newest open PR i
   - **Measured vs Stage 2 (`20261211-095122-rt-buildwatch`):** Raw avg **`48.3` vs `48.2 FPS`** (`15,950` vs `15,890` f), median **`20.5` vs `20.5 ms`**, p90 **`24.8` vs `25.2 ms` (`-0.4 ms`)**, p95 **`26.2` vs `26.7 ms` (`-0.5 ms`)**, p99 **`30.8` vs `30.8 ms`**, 1% low **`32.5` vs `32.5`**, 0.1% low `21.1` vs `23.0`, longest **`92.7` vs `98.1 ms`** (`0` `>100 ms`), `>25 ms` windows **`5` vs `8`**, `preparing_ms` **`3.70` vs `3.79 ms`** (new low), `gpu_wait_ms` **`7.46` vs `7.59 ms`**, peak VRAM/RAM **`15.7 / 4.5 GB`** (vs `15.9 / 4.7 GB`), startup `n=4096` pipeline restore **`8.7 s` vs `10.1 s` (`-1.4 s` with `#1053`)**, OLS@6.5k `21.24` vs `20.93 ms` (`last65w` at `-378` fewer draws `6,391` with one `26.49 ms / 6.5k` traffic window — within run-to-run traffic RNG spread), `0` clock gaps `>1.4 s`, **`0` errors**, **`0` clamped tris**, **`0` HWRT losses** (`77.68M` instances), `mouse: raw mouse input on its own thread (VICTORY_MOUSE_SINK)` active, spotless screenshot.
 - **1-min live FrameGen direct smoke test (`20261211-141919-rt-conf`, `play-1057-fg-direct-smoke.log`, `VICTORY_FIDELITYFX_FRAMEGEN=1`, `DIRECT=1`):** Confirmed `select_provider` queried live `amd_fidelityfx_framegeneration_dx12.dll` with RX 7900 XT `ID3D12Device`, cleanly fell back to `provider="3.1.6" with_device=false`, generated frames (`rendered=3 generated=3 presents=6`), `0` errors, clean exit.
 
+---
+
+## Nightvertex PR Audit (`#1060`–`#1071`, `FORK_TRANSLATOR_REVISION=20`, `4f67b3f3`)
+
+Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based on `origin/main` `8ee35728`) line-by-line against `unstable` (`27a859f8`, which includes HDR10/Wayland/VRR and Intel XeSS `#1045`).
+
+### Merged (`9` PRs, `16` commits preserving original Git authorship)
+- **`#1060` (`36931c5b`, `nightvertex`):** Clamp `walked_window` in `crates/victory-gpu/src/draw.rs` to the indirect buffer's end instead of overshooting past it.
+- **`#1061` (`3ad2bb75`, `nightvertex`, Co-authored-by `ExzoTikStyle`):** Fix `ResourceDesc1` ABI size (`64` bytes) and `allocation_info2` description stride in `crates/victory-gpu/src/resource.rs`.
+- **`#1062` (`7120e7ad`, `nightvertex`, Co-authored-by `niiniiniintje`):** Bound impulse-response reads in `crates/victory-hle/src/modules/dsp.rs` (`MAX_IR_FLOATS = 0x8_0000`).
+- **`#1067` (`76f61361` `ratatrampa007`, `548386fc` `nightvertex`):** Gate the `768 MiB` `targets_room_kept()` floor on active world draws and keep the lock-free `LATCHED` state inside the tracker (`crates/victory-gpu/src/resource.rs`).
+- **`#1068` (`acad1a84` `Jojonobody2`, `65bc588d` `Oliwier Kulczycki`):** Emit a dedicated `long frame` breakdown line (`ms`, `preparing_ms`, `gpu_wait_ms`, `copy_ms`, `copy_mb`, `texture_ms`, `texture_mb`) for frames `>= 50 ms`, capped by `VICTORY_LONG_FRAMES` (default `50,000`, `crates/victory-gpu/src/host.rs`).
+- **`#1069` (`58cdfcea`, `Serph91P`):** Add opt-in `VICTORY_METER_OCCLUDED=1` so the frame meter can continue counting frames when the game window is covered (`crates/victory-gpu/src/host.rs`, `README.md`).
+- **`#1070` (`2a1b2f00`, `nightvertex`):** Mark a placed page as taken (`taken.max(1)`) in `Memory::place` (`crates/victory-gpu/src/memory.rs`) so it is not uploaded whole a second time.
+- **`#1066` (`bf0cb2a7`, `fe4a0576`, `02ee5b61`, `9e11d78c`, `c72ba840`, `1245c435`, `Tommie Hansen`):** Prune unreachable CFG blocks before SSA, reuse structural/dominator tables with a sparse fallback on dead-block namespaces, and bump `FORK_TRANSLATOR_REVISION` **`19 → 20`** (`crates/victory-shader/src/ir.rs`, `structure.rs`, `crates/victory-gpu/src/fork.rs`). `BREAKING CHANGE`: requires `./run.sh shaders && ./run.sh warm` (active pipeline cache key `931627d1d5e139ea`).
+- **`#1071` (`4f67b3f3`, `delacor`):** Fix 32-bit shift UB in `vkd3d-proton`'s `IASetVertexBuffers` (`view_count == 32 ? UINT32_MAX : ...`) in `patches/vkd3d.patch` (applied to `deps/vkd3d/libs/vkd3d/command.c` and rebuilt via `./setup.sh vkd3d`).
+
+### Held Back (`3` PRs — not merged)
+- **`#1063` (`fix(gpu): keep the joint between submissions taken along on one queue`):** Reverts `0627ba69`'s same-queue join skip by default (`+8.6` GPU joints/frame, `+5.5` full host waits/frame on author's route) with no observed fault, was measured only at a 30 FPS cap on software RT (`VICTORY_HW_RT=0`), and does not cover `bca82452`'s singleton fast path in `queue/behind.rs` on `unstable`.
+- **`#1064` (`fix(gpu): record an aliasing barrier before a texture's first upload`):** Reverts `0627ba69`'s removal of `D3D12_RESOURCE_BARRIER_TYPE_ALIASING` before first texture uploads by default without an observed fault or isolated measurement; in `vkd3d-proton`, an aliasing barrier forces a full `ALL_COMMANDS` GPU drain and RTAS-batch flush on every direct-queue first upload (including committed textures) while leaving `texture::ahead` unchanged.
+- **`#1065` (`fix(gpu): make the title's cache sync (slot 129) a wait again`):** Reverts `ffc372b4`'s non-RT no-op on command-list slot 129 (`sync_cache`) by default to a global UAV barrier without an observed fault or isolated cost measurement.
+
+### Offline Checks, Shader Rebuild & Regression Benchmark (`4f67b3f3`)
+- **Offline & Wine suites (`0` failures across all suites):** `./setup.sh vkd3d` rebuilt cleanly; portable Rust `victory-core` `46/46`, `victory-shader` `335/335`, plus `victory-pe`, `victory-formats`, `victory-game`, `victory-pipeline`; Wine `victory-gpu` **`662/662`**, `victory-hle` **`298/298`**.
+- **Shader translation & early warm (`FORK_TRANSLATOR_REVISION=20`, key `931627d1d5e139ea`):** `./run.sh shaders` (`local/run/shaders-nv-rev20.log`: `25,694` shaders in `116 s`, `0` new failures), `./run.sh warm` (`local/run/warm-nv-rev20.log`: `6,188/6,188` early pipelines in `16 s`, `0` refused/hung).
+- **Pre-run expectation `[inference]`:** Frame-time parity with `8b938fe9` / Stage 2 (`56d940f7`: `48.2–48.3` raw FPS, `20.93–21.24 ms` OLS@6.5k, `20.5 ms` median, `32.5` 1% low, `0` errors), plus `#1068` `long frame` lines firing cleanly for any `>= 50 ms` frame and `#1066` rev-20 shaders rendering with zero visual or HWRT regressions.
+- **6-min BuildWatch 1440p RT `downtown` (`20261211-172715-rt-buildwatch`, `play-nv-prs-bench-6m.log`, `samples-20261211-172716.csv`, go `2026-12-11T16:27:56Z`, `BENCH_NO_RESTART=1`):**
+  - **Measured vs `8b938fe9` (`20261211-141046-rt-buildwatch`) / Stage 2 (`20261211-095122-rt-buildwatch`):**
+    - Raw avg **`48.2` vs `48.3 / 48.2 FPS`** (`15,893` frames / `330 s`; `71` full route windows `47.8` mean at `6,803` draws/f; `65` skip-30s windows `mean_draws=6,808.9`, `mean_ms=21.34`, slope `1.41 ms/1k`).
+    - Draws-normalized **`OLS@6.5k = 20.90 ms (47.85 FPS)`** skip-30s (vs `21.24 ms` on `8b938fe9`, `20.93 ms` on Stage 2 — parity / slight edge within run variance).
+    - Median **`20.5` vs `20.5 / 20.5 ms`**, p90 **`25.0` vs `24.8 / 25.2 ms`**, p95 **`26.3` vs `26.2 / 26.7 ms`**, p99 **`31.3` vs `30.8 / 30.8 ms`**.
+    - Lows & spikes: 1% low **`32.0` vs `32.5 / 32.5`**, 0.1% low **`22.1` vs `21.1 / 23.0`**, lowest 1 s **`36.1` vs `32.4` (`+3.7 FPS`)**, longest frame **`79.4` vs `92.7 / 98.1 ms`**, `>50 / >100 ms` **`7 / 0` vs `13 / 0`** (`#1068` logged all `7` `>= 50 ms` frames cleanly with per-phase breakdown).
+    - CPU / GPU / memory: `preparing_ms` **`3.77` (`3.87` skip-30s)** vs `3.70 / 3.79 ms`, `gpu_wait_ms` **`7.40` (`7.27` skip-30s)** vs `7.46 / 7.59 ms`, `copy_ms` `0.62 ms`, card busy `99.6 %` (`sysfs gpu_busy 97.9%`, `215.5 W`, `sclk 2,727 MHz`, `mclk 1,249 MHz`), peak VRAM/RAM **`15.3 / 4.5 GB`** (vs `15.7 / 4.5 GB`).
+    - Streaming & stability: `picked_textures` `longest_touch_wait_ms=0.0`, `longest_settle_ms=0.0`, `longest_page_move_ms=0.0`, `longest_print_parts_ms=1.10,2.13,2.60`; `texture_late` `written_to_shown` route-delta mean **`26.62 ms`**; **`0` clock gaps `> 1.4 s`**, **`0` log `ERROR`s**, **`0` clamped meshlet tris**, **`0` HWRT losses across `77,846,206` BLAS instances**, spotless `screenshot.png`.
+  - **What did not move / expectation notes:** Median frame time (`20.5 ms`) and raw avg (`48.2 FPS`) were unchanged as expected (this batch is correctness, diagnostics, and compiler cleanup rather than a GPU throughput pass); `1%` low (`32.0` vs `32.5`) and `p99` (`31.3` vs `30.8 ms`) sit inside normal traffic RNG variance, while worst-case spikes (`79.4 ms`, `7` `>50 ms`, `36.1` lowest 1 s) were cleaner than `8b938fe9`.
+
+
 
 
 
