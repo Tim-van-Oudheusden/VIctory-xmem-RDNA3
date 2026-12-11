@@ -1312,6 +1312,11 @@ impl Um {
     }
 }
 
+/// Whether our patched RADV driver (unified-memory extension) is active.
+pub(crate) fn available() -> bool {
+    get().is_some()
+}
+
 /// Whether the driver says its card runs the console's ray-tracing node test
 /// and its shader compiler makes the instruction of the translator's
 /// operation for it (`victory_shader::emit::OP_BVH64_INTERSECT_RAY`). A

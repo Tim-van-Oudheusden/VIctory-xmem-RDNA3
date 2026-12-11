@@ -1,8 +1,180 @@
+diff --git a/src/amd/common/nir/ac_nir_lower_tex_coords.c b/src/amd/common/nir/ac_nir_lower_tex_coords.c
+index 67ba3a5..9b021e6 100644
+--- a/src/amd/common/nir/ac_nir_lower_tex_coords.c
++++ b/src/amd/common/nir/ac_nir_lower_tex_coords.c
+@@ -181,6 +181,9 @@ static bool
+ lower_tex_coords(nir_builder *b, nir_tex_instr *tex, nir_def **coords,
+                  const ac_nir_lower_tex_coords_options *options)
+ {
++   if (tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE && tex->is_array && tex->coord_components == 3)
++      return false;
++
+    bool progress = false;
+    if ((options->lower_array_layer_round_even || tex->sampler_dim == GLSL_SAMPLER_DIM_CUBE) &&
+        tex->is_array && tex->op != nir_texop_lod)
+diff --git a/src/amd/compiler/aco_insert_waitcnt.cpp b/src/amd/compiler/aco_insert_waitcnt.cpp
+index 1439b78..1ad29ca 100644
+--- a/src/amd/compiler/aco_insert_waitcnt.cpp
++++ b/src/amd/compiler/aco_insert_waitcnt.cpp
+@@ -976,6 +976,10 @@ deallocate_vgprs(wait_ctx& ctx, std::vector<aco_ptr<Instruction>>& instructions)
+    imm.combine(bar.imm[ffs(storage_scratch) - 1]);
+    imm.combine(bar.imm[ffs(storage_vgpr_spill) - 1]);
+ 
++   /* Only scratch stores matter, not loads or LDS stores */
++   imm =
++      wait_imm(wait_imm::unset_counter, wait_imm::unset_counter, wait_imm::unset_counter, imm.vs);
++
+    /* Waiting for all stores is pointless */
+    if (imm.vs == 0)
+       return;
+diff --git a/src/amd/compiler/aco_optimizer.cpp b/src/amd/compiler/aco_optimizer.cpp
+index 3ca5f0d..b95681d 100644
+--- a/src/amd/compiler/aco_optimizer.cpp
++++ b/src/amd/compiler/aco_optimizer.cpp
+@@ -3899,6 +3899,10 @@ apply_f2f16(opt_ctx& ctx, aco_ptr<Instruction>& instr, Instruction* parent)
+    if (!alu_opt_gather_info(ctx, parent, parent_info))
+       return nullptr;
+ 
++   /* A precise f32 result rounds to f32 before the conversion. */
++   if (parent_info.defs[0].isNoContract())
++      return nullptr;
++
+    if (parent_info.uses_insert() || parent_info.f32_to_f16)
+       return nullptr;
+ 
+@@ -4144,10 +4148,9 @@ create_fma_cb(opt_ctx& ctx, alu_opt_info& info)
+ 
+       for (unsigned comp = 0; comp < type.num_components; comp++) {
+          double val = extract_float(constant, type.bit_size, comp);
+-         /* Check if the value is a power of two. */
+-         if (fabs(val) < 1.0)
+-            return false;
+-         if (dui(val) & 0xf'ffff'ffff'ffffull)
++         /* Only a multiplication by +-1.0 is exact: by any larger power of two, the
++          * product can overflow to infinity where the fused result does not. */
++         if (fabs(val) != 1.0)
+             return false;
+       }
+ 
+@@ -4830,9 +4833,8 @@ combine_instruction(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+          add_opt(v_mul_u32_u24, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
+          add_opt(s_mul_i32, v_mad_i32_i24, 0x2, "120", and_cb<neg_mul_to_i24_cb, pop_def_cb>);
+       }
+-   } else if ((info.opcode == aco_opcode::s_add_u32 ||
+-               (info.opcode == aco_opcode::s_add_i32 && !ctx.uses[info.defs[1].tempId()])) &&
+-              ctx.program->gfx_level >= GFX9) {
++   } else if ((info.opcode == aco_opcode::s_add_u32 || info.opcode == aco_opcode::s_add_i32) &&
++              !ctx.uses[info.defs[1].tempId()] && ctx.program->gfx_level >= GFX9) {
+       add_opt(s_lshl_b32, s_lshl1_add_u32, 0x3, "102", remove_const_cb<1>);
+       add_opt(s_lshl_b32, s_lshl2_add_u32, 0x3, "102", remove_const_cb<2>);
+       add_opt(s_lshl_b32, s_lshl3_add_u32, 0x3, "102", remove_const_cb<3>);
+@@ -5704,6 +5706,10 @@ opt_split_cvt_pkrtz(opt_ctx& ctx, aco_ptr<Instruction>& instr)
+       if (!alu_opt_gather_info(ctx, parent[i], parent_info[i]))
+          return;
+ 
++      /* A precise f32 result rounds to f32 before the RTZ conversion. */
++      if (parent_info[i].defs[0].isNoContract())
++         return;
++
+       if (parent_info[i].uses_insert() || parent_info[i].f32_to_f16)
+          return;
+ 
+diff --git a/src/amd/compiler/aco_optimizer_postRA.cpp b/src/amd/compiler/aco_optimizer_postRA.cpp
+index 43ee0c4..9939de9 100644
+--- a/src/amd/compiler/aco_optimizer_postRA.cpp
++++ b/src/amd/compiler/aco_optimizer_postRA.cpp
+@@ -1115,6 +1115,19 @@ try_optimize_branching_sequence(pr_opt_ctx& ctx, aco_ptr<Instruction>& exec_copy
+          return false;
+    }
+ 
++   for (unsigned i = exec_val_idx.instr + 1; i < ctx.current_instr_idx; i++) {
++      Instruction* instr = ctx.current_block->instructions[i].get();
++      if (!instr)
++         continue;
++      for (const Operand& op : instr->operands) {
++         if (!op.isTemp() || op.getTemp() == exec_copy_op.getTemp())
++            continue;
++         if (op.physReg() + op.size() > exec_wr_def.physReg() &&
++             exec_wr_def.physReg() + exec_wr_def.size() > op.physReg())
++            return false;
++      }
++   }
++
+    /* When exec_val and exec_copy are non-adjacent, check whether there are any
+     * instructions inbetween (besides p_logical_end) which may inhibit the optimization.
+     */
+diff --git a/src/amd/compiler/aco_spill.cpp b/src/amd/compiler/aco_spill.cpp
+index 21afe26..ec5e38e 100644
+--- a/src/amd/compiler/aco_spill.cpp
++++ b/src/amd/compiler/aco_spill.cpp
+@@ -1395,7 +1395,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+       for (unsigned i = 0; i < temp.size(); i++) {
+          Temp elem = split->definitions[i].getTemp();
+          if (i < lds_slots) {
+-            bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
++            Instruction* instr =
++               bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), elem, lds_offset);
++            instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+             lds_offset += workgroup_size * 4;
+          } else if (ctx.program->gfx_level >= GFX9) {
+             bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, elem,
+@@ -1410,7 +1412,9 @@ spill_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& inst
+          }
+       }
+    } else if (lds_slots) {
+-      bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
++      Instruction* instr =
++         bld.ds(aco_opcode::ds_write_addtid_b32, bld.m0(ctx.lds_m0_zero), temp, lds_offset);
++      instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+    } else if (ctx.program->gfx_level >= GFX9) {
+       bld.scratch(aco_opcode::scratch_store_dword, Operand(v1), ctx.scratch_rsrc, temp, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
+@@ -1458,8 +1462,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+          Temp tmp = bld.tmp(v1.resize(MIN2(def.bytes() - i * 4, 4)));
+          vec->operands[i] = Operand(tmp);
+          if (i < lds_slots) {
+-            bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp), bld.m0(ctx.lds_m0_zero),
+-                   lds_offset);
++            Instruction* instr = bld.ds(aco_opcode::ds_read_addtid_b32, Definition(tmp),
++                                        bld.m0(ctx.lds_m0_zero), lds_offset);
++            instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+             lds_offset += workgroup_size * 4;
+          } else if (ctx.program->gfx_level >= GFX9) {
+             bld.scratch(aco_opcode::scratch_load_dword, Definition(tmp), Operand(v1),
+@@ -1477,7 +1482,9 @@ reload_vgpr(spill_ctx& ctx, Block& block, std::vector<aco_ptr<Instruction>>& ins
+       }
+       bld.insert(vec);
+    } else if (lds_slots) {
+-      bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
++      Instruction* instr =
++         bld.ds(aco_opcode::ds_read_addtid_b32, def, bld.m0(ctx.lds_m0_zero), lds_offset);
++      instr->ds().sync = memory_sync_info(storage_vgpr_spill, semantic_private);
+    } else if (ctx.program->gfx_level >= GFX9) {
+       bld.scratch(aco_opcode::scratch_load_dword, def, Operand(v1), ctx.scratch_rsrc, offset,
+                   memory_sync_info(storage_vgpr_spill, semantic_private));
 diff --git a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
-index a55dad3..d6b1c8c 100644
+index a55dad3..cfda70e 100644
 --- a/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_isel_setup.cpp
-@@ -478,7 +478,10 @@ init_context(isel_context* ctx, nir_shader* shader)
+@@ -276,6 +276,8 @@ skip_uniformize_merge_phi(nir_def* ssa, unsigned depth)
+          case nir_op_f2u16:
+          case nir_op_f2i32:
+          case nir_op_f2u32:
++         case nir_op_f2i32_sat:
++         case nir_op_f2u32_sat:
+          case nir_op_b2i8:
+          case nir_op_b2i16:
+          case nir_op_b2i32:
+@@ -432,6 +434,8 @@ init_context(isel_context* ctx, nir_shader* shader)
+                case nir_op_f2u16:
+                case nir_op_f2i32:
+                case nir_op_f2u32:
++               case nir_op_f2i32_sat:
++               case nir_op_f2u32_sat:
+                case nir_op_mov:
+                   if (alu_instr->def.divergent &&
+                       regclasses[alu_instr->src[0].src.ssa->index].type() == RegType::vgpr)
+@@ -478,7 +482,10 @@ init_context(isel_context* ctx, nir_shader* shader)
                 case nir_op_byte_perm_amd:
                 case nir_op_alignbyte_amd:
                 case nir_op_f2f16_ru:
@@ -14,8 +186,40 @@ index a55dad3..d6b1c8c 100644
                 case nir_op_fmul:
                 case nir_op_ffma:
                 case nir_op_fadd:
+@@ -571,6 +578,7 @@ init_context(isel_context* ctx, nir_shader* shader)
+                case nir_intrinsic_lane_permute_16_amd:
+                case nir_intrinsic_lane_permute_x16_amd:
+                case nir_intrinsic_dpp16_shift_amd:
++               case nir_intrinsic_fma_f32_to_f16_amd:
+                case nir_intrinsic_ssbo_atomic:
+                case nir_intrinsic_ssbo_atomic_swap:
+                case nir_intrinsic_global_atomic_amd:
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir.cpp b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+index 86eecae..284bca5 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir.cpp
+@@ -194,7 +194,7 @@ visit_tex(isel_context* ctx, nir_tex_instr* instr)
+       assert(!a16 && !g16);
+    }
+ 
+-   if (instr->op == nir_texop_tg4 && !has_lod && !instr->is_gather_implicit_lod)
++   if (instr->op == nir_texop_tg4 && !has_lod && !has_bias && !instr->is_gather_implicit_lod)
+       level_zero = true;
+ 
+    if (has_offset) {
+@@ -580,8 +580,8 @@ visit_tex(isel_context* ctx, nir_tex_instr* instr)
+    }
+ 
+    if (instr->op == nir_texop_tg4) {
+-      /* GFX11 supports implicit LOD, but the extension is unsupported. */
+-      assert(level_zero || ctx->options->gfx_level < GFX11);
++      /* GFX11+ supports gather4 implicit/lod/bias without offsets. */
++      assert(level_zero || !has_offset || ctx->options->gfx_level < GFX11);
+ 
+       if (has_offset) { /* image_gather4_*_o */
+          if (has_compare) {
 diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
-index 5bda755..d1ae534 100644
+index 5bda755..b9a8eba 100644
 --- a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
 @@ -2055,6 +2055,38 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
@@ -57,6 +261,50 @@ index 5bda755..d1ae534 100644
     case nir_op_sdot_4x8_iadd: {
        if (ctx->options->gfx_level >= GFX11)
           emit_idot_instruction(ctx, instr, aco_opcode::v_dot4_i32_iu8, dst, false, 0x3);
+@@ -3018,7 +3050,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+       }
+       break;
+    }
+-   case nir_op_f2i32: {
++   case nir_op_f2i32:
++   case nir_op_f2i32_sat: {
+       Temp src = get_alu_src(ctx, instr->src[0]);
+       if (instr->src[0].src.ssa->bit_size <= 32 && dst.regClass() == s1 &&
+           ctx->program->gfx_level >= GFX11_5) {
+@@ -3043,7 +3076,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+       }
+       break;
+    }
+-   case nir_op_f2u32: {
++   case nir_op_f2u32:
++   case nir_op_f2u32_sat: {
+       Temp src = get_alu_src(ctx, instr->src[0]);
+       if (instr->src[0].src.ssa->bit_size <= 32 && dst.regClass() == s1 &&
+           ctx->program->gfx_level >= GFX11_5) {
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index f7cc972..f688165 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -4431,6 +4431,19 @@ visit_intrinsic(isel_context* ctx, nir_intrinsic_instr* instr)
+       set_wqm(ctx);
+       break;
+    }
++   case nir_intrinsic_fma_f32_to_f16_amd: {
++      assert(ctx->options->gfx_level >= GFX10);
++      unsigned mode = nir_intrinsic_base(instr);
++      bool rtz = mode & 1;
++      ctx->program->needs_fp_mode_insertion |= rtz;
++      auto op = rtz ? aco_opcode::p_v_fma_mixlo_f16_rtz : aco_opcode::v_fma_mixlo_f16;
++      Temp dst = get_ssa_temp(ctx, &instr->def);
++      Temp a = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
++      Temp b = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[1].ssa));
++      Temp c = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[2].ssa));
++      bld.vop3p(op, Definition(dst), a, b, c, 0, 0)->valu().clamp = (mode & 2) != 0;
++      break;
++   }
+    case nir_intrinsic_dpp16_shift_amd: {
+       Temp src = as_vgpr(ctx, get_ssa_temp(ctx, instr->src[0].ssa));
+       Temp dst = get_ssa_temp(ctx, &instr->def);
 diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
 index 0b22c61..d94bade 100644
 --- a/src/amd/vulkan/meta/radv_meta_buffer.c
@@ -2378,7 +2626,7 @@ index e200bcb..a6fc6cb 100644
     VkResult (*cs_submit)(struct radeon_winsys_ctx *ctx, const struct radv_winsys_submit_info *submit,
                           uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
 diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
-index a47775a..cfd6520 100644
+index a47775a..f73fa16 100644
 --- a/src/amd/vulkan/radv_shader.c
 +++ b/src/amd/vulkan/radv_shader.c
 @@ -472,6 +472,17 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
@@ -2409,6 +2657,52 @@ index a47775a..cfd6520 100644
        const struct nir_lower_sysvals_to_varyings_options sysvals_to_varyings = {
           .point_coord = true,
           .primitive_id = nir->info.stage == MESA_SHADER_FRAGMENT,
+@@ -2767,6 +2781,36 @@ radv_shader_binary_get_layout(struct radv_shader_binary_legacy *binary)
+    return layout;
+ }
+ 
++static void
++radv_log_shader_va(const struct radv_shader *shader)
++{
++   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
++   static FILE *file;
++   static bool tried;
++   const char *path = getenv("RADV_SHADER_VA_LOG");
++   if (!path || !*path)
++      return;
++   uint32_t hash = 0x811c9dc5u;
++   const uint8_t *code = (const uint8_t *)shader->code;
++   if (code) {
++      for (uint32_t i = 0; i < shader->code_size; i++)
++         hash = (hash ^ code[i]) * 0x01000193u;
++   }
++   struct timespec now;
++   clock_gettime(CLOCK_MONOTONIC, &now);
++   simple_mtx_lock(&lock);
++   if (!tried) {
++      tried = true;
++      file = fopen(path, "a");
++   }
++   if (file) {
++      fprintf(file, "%lld.%09ld pid %d va 0x%" PRIx64 " size 0x%x code %08x stage %d\n", (long long)now.tv_sec,
++              now.tv_nsec, (int)getpid(), shader->va, shader->code_size, hash, (int)shader->info.stage);
++      fflush(file);
++   }
++   simple_mtx_unlock(&lock);
++}
++
+ static bool
+ radv_shader_binary_upload(struct radv_device *device, const struct radv_shader_binary *binary,
+                           struct radv_shader *shader, void *dest_ptr)
+@@ -3169,6 +3213,8 @@ radv_shader_create_uncached(struct radv_device *device, const struct radv_shader
+       goto out;
+    }
+ 
++   radv_log_shader_va(shader);
++
+    /* Precompute register values for faster emission. */
+    radv_precompute_registers(device, shader);
+ 
 diff --git a/src/amd/vulkan/radv_um.h b/src/amd/vulkan/radv_um.h
 new file mode 100644
 index 0000000..2ff8b91
@@ -7118,6 +7412,36 @@ index bf1236b..c0da0f5 100644
  };
  
  static inline struct radv_amdgpu_winsys *
+diff --git a/src/compiler/nir/nir_divergence_analysis.c b/src/compiler/nir/nir_divergence_analysis.c
+index 3064006..1211286 100644
+--- a/src/compiler/nir/nir_divergence_analysis.c
++++ b/src/compiler/nir/nir_divergence_analysis.c
+@@ -189,6 +189,12 @@ visit_intrinsic(nir_intrinsic_instr *instr, struct divergence_state *state)
+    mesa_shader_stage stage = state->stage;
+    bool is_divergent = false;
+    switch (instr->intrinsic) {
++   case nir_intrinsic_fma_f32_to_f16_amd:
++      is_divergent = src_divergent(instr->src[0], state) ||
++                     src_divergent(instr->src[1], state) ||
++                     src_divergent(instr->src[2], state);
++      break;
++
+    case nir_intrinsic_shader_clock:
+    case nir_intrinsic_ballot:
+    case nir_intrinsic_ballot_relaxed:
+diff --git a/src/compiler/nir/nir_intrinsics.py b/src/compiler/nir/nir_intrinsics.py
+index 1c69db1..3ec9d2c 100644
+--- a/src/compiler/nir/nir_intrinsics.py
++++ b/src/compiler/nir/nir_intrinsics.py
+@@ -672,6 +672,8 @@ intrinsic("lane_permute_x16_amd", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=src
+ # base in [-15, -1]: DPP_ROW_SR
+ # base in [  1, 15]: DPP_ROW_SL, otherwise invalid.
+ # Returns zero for invocations that try to read out of bounds
++intrinsic("fma_f32_to_f16_amd", src_comp=[1, 1, 1], dest_comp=1, bit_sizes=[16], indices=[BASE], flags=[CAN_ELIMINATE, CAN_REORDER])
++
+ intrinsic("dpp16_shift_amd", src_comp=[0], dest_comp=0, bit_sizes=src0, indices=[BASE], flags=SUBGROUP_FLAGS)
+ 
+ # Like quad_swizzle_amd, but in groups of 8
 diff --git a/src/compiler/nir/nir_lower_memory_model.c b/src/compiler/nir/nir_lower_memory_model.c
 index 4f018f1..4352e8b 100644
 --- a/src/compiler/nir/nir_lower_memory_model.c
@@ -7199,24 +7523,54 @@ index b117d63..5b88b55 100644
  csel_description = """
  A vector conditional select instruction (like ?:, but operating per-
  component on vectors). The condition is {} bool ({}).
+diff --git a/src/compiler/nir/nir_opt_uadd_carry.c b/src/compiler/nir/nir_opt_uadd_carry.c
+index 92d9dbb..e8557fa 100644
+--- a/src/compiler/nir/nir_opt_uadd_carry.c
++++ b/src/compiler/nir/nir_opt_uadd_carry.c
+@@ -54,8 +54,8 @@ hash_borrow_instr(const void *data)
+    uint32_t hash = 0;
+ 
+    for (unsigned i = 0; i < 2; i++) {
+-      hash = HASH(hash, alu->src[0].swizzle[0]);
+-      hash = HASH(hash, alu->src[0].src.ssa);
++      hash = HASH(hash, alu->src[i].swizzle[0]);
++      hash = HASH(hash, alu->src[i].src.ssa);
+    }
+ 
+    return hash;
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
-index fbb8d69..804260c 100644
+index fbb8d69..969ead8 100644
 --- a/src/compiler/spirv/spirv_to_nir.c
 +++ b/src/compiler/spirv/spirv_to_nir.c
-@@ -1014,6 +1014,8 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
+@@ -727,7 +727,7 @@ vtn_push_sampled_image(struct vtn_builder *b, uint32_t value_id,
+    value->propagated_non_uniform = propagate_non_uniform;
+ }
+ 
+-static struct vtn_sampled_image
++struct vtn_sampled_image
+ vtn_get_sampled_image(struct vtn_builder *b, uint32_t value_id)
+ {
+    struct vtn_type *type = vtn_get_value_type(b, value_id);
+@@ -1014,6 +1014,14 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
           val->ext_handler = vtn_handle_debug_printf;
        } else if (strcmp(ext, "NonSemantic.dxil-spirv.quirks") == 0) {
           val->ext_handler = vtn_handle_dxil_quirk;
 +      } else if (strcmp(ext, "RADV.bvh64") == 0) {
 +         val->ext_handler = vtn_handle_radv_bvh64_instruction;
++      } else if (strcmp(ext, "RADV.alu") == 0) {
++         val->ext_handler = vtn_handle_radv_alu_instruction;
++      } else if (strcmp(ext, "RADV.tex_gather") == 0) {
++         val->ext_handler = vtn_handle_radv_tex_gather_instruction;
++      } else if (strcmp(ext, "RADV.cube_raw") == 0) {
++         val->ext_handler = vtn_handle_radv_cube_raw_instruction;
        } else if (strstr(ext, "NonSemantic.") == ext) {
           val->ext_handler = vtn_handle_non_semantic_instruction;
        } else if (strstr(ext, "MesaInternal") == ext) {
 diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
-index 3adfaf8..d819ebd 100644
+index 3adfaf8..b2671d7 100644
 --- a/src/compiler/spirv/vtn_amd.c
 +++ b/src/compiler/spirv/vtn_amd.c
-@@ -215,3 +215,18 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+@@ -215,3 +215,217 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
  
     return true;
  }
@@ -7235,16 +7589,234 @@ index 3adfaf8..d819ebd 100644
 +
 +   return true;
 +}
++
++bool
++vtn_handle_radv_alu_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                const uint32_t *w, unsigned count)
++{
++   uint32_t op = (uint32_t)ext_opcode;
++
++   if (op >= 3 && op <= 6) {
++      vtn_fail_if(count != 8, "Invalid RADV.alu mixed FMA instruction");
++      const struct glsl_type *type = vtn_get_type(b, w[1])->type;
++      vtn_fail_if(!glsl_type_is_float_16(type) || !glsl_type_is_scalar(type),
++                  "RADV.alu mixed FMA requires a scalar f16 result");
++      nir_def *a = vtn_get_nir_ssa(b, w[5]);
++      nir_def *c = vtn_get_nir_ssa(b, w[6]);
++      nir_def *d = vtn_get_nir_ssa(b, w[7]);
++      vtn_fail_if(a->bit_size != 32 || c->bit_size != 32 || d->bit_size != 32 ||
++                  a->num_components != 1 || c->num_components != 1 || d->num_components != 1,
++                  "RADV.alu mixed FMA requires three scalar f32 sources");
++      nir_def *result = nir_fma_f32_to_f16_amd(&b->nb, a, c, d, .base = op - 3);
++      vtn_push_nir_ssa(b, w[2], result);
++      return true;
++   }
++
++   if (op == 9) {
++      vtn_fail_if(count != 7, "Invalid RADV.alu pack_2xf16 instruction");
++      nir_def *lo = nir_f2f16(&b->nb, vtn_get_nir_ssa(b, w[5]));
++      nir_def *hi = nir_f2f16(&b->nb, vtn_get_nir_ssa(b, w[6]));
++      nir_def *def = nir_pack_32_2x16_split(&b->nb, lo, hi);
++      vtn_push_nir_ssa(b, w[2], def);
++      return true;
++   }
++
++   vtn_fail_if(count != 6, "Invalid RADV.alu instruction");
++
++   nir_def *src = vtn_get_nir_ssa(b, w[5]);
++   nir_def *def;
++   switch (op) {
++   case 7:
++      def = nir_f2i32_sat(&b->nb, src);
++      break;
++   case 8:
++      def = nir_f2u32_sat(&b->nb, src);
++      break;
++   case 10:
++      def = nir_u2u32(&b->nb, nir_f2f16(&b->nb, src));
++      break;
++   default:
++      vtn_fail("Invalid RADV.alu opcode %u", op);
++   }
++   vtn_push_nir_ssa(b, w[2], def);
++
++   return true;
++}
++
++static bool
++radv_vtn_sampled_is_non_uniform(struct vtn_builder *b, struct vtn_value *sampled_val)
++{
++   return vtn_value_is_non_uniform(b, sampled_val) ||
++          sampled_val->propagated_non_uniform ||
++          b->options->workarounds.force_tex_non_uniform;
++}
++
++bool
++vtn_handle_radv_tex_gather_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                       const uint32_t *w, unsigned count)
++{
++   uint32_t base_op = (uint32_t)ext_opcode & 0xfu;
++   bool cube_raw = ((uint32_t)ext_opcode & 0x10u) != 0;
++   vtn_fail_if(base_op < 1 || base_op > 3, "Invalid RADV.tex_gather opcode %u", (uint32_t)ext_opcode);
++   vtn_fail_if(count != (base_op == 3 ? 8u : 9u), "Invalid RADV.tex_gather operand count %u", count);
++
++   struct vtn_value *sampled_val = vtn_untyped_value(b, w[5]);
++   struct vtn_sampled_image si = vtn_get_sampled_image(b, w[5]);
++   struct vtn_type *ret_type = vtn_get_type(b, w[1]);
++
++   enum glsl_sampler_dim sampler_dim = cube_raw ? GLSL_SAMPLER_DIM_CUBE : glsl_get_sampler_dim(si.image->type);
++   bool is_array = cube_raw ? true : glsl_sampler_type_is_array(si.image->type);
++   unsigned coord_components =
++      cube_raw ? 3u : (glsl_get_sampler_dim_coordinate_components(sampler_dim) + (is_array ? 1u : 0u));
++
++   nir_def *coord = vtn_get_nir_ssa(b, w[6]);
++   vtn_fail_if(coord->num_components < coord_components, "RADV.tex_gather coordinate too short");
++   uint32_t comp = vtn_constant_uint(b, w[7]);
++   vtn_fail_if(comp > 3, "RADV.tex_gather component out of range %u", comp);
++
++   nir_tex_src srcs[5];
++   unsigned num_srcs = 0;
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &si.image->def);
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &si.sampler->def);
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b->nb, coord, coord_components));
++   if (base_op == 1)
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_lod, vtn_get_nir_ssa(b, w[8]));
++   else if (base_op == 2)
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_bias, vtn_get_nir_ssa(b, w[8]));
++
++   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
++   tex->op = nir_texop_tg4;
++   tex->sampler_dim = sampler_dim;
++   tex->is_array = is_array;
++   tex->component = comp;
++   tex->coord_components = coord_components;
++   tex->is_gather_implicit_lod = (base_op == 3);
++   if (radv_vtn_sampled_is_non_uniform(b, sampled_val)) {
++      tex->texture_non_uniform = true;
++      tex->sampler_non_uniform = true;
++   }
++   tex->dest_type = nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(ret_type->type));
++   memcpy(tex->src, srcs, num_srcs * sizeof(*srcs));
++   nir_def_init(&tex->instr, &tex->def, 4, 32);
++   nir_builder_instr_insert(&b->nb, &tex->instr);
++   vtn_push_nir_ssa(b, w[2], &tex->def);
++   return true;
++}
++
++bool
++vtn_handle_radv_cube_raw_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                     const uint32_t *w, unsigned count)
++{
++   uint32_t base_op = (uint32_t)ext_opcode & 0xfu;
++   bool has_min_lod = ((uint32_t)ext_opcode & 0x10u) != 0;
++   struct vtn_value *sampled_val = vtn_untyped_value(b, w[5]);
++   struct vtn_sampled_image si = vtn_get_sampled_image(b, w[5]);
++   struct vtn_type *ret_type = vtn_get_type(b, w[1]);
++
++   nir_def *coord = vtn_get_nir_ssa(b, w[6]);
++   vtn_fail_if(coord->num_components < 3, "RADV.cube_raw requires vec3 (s, t, face)");
++
++   nir_tex_src srcs[8];
++   unsigned num_srcs = 0;
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_texture_deref, &si.image->def);
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_sampler_deref, &si.sampler->def);
++   srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_coord, nir_trim_vector(&b->nb, coord, 3));
++
++   nir_texop texop;
++   bool is_shadow = false;
++   unsigned idx = 7;
++
++   switch (base_op) {
++   case 1: /* Sample (implicit LOD) */
++      texop = nir_texop_tex;
++      break;
++   case 2: /* SampleBias */
++      vtn_fail_if(count < idx + 1, "RADV.cube_raw SampleBias missing bias");
++      texop = nir_texop_txb;
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_bias, vtn_get_nir_ssa(b, w[idx++]));
++      break;
++   case 3: /* SampleLevel */
++      vtn_fail_if(count < idx + 1, "RADV.cube_raw SampleLevel missing lod");
++      texop = nir_texop_txl;
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_lod, vtn_get_nir_ssa(b, w[idx++]));
++      break;
++   case 4: /* SampleGrad (2D face-space ddx/ddy) */
++      vtn_fail_if(count < idx + 2, "RADV.cube_raw SampleGrad missing ddx/ddy");
++      texop = nir_texop_txd;
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_trim_vector(&b->nb, vtn_get_nir_ssa(b, w[idx++]), 2));
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_ddy, nir_trim_vector(&b->nb, vtn_get_nir_ssa(b, w[idx++]), 2));
++      break;
++   case 5: /* SampleCmp (implicit LOD) */
++      vtn_fail_if(count < idx + 1, "RADV.cube_raw SampleCmp missing dref");
++      texop = nir_texop_tex;
++      is_shadow = true;
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_comparator, vtn_get_nir_ssa(b, w[idx++]));
++      break;
++   case 6: /* SampleCmpLevelZero */
++      vtn_fail_if(count < idx + 1, "RADV.cube_raw SampleCmpLevelZero missing dref");
++      texop = nir_texop_txl;
++      is_shadow = true;
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_comparator, vtn_get_nir_ssa(b, w[idx++]));
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(&b->nb, 0.0f));
++      break;
++   default:
++      vtn_fail("Invalid RADV.cube_raw opcode %u", (uint32_t)ext_opcode);
++   }
++
++   if (has_min_lod) {
++      vtn_fail_if(count < idx + 1, "RADV.cube_raw missing min_lod");
++      srcs[num_srcs++] = nir_tex_src_for_ssa(nir_tex_src_min_lod, vtn_get_nir_ssa(b, w[idx++]));
++   }
++   vtn_fail_if(count != idx, "Invalid RADV.cube_raw operand count %u (expected %u)", count, idx);
++
++   nir_tex_instr *tex = nir_tex_instr_create(b->shader, num_srcs);
++   tex->op = texop;
++   tex->sampler_dim = GLSL_SAMPLER_DIM_CUBE;
++   tex->is_array = true;
++   tex->is_shadow = is_shadow;
++   tex->is_new_style_shadow = is_shadow;
++   tex->coord_components = 3;
++   if (radv_vtn_sampled_is_non_uniform(b, sampled_val)) {
++      tex->texture_non_uniform = true;
++      tex->sampler_non_uniform = true;
++   }
++   tex->dest_type = is_shadow ? nir_type_float32
++                              : nir_get_nir_type_for_glsl_base_type(glsl_get_base_type(ret_type->type));
++   memcpy(tex->src, srcs, num_srcs * sizeof(*srcs));
++   nir_def_init(&tex->instr, &tex->def, is_shadow ? 1 : 4, 32);
++   nir_builder_instr_insert(&b->nb, &tex->instr);
++   vtn_push_nir_ssa(b, w[2], &tex->def);
++   return true;
++}
 diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
-index a1b9614..9269717 100644
+index a1b9614..8685857 100644
 --- a/src/compiler/spirv/vtn_private.h
 +++ b/src/compiler/spirv/vtn_private.h
-@@ -1059,6 +1059,9 @@ vtn_u64_literal(const uint32_t *w)
+@@ -921,6 +921,9 @@ struct vtn_sampled_image {
+ nir_def *vtn_sampled_image_to_nir_ssa(struct vtn_builder *b,
+                                           struct vtn_sampled_image si);
+ 
++struct vtn_sampled_image vtn_get_sampled_image(struct vtn_builder *b,
++                                               uint32_t value_id);
++
+ void
+ vtn_copy_value(struct vtn_builder *b, uint32_t src_value_id,
+                uint32_t dst_value_id);
+@@ -1059,6 +1062,18 @@ vtn_u64_literal(const uint32_t *w)
  bool vtn_handle_amd_gcn_shader_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                             const uint32_t *words, unsigned count);
  
 +bool vtn_handle_radv_bvh64_instruction(struct vtn_builder *b, SpvOp ext_opcode,
 +                                       const uint32_t *words, unsigned count);
++
++bool vtn_handle_radv_alu_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                     const uint32_t *words, unsigned count);
++
++bool vtn_handle_radv_tex_gather_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                            const uint32_t *words, unsigned count);
++
++bool vtn_handle_radv_cube_raw_instruction(struct vtn_builder *b, SpvOp ext_opcode,
++                                          const uint32_t *words, unsigned count);
 +
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);

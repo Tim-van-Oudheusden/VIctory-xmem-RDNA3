@@ -6178,3 +6178,73 @@ Branch `feat/wave2-mesa-radv-winsys-um` off `unstable` (`3f0dff5c`), **zero `RAD
   - `a flush` wait: **`0.83 ms → 0.43 ms` (`-48.2%`)**; `a map` wait: **`9.5 ms → 7.8 ms` (`-17.9%`)**.
 - **`texture_late` (go → end):** `written_to_shown` `25.38 ms` (`764,928` slots, `8` 5 s intervals `>50 ms`), `new_texture` `29.38 ms` (`0` `>50 ms`), `sharper_level` `28.91 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0 ms`, `settle=0.0 ms`, `page_move=0.0 ms`; `0` `ahead:` caps or held waits; spotless screenshot.
 - **What the expectation got wrong:** Expected `>50 ms` frames to drop from `17` into single digits and `1%` low / `p99` to beat `31.9` / `31.4 ms`; instead `>50 ms` stayed at `17` and `p99` moved `+0.7 ms` (`32.1 ms`) while the worst-case tail improved clearly (`longest_ms 78.0 → 71.7 ms`, `lowest` 1 s `31.5 → 34.3 fps`, `0.1%` low `19.6 → 20.0 fps`), draws-normalized throughput edged up (`+0.28 fps`), peak VRAM dropped `-0.6 GB`, and `um->lock` hold time fell `61–73%` (`max` hold `5.8×` lower) — confirming the remaining 17 `>50 ms` spikes on RX 7900 XT are GPU-bound / streaming frames (`99.4%` GPU busy) rather than `um->lock` or `sched_jobs` stalls.
+
+
+## 2026-12-11 — Wave 3: ACO/NIR Fixes, Direct RADV Hardware Shader Bridges & Pipeline Metadata Parity (`feat/wave3-shader-aco-bridges`)
+
+Branch `feat/wave3-shader-aco-bridges` off `unstable` (`e1d13e2e`, plus `docs/CONTRIBUTOR-HARDWARE.md` in `6497814`). Single coordinated `RADV_BUILD_ID` bump (`e37a4b9c1f02d8654e9a31c7b8d4026f91e5a8c3` / `radv_compiler()` hash `11527235a7b6d0cb`) and `FORK_TRANSLATOR_REVISION` bump (`17 → 18`), producing pipeline cache set `native-shadow-bounds-1+cull-write-pages-1-6656bc856a551f56`.
+
+### Changes
+
+1. **Mesa / ACO / NIR Compiler Fixes & Diagnostics (`patches/mesa.patch`, `setup.sh`):**
+   - `aco_spill.cpp`: attached `memory_sync_info(storage_vgpr_spill, semantic_private)` to all 4 `ds_write_addtid_b32` / `ds_read_addtid_b32` spill sites so LDS VGPR spills cannot reorder across LDS barriers.
+   - `aco_insert_waitcnt.cpp`: narrowed `deallocate_vgprs()` wait to `imm.vs` only (instead of stalling on unrelated VMEM/LDS/export counters).
+   - `aco_optimizer.cpp`: fixed `s_lshl{1..4}_add_u32` carry clobber guard (`!ctx.uses[info.defs[1].tempId()]` for both `s_add_u32` and `s_add_i32`), restricted `create_fma_cb` exact-multiply check to `fabs(val) != 1.0`, and guarded `apply_f2f16` / `opt_split_cvt_pkrtz` with `isNoContract()` so `dx.precise` `v_fma_f32` + `v_cvt_f16_f32` preserves exact double-rounding.
+   - `aco_optimizer_postRA.cpp`: guarded `try_optimize_branching_sequence` against intermediate reads of `exec_wr_def` physical registers.
+   - `nir_opt_uadd_carry.c`: fixed `hash_borrow_instr` indexing `alu->src[i]`.
+   - `radv_shader.c`: added `RADV_SHADER_VA_LOG=<file>` (zero-cost when unset) logging compiled shader binary VA ranges for GPUVM instruction-page fault forensics.
+   - `ac_nir_lower_tex_coords.c`, `aco_select_nir.cpp`: skipped `prepare_cube_coords` when `GLSL_SAMPLER_DIM_CUBE && is_array && coord_components == 3`; fixed `tg4` `level_zero` WQM check (`!has_bias`) so `image_gather4_b` keeps WQM; relaxed the `tg4` GFX11+ assert to allow offset-free `image_gather4`/`_l`/`_b`.
+2. **Direct DXIL → `dxil-spirv` → RADV Hardware Bridges (`patches/mesa.patch`, `patches/vkd3d.dxil-spirv.patch`, `crates/victory-shader/src/emit/{mod,shader,lower,bitcode/opt,bitcode/census}.rs`, `crates/victory-gpu/src/{um,host}.rs`):**
+   - Added `set_host_radv(bool)` / `host_radv()` (auto-enabled on Linux/RADV when `rdna && um::available() && VICTORY_RADV_BRIDGES != "0"`, leaving Windows/Adrenalin/WARP on 100% standard DXIL; included in `host_settings()[4]` bits `4..7`).
+   - **`RADV.alu` `fma_f32_to_f16_amd` (`VICTORY_RADV_BRIDGES` bit `1`, `OP_RADV_FMA_F16`):** lowers `v_fma_mixlo_f16` / `v_fma_mixhi_f16` (including native `clamp` via `mode=2`) straight to single-rounding hardware `v_fma_mixlo_f16` / `v_fma_mixhi_f16`.
+   - **`RADV.tex_gather` (bit `2`, `OP_RADV_TEX_GATHER`):** lowers `image_gather4_l` (2D / 2DArray / Cube), `image_gather4_b`, and pixel `image_gather4` to 1 native hardware `image_gather4_l`/`_b`/implicit op instead of 4× `textureLoad` + ~20 ALU; folds `image_gather4_l_o` signed 6-bit texel offsets into normalized `(u, v)` at the target mip level (`max(w0 >> min(mip, levels - 1), 1)`) so 1 hardware `image_gather4_l` works across GFX10, GFX11, and GFX12 (GFX11/12 lack `image_gather4_l_o`).
+   - **`RADV.cube_raw` (bit `4`, `OP_RADV_CUBE_RAW`):** passes pre-projected `(s, t, face)` and 2D face-space `(ddx, ddy)` straight through to `nir_tex_instr` (`GLSL_SAMPLER_DIM_CUBE`, `is_array=true`, `coord_components=3`), eliminating `cube_direction()` + `nir_cube_amd` + `getDimensions`/`sqrt`/`log2` on cubemaps and restoring native `image_sample_d`/`_cl`/`_l`/`_lz`/`_b`/`_c` + cube-array (`face + 8 * slice`) parity (keeping 3D `cube_direction` only for compute-shader quad finite-differencing).
+   - **`RADV.alu` `pack_2xf16` / `f32_to_f16_lo` (bit `8`, `OP_RADV_PACK_2XF16` / `OP_RADV_F32_TO_F16_LO`):** lowers `d16` image fetches and non-integer typed `buffer_load_format_d16_*` to direct `nir_f2f16` + `nir_pack_32_2x16_split` / `nir_u2u32`, allowing RADV's existing `nir_opt_16bit_tex_image` to lower them to native hardware `d16` (half VGPRs, zero `v_cvt_pkrtz_f16_f32`).
+3. **VOP3P Dot & Graphics Pipeline Metadata Parity (`crates/victory-shader/src/{native.rs,emit/mod.rs,emit/lower.rs}`, `crates/victory-gpu/src/pipeline/host.rs`):**
+   - Added `v_dot2_f32_f16` (VOP3P with `opsel`/`opsel_hi`/`neg`/`neg_hi`/`clamp`) and `v_dot2c_f32_f16` (VOP2) lowering.
+   - Decoded `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL` (`0x120`, bit 0 `OVER_RAST_ENABLE`) into `RenderState::overestimates()` and wired `D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON` in `pipeline/host.rs`.
+   - Decoded `PA_SC_MODE_CNTL_1` (`0x074`, bit 16 `PS_ITER_SAMPLE`) into `StageIo::Ps { per_sample }`, forcing `PSInfo.SampleFrequency = 1` (`SV_Position` `noperspective sample` `interp = 7` or synthesized `SV_SampleIndex`).
+
+### Offline ACO `shaderstats` A/B & Dropped Non-Wins
+
+Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across **478 real title shaders** (`150` compute pipelines `0..149` + `200` mixed graphics/compute pipelines `500..6470` stride 30 = `328` shaders):
+
+- **4-bridge default (`VICTORY_RADV_BRIDGES=15`: `FMA_F16 | TEX_GATHER | CUBE_RAW | D16_PACK`) on 328 mixed shaders:**
+  - `Instructions`: `633,504 → 626,007` (**`-7,497` / `-1.18%`**, `24` improved / **`0` regressed**)
+  - `VALU`: `341,921 → 336,139` (**`-5,782` / `-1.69%`**), `SALU`: `121,998 → 121,355` (`-643` / `-0.53%`)
+  - `Code size`: `3,710,896 → 3,659,484` (**`-51,412` B / `-1.39%`**), `Inverse Throughput`: `-745` (`22` improved / `0` regressed), **`0` VGPR regressions**
+  - Breakdown: `CUBE_RAW` saved `-7,475` instructions (`-51,424` B) across 20 cubemap shaders (~374 insts/shader); `FMA_F16` saved `-14` insts (`3` improved / `0` regressed); `D16_PACK` folded 6 real `image_sample_*` ops on compute pipeline 53 directly to hardware `d16` (`v_cvt_pkrtz_f16_f32` `57 → 45`, `-120` B) and saved `-8` insts / `-56` B on graphics with `0` regressions.
+- **Dropped before shipping — `F2I_SAT` (`nir_op_f2i32_sat` / `nir_op_f2u32_sat`):** regressed `VGPRs` (`48 → 60` on pipeline 126) and instructions (`+10..+31` across 24/150 compute shaders). Source inspection (`opcodes_llvm_builtins.cpp:1315`) + live silicon verification confirmed `dxil-spirv` already emits 1-op `OpConvertFToS` / `OpConvertFToU` → `v_cvt_i32_f32` / `v_cvt_u32_f32` with exact saturation and NaN→0 while preserving NIR algebraic folds; removed from `victory-shader`.
+- **Dropped before shipping — `DontFlatten` on `begin_guarded`:** produced literally **0 instruction / 0 VGPR / 0 code-size diffs across all 478 shaders** (`150` CS + `328` mixed), because `begin_guarded` wraps side-effecting stores/atomics/exports that NIR's `nir_opt_if` already never flattens; removed from `victory-shader`.
+
+### Offline, Silicon & Warm Verification (`0` failures across all suites)
+
+- `./setup.sh mesa` (**0 errors, 0 warnings**), `./setup.sh vkd3d` (**0 errors, 0 warnings**), `bash -n setup.sh`.
+- Unit & live RX 7900 XT silicon tests: `victory-shader` (`324/324` Linux + `461/461` Wine, including 6 new tests verifying bit-exactness of `RADV.alu` single-rounding `v_fma_mixlo_f16` tie `0x3c01` + clamp, `D16_PACK` hardware `image_load ... a16 d16` + typed buffer, `RADV.tex_gather` `image_gather4_l`/`_l_o` on NPOT `80×45` 4-mip textures, `RADV.cube_raw` across all 6 faces/mips, `v_dot2_f32_f16`/`v_dot2c_f32_f16`, and `OVER_RAST_ENABLE`/`PS_ITER_SAMPLE` + `dxil.dll` validation), `victory-gpu` (`633/633`), `victory-hle` (`266/266`), `victory-loader` (`129/129`), live RX 7900 XT UM card test (`1/1`, `14.01 s`).
+- `./run.sh shaders`: **`25,694` translated in `115 s`** (`0` panics, `0` unsupported-instruction failures; only `195` empty/non-VS/PS/CS/MS containers).
+- `./run.sh warm`: **`6,155 / 6,155` early pipelines in `66 s`** (`0` failed, `0` crashed, `0` refused; median `21.0 ms`, p99 `552.3 ms`, max `1,265 ms`).
+
+### Measured Runs (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, BuildWatch `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** modest GPU frame-time drop of ~`0.2–0.5 ms` (`+0.5–1.2 fps` draws-normalized @ 6.5k) from `CUBE_RAW`, `TEX_GATHER`, `D16_PACK`, `FMA_F16`, and ACO fixes, with `0` HWRT losses, `0` crashes, and spotless visuals.
+- **6-min HWRT runs:**
+  - First run (`20261211-042928-rt-buildwatch`, `play-wave3-bench-rt-6m.log`, `samples-20261211-042928.csv`, go `2026-12-11T03:30:14`) compiled `1,317` first-use pipelines at startup + `74` during the first 90 s (filling `6656bc856a551f56` to `7,469` `.pso` files): `48.5` raw avg, `20.3 ms` median, `25.1 ms` p90, `31.1 / 21.8` 1%/0.1% lows, `40.8 fps` worst-10% 5 s window, **`10 / 0` `>50/>100 ms`**, `15.0 GB` VRAM, `written_to_shown 17.62 ms` (`3` `>50 ms`), `0` HWRT losses (`77.81M` BLAS).
+  - Clean warm-cache run (`20261211-044431-rt-buildwatch`, `play-wave3-bench-rt-warm-6m.log`, `samples-20261211-044432.csv`, go `2026-12-11T03:45:11`, `71` 5 s windows, `4` compiles after go — matching Wave 2's `4`):
+
+| Metric | Wave 2 (`20261211-023141-rt-buildwatch`) | Wave 3 warm (`20261211-044431-rt-buildwatch`) | Delta |
+| --- | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 49.0 / 20.5 ms | 48.8 / **20.3 ms** (`20.3 ms` on first run too) | -0.2 raw (`+148` mean draws) / **-0.2 ms median** |
+| Draws-normalized @ 6.5k (all 71w) | 20.85 ms (`47.97 fps`) @ 6,596 dr | 20.92 ms (`47.80 fps`) @ 6,744 dr | +0.07 ms (`-0.17 fps`, within ±0.2 fps noise) |
+| Heavy exterior `6–8k` / `8–10k` / `10–12k` draws | 46.01 / 41.36 / 36.77 fps | **46.37 / 41.83 / 38.34 fps** | **+0.36 / +0.47 / +1.57 fps** (`-0.14 / -0.28 / -1.07 ms`) |
+| 1% / 0.1% low FPS | 31.2 / 20.0 | 30.9 / **21.2** (`21.8` first run) | -0.3 / **+1.2** |
+| Worst-10% 5 s window FPS | 38.8 | **39.9** (`40.8` first run) | **+1.1** |
+| p99 / longest frame ms | 32.1 / 71.7 ms | 32.4 / 81.7 ms | +0.3 / +10.0 ms |
+| `>50 ms` / `>100 ms` frames | 17 / 0 | **16 / 0** (`10 / 0` first run) | **-1** / 0 |
+| Peak VRAM | 15.0 GB | 15.5 GB (`15.0 GB` first run) | +0.5 GB |
+| HWRT losses / clock gaps `>1.4 s` | 0 (78.85M BLAS) / 0 | **0** (78.17M BLAS) / **0** | Parity |
+| UM `a map` / `an unmap` lock hold mean | 22.0 / 26.9 ms | **21.8** / 27.6 ms | Parity |
+
+- **2-min `nort` run (`20261211-043922-nort-buildwatch`, `play-wave3-bench-nort-2m.log`, `samples-20261211-043923.csv`, go `2026-12-11T03:40:04`, `4` compiles after go) vs `20261211-020949-nort-buildwatch`:**
+  - Heavy buckets: `6–8k` **`48.02 vs 47.92 fps`** (`-0.09 ms`), `8–10k` **`43.81 vs 43.71 fps`** (`-0.06 ms`), `>50 ms` **`2 vs 3`**, `>100 ms` `0`, UM `a map` hold **`22.0 vs 80.7 ms`**; raw `46.8 vs 50.3 fps` due to `+365` higher mean draws (`7,233 vs 6,868`, 1 vs 3 interior `<4k` windows).
+- **`texture_late` (warm RT, go → end):** `written_to_shown` `35.63 ms` (`787,825` slots, `9` `>50 ms`; `17.62 ms` / `3` `>50 ms` on first run), `new_texture` `29.75 ms` (`0` `>50 ms`), `sharper_level` `29.16 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0`, `settle=0.0`, `page_move=0.0`; spotless screenshots across all 3 runs.
+- **What the expectation got wrong:** Expected a uniform `-0.2 to -0.5 ms` gain across all draw counts; instead low-draw interior/sky windows (`2–6k`, where `prep` variance dominates and cubemaps/Hi-Z are light) stayed flat (leaving overall draws-normalized @ 6.5k within noise at `20.92 vs 20.85 ms`), while heavy exterior GPU-bound windows (`6–12k` draws) delivered the expected improvement (**`-0.14 ms` in `6–8k`, `-0.28 ms` in `8–10k`, `-1.07 ms` in `10–12k`**, raising worst-10% windows `+1.1 to +2.0 fps`, `0.1%` low `+1.2 to +1.8 fps`, and median frame time `-0.2 ms` across both 6-min RT runs). Also confirmed on live RDNA3 silicon that seamless cubemap hardware sampling (`SQ_RSRC_IMG_CUBE`, `DISABLE_CUBE_WRAP=0`) uses isotropic LOD even with `image_sample_d`, so `RADV.cube_raw`'s win comes from eliminating `cube_direction` + `nir_cube_amd` + `getDimensions`/`sqrt`/`log2` (~374 insts/shader) and restoring cube-array parity.

@@ -2137,7 +2137,13 @@ impl Module {
             || name.starts_with("dot")
             || matches!(
                 name,
-                "legacyF16ToF32" | "legacyF32ToF16" | "makeDouble.f64" | "splitDouble.f64"
+                "legacyF16ToF32"
+                    | "legacyF32ToF16"
+                    | "makeDouble.f64"
+                    | "splitDouble.f64"
+                    | "radvFmaF16"
+                    | "radvPack2xF16"
+                    | "radvF32ToF16Lo"
             )
     }
 
@@ -2497,6 +2503,8 @@ impl Module {
                     !name.starts_with("wave")
                         && !name.starts_with("quad")
                         && !name.starts_with("sample")
+                        && !name.starts_with("radvTexGather")
+                        && !name.starts_with("radvCubeRaw")
                         && !name.starts_with("calculateLOD")
                         && !name.starts_with("deriv")
                         && !name.starts_with("unary.")

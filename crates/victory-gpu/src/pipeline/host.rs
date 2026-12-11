@@ -185,6 +185,11 @@ impl GraphicsState {
         }
         g.rasterizer.DepthClipEnable = (r.clip_cntl >> 26 & 1 == 0).into();
         g.rasterizer.MultisampleEnable = (bound.samples > 1).into();
+        g.rasterizer.ConservativeRaster = if r.overestimates() {
+            D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+        } else {
+            D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+        };
         let dc = r.depth_control;
         if dc >> 3 & 1 == 1 {
             return Err("a depth bounds test");

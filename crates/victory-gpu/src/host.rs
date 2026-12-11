@@ -1108,8 +1108,15 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
             // (RDNA has waves of 32 and 64, the vendor's older cards of 64 alone.)
             let amd = crate::indirect::amd(&device);
-            victory_shader::emit::set_host_rdna(
-                amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
+            let rdna = amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64;
+            victory_shader::emit::set_host_rdna(rdna);
+            let radv_bridges = rdna
+                && crate::um::available()
+                && std::env::var_os("VICTORY_RADV_BRIDGES").is_none_or(|v| v != "0");
+            victory_shader::emit::set_host_radv(radv_bridges);
+            tracing::info!(
+                on = radv_bridges,
+                "custom RADV shader instruction bridges"
             );
         }
         // The console's ray-tracing node test by the card's own instruction,
