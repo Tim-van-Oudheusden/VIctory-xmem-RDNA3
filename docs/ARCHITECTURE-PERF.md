@@ -6385,6 +6385,27 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
 
 - **Key architectural takeaway going into the 60 FPS RT push:** Both RT On and RT Off are **98.1% GPU-busy** (`99.0%` median) with `6.5–6.9 ms` `gpu_wait_ms` and only **`0.81 ms`** separating RT On (`20.88 ms`) from RT Off (`20.07 ms`) at 6.5k draws. Reaching 60 FPS RT (`16.67 ms`) requires GPU-side shader, barrier, descriptor/indirect, or rendering-pipeline efficiency gains rather than CPU-only changes.
 
+---
+
+## Community Performance PR Triage (Opened Dec 9–11, 2026)
+
+### Batch A: CPU, Streaming & Lower-End Hardware PRs (`#1009`, `#1008`, `#1007`, `#1039`, `#941`) — Merged
+
+- **Taken (cherry-picked with `-x` onto `feat/pr-batch-cpu-lowend`):**
+  - **PR `#1009`** (`e28ff80e`, `92daf5f1`): replaces `O(N^2)` alias scans in `inplace.rs` / `um/demand.rs` with small-`Vec`(≤16)-or-`HashSet` hybrids, uses stack-backed `LockedPages::Inline([u64; 64], usize)` in `um/lazy.rs`, adds zero-alloc fast paths in `um::forget`, skips no-op `watch::open`, TLS-caches `xmem::lift_thread`, hoists/drains `ops` in `xmem::plan_aliases`/`bind::apply` (updated Stage 5.7's `unmap_released` to pass `&mut ops`).
+  - **PR `#1008`** (`5e61647b`, `2c6f7a23`): sleeps `victory-submit` to the exact direct FrameGen idle deadline instead of 1 ms polling (`-98.9%` spurious idle wakeups when direct FG is enabled).
+  - **PR `#1007`** (`68f76eaf`, refined in `7993dd4`): stops UM GTT eviction storms on 16 GiB RAM hosts (`96%` GTT pressure threshold, scoped to `shared_budget <= 10 GiB` so 32+ GiB HWRT hosts retain their 80% / ~3 GiB `-ENOMEM` headroom and `shared_memory_pressure_tightens_ram_idle_and_flags_gtt` stays green under Wine), gates `Fate::WaitedOut` eviction behind `!open`, and hoists `TSHARP_SYNC.read()` across `records::process_runs` sub-runs.
+  - **PR `#1039`** (`b81b0860`): zero-alloc singleton fast paths in `host::joinable()` and `Job::take_along()`.
+  - **PR `#941`** (`2820e7b3`, `92e23ad1`, test adjusted for Stage 5.2 `SW_64KB_Z_X` `block=1` rule): opt-in zero-alloc AVX2 64 KiB BCn detiling (`VICTORY_DETILE_AVX2=1`). Release microbenchmark on 7800X3D (`detile_64kb_bcn_benchmark`): `2048×2048 BC1` `SW_64KB_R_X` `6,842 → 44,681 MB/s` (**`6.53×`**), `2048×2048 BC7` `SW_64KB_S_X` `6,415 → 37,582 MB/s` (**`5.86×`**), `4096×4096 BC7` `SW_64KB_S_X` `6,443 → 36,565 MB/s` (**`5.68×`**), `SW_64KB_R_X` `12,438 → 52,696 MB/s` (**`4.24×`**).
+- **Skipped (audited against `unstable`):**
+  - **PR `#933`**: already merged identically at `f618e7ce`.
+  - **PR `#1040`**: conflicts with and is superseded by Wave 5.1's 16-lane register-resident AVX2 BCPack (`174 MB/s` BC1 / `138 MB/s` BC7 vs `#1040`'s 8-lane gather path).
+  - **PR `#971`** (Draft): author-held draft after failed qualification, largely superseded by `0540cc27`, and `c.1 != 0` skips the fast path whenever any placed texture is idle.
+- **Verification (`0` failures across all suites):** `victory-formats` `88/88`, `victory-hle` `291/291`, `victory-gpu` `642/642`, live RX 7900 XT UM card test `1/1` (`24.01 s`).
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-074622-rt-buildwatch`, `play-pr-cpu-batch-rt-6m.log`, `samples-20261211-074623.csv`, go `2026-12-11T06:47:03`, `BENCH_NO_RESTART=1`):**
+  - **`preparing_ms` dropped to an all-time low `3.77 ms`** (`3.99 → 3.77 ms`, **`-5.5%`**), `gpu_wait_ms` rose `6.85 → 7.70 ms`, heavy exterior buckets improved (`6–8k: 44.9 → 45.4 FPS`, `8–10k: 40.6 → 40.7 FPS`, `worst-10% window: 39.3 → 39.5 FPS`), raw `47.8 FPS` at `6,680` draws (`21.25 ms` norm@6.5k vs Wave 5's `21.15 ms` at `6,567` draws — flat within noise on GPU-bound 7900 XT), `0` HWRT losses, `0` errors, spotless screenshot. Merged to `unstable` so `#1036` validates lower-end i5-10400 gains.
+
+
 
 
 
