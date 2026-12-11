@@ -11,6 +11,7 @@
 # run.conf, e.g.:
 #   GAME=/path/to/your/dump
 #   PROTON=/path/to/proton  (optional override; auto-detects Proton-CachyOS / GE-Proton / Steam Proton)
+#   DATA_DIR=/path/to/data  (optional override for saves & storage; defaults to local/data)
 
 # Steam Overlay/Input: preserve your host UID for Steam-launched Proton play.
 # STEAM_UID_MAP=auto (default); 1 forces current UID with Proton, 0 retains root mapping.

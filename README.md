@@ -315,8 +315,7 @@ Open Folder on the launcher's Play & Status page opens:
 local/data/7952987A/saves/0009000000000001/00000000-0000-0000-0000-00007952987a/
 ```
 
-Only `local/data` comes with the repository, empty. The game makes the folders under it the first time it opens its
-saves, so after your first start the whole path is there.
+`local/data` is created on demand by `./run.sh` (and is git-ignored), so you can symlink `local/data` or any subfolder under it to an external folder, or set `DATA_DIR=/path/to/data` in `run.conf` to store saves outside the checkout. The game makes the folders under it the first time it opens its saves, so after your first start the whole path is there.
 
 To use a save you already have, copy it into that folder while the game is closed. Before a first start the folder
 does not exist yet, so make it yourself:
@@ -330,8 +329,7 @@ folder per version. Copy all of them, as they are, from the same place in the ot
 older VIctory, without the `~`, are converted the next time the game starts.
 
 To back up your saves, run `./tools/backup-saves.sh`: it writes the saves and the game's settings to `saves-backup/`
-in this checkout and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and
-`./setup.sh` never touch it, because git ignores everything under `local/` except the empty `local/data` itself.
+in this checkout (dereferencing symlinks and honoring `DATA_DIR` from `run.conf`) and keeps the newest 10 (`--help` for more). Or copy that folder somewhere else. `git pull` and `./setup.sh` never touch it, because git ignores everything under `local/`.
 
 ## Settings you will probably want
 
