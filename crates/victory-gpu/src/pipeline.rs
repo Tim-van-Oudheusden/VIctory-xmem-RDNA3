@@ -71,6 +71,9 @@ pub(crate) struct Shader {
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Opt-in RT denoiser pass-through classification (`VICTORY_RT_DENOISE_BYPASS`).
+    #[cfg(windows)]
+    pub(crate) denoise_pass: Option<crate::denoise_bypass::DenoisePass>,
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
@@ -139,6 +142,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 #[cfg(windows)]
                 ambient: (stage == "compute")
                     .then(|| crate::ambient::role(bytes))
+                    .flatten(),
+                #[cfg(windows)]
+                denoise_pass: (stage == "compute")
+                    .then(|| crate::denoise_bypass::classify(&full.to_hex()[..16]))
                     .flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on()
@@ -277,7 +284,8 @@ fn coverage_shader(source: &Arc<Shader>) -> Option<Arc<Shader>> {
         }
         Some(Arc::new(Shader {
             stage: "pixel", hash: format!("{}-sample-coverage-v1", source.hash),
-            material_fields: None, container: Vec::new(), ambient: None, probe: None, bake: false,
+            material_fields: None, container: Vec::new(), ambient: None, denoise_pass: None,
+            probe: None, bake: false,
             translated: OnceLock::from(Some(translated)), quad: OnceLock::new(),
             coverage: OnceLock::new(),
         }))
@@ -313,6 +321,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         material_fields: None,
         container: Vec::new(),
         ambient: None,
+        denoise_pass: None,
         probe: None,
         bake: false,
         translated,

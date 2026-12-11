@@ -165,6 +165,13 @@ VICTORY_RT_TUNING=stock
 # label: Experimental RT tier edits
 VICTORY_RT_EXPERIMENTAL=0
 
+# Opt-in per-pass RT denoiser pass-through on build 1.0.2.1 (zero pipeline
+# re-warm). Replaces verified denoiser dispatches with state-safe copies or
+# minimal pack/upscale compute shaders; see docs/RT-DENOISERS.md.
+# choices: 0|shadows|history|spatial|gi|reflections|all
+# label: RT denoiser pass-through
+VICTORY_RT_DENOISE_BYPASS=0
+
 # How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
 # choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75|1.0
 # label: Model detail distance

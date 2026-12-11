@@ -97,6 +97,12 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(rt_exp.default_value, "0")
         self.assertEqual(rt_exp.choices, ("0", "1"))
 
+        rt_bypass = next(item for item in display if item.key == "VICTORY_RT_DENOISE_BYPASS")
+        self.assertEqual(rt_bypass.group, "Advanced & Experimental")
+        self.assertFalse(rt_bypass.rewarms_pipelines)
+        self.assertEqual(rt_bypass.default_value, "0")
+        self.assertIn("all", rt_bypass.choices)
+
     def test_proton_is_a_launcher_only_text_setting(self) -> None:
         proton = next(item for item in build_display_settings([]) if item.key == "PROTON")
         self.assertEqual(proton.kind, "text")

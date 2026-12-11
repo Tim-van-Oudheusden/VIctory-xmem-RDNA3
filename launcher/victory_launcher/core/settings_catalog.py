@@ -264,6 +264,28 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Experimental", "Series X only"),
         rewarms_pipelines=False,
     ),
+    "VICTORY_RT_DENOISE_BYPASS": SettingMeta(
+        key="VICTORY_RT_DENOISE_BYPASS",
+        title="RT Denoiser Pass-Through",
+        group="Advanced & Experimental",
+        summary=(
+            "Replaces verified RT denoiser compute passes on build 1.0.2.1 with minimal pass-through copies/pack "
+            "shaders (no pipeline re-warm). Produces noisier raw RT signals; useful for A/B testing or pairing "
+            "with VICTORY_RT_TUNING=raw. See docs/RT-DENOISERS.md."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "0": "Off — Normal RT denoisers",
+            "shadows": "Shadows — Bypass shadow-mask denoiser",
+            "history": "History — Bypass bilateral blur & history update",
+            "spatial": "Spatial — Bypass reflection & alpha spatial filters",
+            "gi": "GI — Bypass GI probe spatial filters",
+            "reflections": "Reflections — Bypass alpha/water temporal & transmission denoisers",
+            "all": "All — Bypass all verified RT denoiser families",
+        },
+        impacts=("Experimental", "No pipeline re-warm"),
+        rewarms_pipelines=False,
+    ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
         title="Frame Rate Limit",

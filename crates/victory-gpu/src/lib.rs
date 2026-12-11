@@ -33,6 +33,8 @@ pub(crate) mod vrs;
 mod copystat;
 #[cfg(windows)]
 pub mod cores;
+#[cfg(windows)]
+mod denoise_bypass;
 pub(crate) mod descriptor;
 pub mod device;
 #[cfg(windows)]

@@ -2126,7 +2126,7 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         };
         let stage = |name, normal, quad| Arc::new(Shader {
             stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
-            container: Vec::new(), ambient: None, probe: None, bake: false,
+            container: Vec::new(), ambient: None, denoise_pass: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(normal)),
             quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
         });
@@ -2301,7 +2301,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         };
         let stage = |name, normal, quad| Arc::new(Shader {
             stage: name, hash: format!("b9-nonuniform-{name}"), material_fields: None,
-            container: Vec::new(), ambient: None, probe: None, bake: false,
+            container: Vec::new(), ambient: None, denoise_pass: None, probe: None, bake: false,
             translated: std::sync::OnceLock::from(Some(normal)),
             quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
         });

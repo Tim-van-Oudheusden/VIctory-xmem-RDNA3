@@ -6000,6 +6000,12 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);
         }
+        if self.try_denoise_bypass(list, p) {
+            self.buffers_written();
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            list.ran_stages(p.run_stages, p.uav_stages);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, "direct", [x, y, z]);
         #[cfg(feature = "diagnostics")]
@@ -6040,6 +6046,293 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    /// Resolves a bound compute descriptor-table texture slot (both `View::Shader`
+    /// / `View::Unordered` and `View::Placed`) to its 2D size, optional title
+    /// resource pointer, format, mip slice, and GPU descriptor handle.
+    fn bypass_tex_slot(
+        &self,
+        t: &crate::pipeline::Translated,
+        kind: ResourceType,
+        (slot, offset): (u8, u32),
+    ) -> Option<(Option<This>, [u32; 2], i32, u32, D3D12_GPU_DESCRIPTOR_HANDLE)> {
+        let handle = self.table_handle(t, true, kind, (slot, offset))?;
+        let Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, desc) if r != 0 && kind == ResourceType::Srv => {
+                let res = r as This;
+                let tracked = crate::resource::direct_alias_of(res).unwrap_or(res);
+                let host = crate::resource::host_resource(tracked)?;
+                // SAFETY: live host texture.
+                let d = unsafe { host.GetDesc() };
+                let mip = desc.map_or(0, |v| v[3]);
+                Some((
+                    Some(res),
+                    [u32::try_from(d.Width).ok()?, d.Height],
+                    d.Format.0,
+                    mip,
+                    handle,
+                ))
+            }
+            View::Unordered(r, _, desc) if r != 0 && kind == ResourceType::Uav => {
+                let res = r as This;
+                let tracked = crate::resource::direct_alias_of(res).unwrap_or(res);
+                let host = crate::resource::host_resource(tracked)?;
+                // SAFETY: live host texture.
+                let d = unsafe { host.GetDesc() };
+                let mip = desc.map_or(0, |v| v[2]);
+                Some((
+                    Some(res),
+                    [u32::try_from(d.Width).ok()?, d.Height],
+                    d.Format.0,
+                    mip,
+                    handle,
+                ))
+            }
+            View::Placed(is_uav, rdesc, vdesc)
+                if is_uav == (kind == ResourceType::Uav) && rdesc[0] == 3 =>
+            {
+                let w = rdesc[4];
+                let h = rdesc[6];
+                let mip = if is_uav { vdesc[2] } else { vdesc[3] };
+                Some((None, [w, h], vdesc[0] as i32, mip, handle))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves a bound compute descriptor-table buffer slot to its title GPU
+    /// address and byte length.
+    fn bypass_buf_slot(&self, (slot, offset): (u8, u32)) -> Option<(u64, u64)> {
+        let Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+            return None;
+        };
+        match crate::descriptor::view(table + u64::from(offset) * 4)? {
+            View::Shader(r, _) | View::Unordered(r, _, _) if r != 0 => {
+                let (ptr, len) = crate::resource::buffer_bytes(r as This)?;
+                Some((ptr as u64, len))
+            }
+            _ => None,
+        }
+    }
+
+    /// Opt-in per-pass RT denoiser pass-through (`VICTORY_RT_DENOISE_BYPASS`).
+    /// Returns `true` when the dispatch has been replaced cleanly; returns
+    /// `false` (fail-safe) on any signature mismatch so the original title
+    /// dispatch runs untouched.
+    fn try_denoise_bypass(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::denoise_bypass::{self, DenoisePass};
+        if denoise_bypass::active_mask() == 0 {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else {
+            return false;
+        };
+        let Some(pass) = stage.shader.denoise_pass else {
+            return false;
+        };
+        if !denoise_bypass::enabled(pass) {
+            return false;
+        }
+        let t = stage.translated();
+
+        let mut compute_used = false;
+        let ok = match pass {
+            // Case A: in-place packed shadow mask denoiser — UAV barrier only.
+            DenoisePass::ShadowMaskLdsPacked => {
+                denoise_bypass::uav_barrier(list);
+                true
+            }
+            // Case C: R9G9B9E5_SHAREDEXP / R11G11B10 SRV -> R32_UINT packed R9G9B9E5 UAV.
+            DenoisePass::BilateralBlur
+            | DenoisePass::UpdateHistory
+            | DenoisePass::TemporalResolveAlpha
+            | DenoisePass::TemporalResolveWater => {
+                let (src_slot, dst_slot) = match pass {
+                    DenoisePass::BilateralBlur | DenoisePass::UpdateHistory => ((1, 16), (1, 40)),
+                    DenoisePass::TemporalResolveAlpha => ((1, 112), (1, 136)),
+                    DenoisePass::TemporalResolveWater => ((1, 104), (1, 128)),
+                    _ => unreachable!(),
+                };
+                match (
+                    self.bypass_tex_slot(t, ResourceType::Srv, src_slot),
+                    self.bypass_tex_slot(t, ResourceType::Uav, dst_slot),
+                ) {
+                    (
+                        Some((_, src_size, src_fmt, _, src_h)),
+                        Some((Some(dst_res), dst_size, 42, 0, dst_h)),
+                    ) if matches!(src_fmt, 26 | 67) => {
+                        compute_used = true;
+                        denoise_bypass::dispatch_pack_r9g9b9e5(
+                            list, src_h, src_size, dst_h, dst_size, dst_res,
+                        )
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "pack_r9g9b9e5 slot/format mismatch");
+                        false
+                    }
+                }
+            }
+            // Case C: half-res R11G11B10 SRV (1, 64) -> full-res R11G11B10 (1, 72) + RGBA16F (1, 80).
+            DenoisePass::SpatialFilterStd | DenoisePass::SpatialFilter => {
+                match (
+                    self.bypass_tex_slot(t, ResourceType::Srv, (1, 64)),
+                    self.bypass_tex_slot(t, ResourceType::Uav, (1, 72)),
+                    self.bypass_tex_slot(t, ResourceType::Uav, (1, 80)),
+                ) {
+                    (
+                        Some((_, src_size, 26, _, src_h)),
+                        Some((Some(dst0_res), dst0_size, 26, 0, dst0_h)),
+                        Some((Some(dst1_res), dst1_size, 10, 0, dst1_h)),
+                    ) if dst0_size == dst1_size => {
+                        compute_used = true;
+                        denoise_bypass::dispatch_upscale_pair(
+                            list, src_h, src_size, dst0_h, dst1_h, dst0_size, dst0_res, dst1_res,
+                        )
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "spatial upscale slot/format mismatch");
+                        false
+                    }
+                }
+            }
+            // Case B: identical 3D volume pairs (R8G8B8A8 + R11G11B10).
+            DenoisePass::SpatialFilterAlpha | DenoisePass::VarianceFilterAlpha => {
+                let (p0, p1) = match pass {
+                    DenoisePass::SpatialFilterAlpha => (((1, 0), (1, 16)), ((1, 8), (1, 24))),
+                    DenoisePass::VarianceFilterAlpha => (((1, 16), (1, 40)), ((1, 24), (1, 48))),
+                    _ => unreachable!(),
+                };
+                match (
+                    self.bypass_tex_slot(t, ResourceType::Srv, p0.0),
+                    self.bypass_tex_slot(t, ResourceType::Uav, p0.1),
+                    self.bypass_tex_slot(t, ResourceType::Srv, p1.0),
+                    self.bypass_tex_slot(t, ResourceType::Uav, p1.1),
+                ) {
+                    (
+                        Some((Some(s0), _, _, _, _)),
+                        Some((Some(d0), _, _, _, _)),
+                        Some((Some(s1), _, _, _, _)),
+                        Some((Some(d1), _, _, _, _)),
+                    ) => {
+                        let ok0 = denoise_bypass::copy_texture(list, s0, d0);
+                        let ok1 = ok0 && denoise_bypass::copy_texture(list, s1, d1);
+                        if !ok1 {
+                            denoise_bypass::note_fallback(pass, "3D CopyResource mismatch");
+                        }
+                        ok1
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "3D volume slot mismatch");
+                        false
+                    }
+                }
+            }
+            // Case B+C: 3 ping-pong metadata buffers + R9G9B9E5 (1, 64) -> R32_UINT (1, 104).
+            DenoisePass::ScreenProbesRadianceSpatial => {
+                let b0 = (self.bypass_buf_slot((1, 0)), self.bypass_buf_slot((1, 88)));
+                let b1 = (self.bypass_buf_slot((1, 8)), self.bypass_buf_slot((1, 96)));
+                let b2 = (self.bypass_buf_slot((1, 16)), self.bypass_buf_slot((1, 80)));
+                let tex = (
+                    self.bypass_tex_slot(t, ResourceType::Srv, (1, 64)),
+                    self.bypass_tex_slot(t, ResourceType::Uav, (1, 104)),
+                );
+                match (b0, b1, b2, tex) {
+                    (
+                        (Some((s0, l0)), Some((d0, dl0))),
+                        (Some((s1, l1)), Some((d1, dl1))),
+                        (Some((s2, l2)), Some((d2, dl2))),
+                        (
+                            Some((_, src_size, 67, _, src_h)),
+                            Some((Some(dst_res), dst_size, 42, 0, dst_h)),
+                        ),
+                    ) if l0 == dl0 && l1 == dl1 && l2 == dl2 && src_size == dst_size => {
+                        let copied = denoise_bypass::copy_buffer(list, s0, d0, l0)
+                            && denoise_bypass::copy_buffer(list, s1, d1, l1)
+                            && denoise_bypass::copy_buffer(list, s2, d2, l2);
+                        if !copied {
+                            denoise_bypass::note_fallback(pass, "radiance probe buffer copy failed");
+                            false
+                        } else {
+                            compute_used = true;
+                            denoise_bypass::dispatch_pack_r9g9b9e5(
+                                list, src_h, src_size, dst_h, dst_size, dst_res,
+                            )
+                        }
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "radiance spatial slot/size mismatch");
+                        false
+                    }
+                }
+            }
+            // Case B (buffer): ping-pong probe/irradiance buffers.
+            DenoisePass::ScreenProbesResponsivenessSpatial
+            | DenoisePass::IrradianceCacheSpatialSeparable => {
+                let (src_slot, dst_slot) = match pass {
+                    DenoisePass::ScreenProbesResponsivenessSpatial => ((1, 8), (1, 16)),
+                    DenoisePass::IrradianceCacheSpatialSeparable => ((1, 16), (1, 40)),
+                    _ => unreachable!(),
+                };
+                match (
+                    self.bypass_buf_slot(src_slot),
+                    self.bypass_buf_slot(dst_slot),
+                ) {
+                    (Some((s, sl)), Some((d, dl))) if sl == dl => {
+                        let copied = denoise_bypass::copy_buffer(list, s, d, sl);
+                        if !copied {
+                            denoise_bypass::note_fallback(pass, "CopyBufferRegion failed");
+                        }
+                        copied
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "ping-pong buffer slot/len mismatch");
+                        false
+                    }
+                }
+            }
+            // Case B (subresource): half-res mip chain (853x480, 5 mips) -> full-res mip 1..5 (1706x960, 6 mips).
+            DenoisePass::AlphaTransmissionDenoise => {
+                match (
+                    self.bypass_tex_slot(t, ResourceType::Srv, (1, 16)),
+                    self.bypass_tex_slot(t, ResourceType::Uav, (1, 40)),
+                ) {
+                    (
+                        Some((Some(src_res), _, 26, _, _)),
+                        Some((Some(dst_res), _, 26, dst_mip, _)),
+                    ) if dst_mip >= 1 => {
+                        let copied = denoise_bypass::copy_subresource(
+                            list,
+                            src_res,
+                            dst_mip - 1,
+                            dst_res,
+                            dst_mip,
+                        );
+                        if !copied {
+                            denoise_bypass::note_fallback(pass, "CopyTextureRegion mismatch");
+                        }
+                        copied
+                    }
+                    _ => {
+                        denoise_bypass::note_fallback(pass, "alpha transmission slot mismatch");
+                        false
+                    }
+                }
+            }
+        };
+
+        if compute_used {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.sent.begin(true);
+        }
+        if ok {
+            denoise_bypass::note_bypassed(pass);
+        }
+        ok
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
@@ -7714,6 +8007,12 @@ impl State {
             if !ran {
                 why("prepare failed");
                 return false;
+            }
+            if kind == DISPATCH && self.try_denoise_bypass(list, p) {
+                self.buffers_written();
+                list.ran_stages(p.run_stages, p.uav_stages);
+                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                return true;
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {
