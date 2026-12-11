@@ -711,6 +711,10 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_CLUSTER_GUEST_LOADS=1` | Off by default, experimental: group up to eight consecutive guest loads proven on a common page |
 | `VICTORY_BAKE_SOURCES_ONLY=0` | On by default: prepare only named source textures for decoration bakes when the layout is recognized (`=0` forces the full broad texture pass before every bake) |
 | `VICTORY_PLACE_COMPUTE_COPY=0` | On by default: run aligned non-overlapping placed buffer copies (up to 4 MiB) on a compute copy shader instead of `CopyBufferRegion` to avoid `TRANSFER_WRITE` CB/DB EOP flushes and intermediate copy buffers (`=0` uses `CopyBufferRegion`) |
+| `RADV_UM_AHEAD_WAIT=0` | On by default (RADV winsys): waits in userspace before taking winsys/UM locks or kernel `vm->root.bo->resv` when a queue approaches `amdgpu.sched_jobs` ahead of the GPU, with a zero-syscall user-fence (`fence_map`) fast path |
+| `RADV_UM_AHEAD_LIMIT=<n>` | Overrides the userspace pre-lock ahead-wait threshold (default `amdgpu.sched_jobs - 2`, clamped to `sched_jobs`) |
+| `RADV_UM_AHEAD_STATS=1` | Prints 5 s RADV `ahead_wait` telemetry (`submits`, `prewaits`, `in_lock`, `uf_skips`, `slept_over_20us`, `wait_ms`, `capped`, `held`). Off by default (zero hot-path overhead) |
+| `RADV_QUEUE_BO_LOG=<file>` | Appends queue-owned preamble/scratch/ring BO lifecycle and last-fence busy/completion records to `<file>` for GPUVM fault forensics. Off by default |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
 write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.
@@ -720,6 +724,7 @@ image and GPU frame time.
 ## Patches
 
 `patches/` holds what changes in Mesa, vkd3d-proton and Wine (`<name>.<submodule>.patch`: in a submodule of it).
+`patches/linux-pv/` also carries optional GFX12 (RDNA 4) `amdgpu` kernel recovery and devcoredump patches (not applied automatically by `./setup.sh`; see `patches/linux-pv/README.md`).
 Edit under `deps/<name>`, rebuild with `./setup.sh <name>`, save with `tools/patch.sh <name>`. RADV's pipeline cache
 key is pinned (`RADV_BUILD_ID` in `setup.sh`), so a Mesa rebuild keeps the pipelines unless the Mesa version or the
 patch's compiler part changed: `./setup.sh mesa` then stops and asks for a new id, and the pipelines are prepared

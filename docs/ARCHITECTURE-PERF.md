@@ -6120,3 +6120,61 @@ Branch `feat/wave1-quick-wins` off `unstable` (`9971227d`), **zero `RADV_BUILD_I
   - **`.pso` preloader:** Preloaded `1,822–1,894` early `.pso` blobs (`256 MiB`) into RAM in `1.97–2.08 s` during startup; BuildWatch 1440p lows improved (`1%` `30.8 → 32.3 fps`, `0.1%` `23.0 → 25.8 fps`, `p99` `32.5 → 30.9 ms`, `>50 ms` `2 → 1`). The `-1.0 ms` raw median difference (`20.9 → 21.9 ms`) tracks `+744` mean draws/frame (`~0.89 ms` at `1.2 ms / 1k` draws).
   - **What the expectation got wrong:** Expected FSR 4 pre-exposure scaling (`9.6 / 1024.0`) to engage on BuildWatch FSR 4 Quality runs; the live `first_dispatch` log showed `exposure=false` (`backing_extents[3]=None`, `title_pre_exposure=1.0`, `pre_exposure=1.0`) because `VIctory-xmem` leaves the retail FidelityFX constructor's `AUTO_EXPOSURE` flag (`+0x56d9cdc`) untouched (`flags=0x29`). `effective_pre_exposure` therefore passed `1.0` unchanged (preserving clean exposure) and stands ready to scale by `9.6 / 1024.0` whenever `resources[3]` is bound.
 
+
+
+## 2026-12-11 — Wave 2 Mesa / RADV Winsys, UM Lock Contention & GFX12 Runtime Hardening (`feat/wave2-mesa-radv-winsys-um`, Plan 02)
+
+Branch `feat/wave2-mesa-radv-winsys-um` off `unstable` (`3f0dff5c`), **zero `RADV_BUILD_ID` bump (`fcfd0d2d512d5819`), zero `crates/victory-shader/` edits, zero pipeline rewarm** (`a8991d716c084a93` preserved across all `99,929` pipelines).
+
+### Changes (`patches/mesa.patch`, `setup.sh`, `patches/linux-pv/`, `crates/victory-gpu/src/um.rs`)
+
+1. **Userspace Pre-Lock `ahead_wait` + Zero-Syscall User-Fence Fast Path (`radv_amdgpu_cs.{h,c}`):**
+   - Mapped `ctx->fence_map` (`4096` B GTT user-fence BO) in `radv_amdgpu_ctx_create()` and tracked `ahead_last_seq` / `ahead_done_seq` per `(ip_type, ring)`.
+   - Placed unlocked pre-wait `radv_amdgpu_ctx_ahead_wait(ctx, ..., /*in_lock=*/false)` for gang follower & leader IPs at the top of `radv_amdgpu_winsys_cs_submit()` **before** `radv_amdgpu_um_flush()`, `global_bo_list.lock`, `um->bo_lock`, and kernel `vm->root.bo->resv`, with a zero-syscall user-fence read fast path (`uf > seq`), `100 ms` `RADV_AHEAD_CAP_NS` anti-deadlock cap, and in-lock safety guard right before `ac_drm_cs_submit_raw2()`.
+   - Controlled via `RADV_UM_AHEAD_WAIT` (default on), `RADV_UM_AHEAD_LIMIT`, and `RADV_UM_AHEAD_STATS=0` (default off, zero hot-path overhead).
+2. **GFX12 (RDNA 4) Lazy L2 Coherency Before CP Paths (`radv_cmd_buffer.{h,c}`, `meta/radv_meta_buffer.c`, `radv_query.c`):**
+   - Added `radv_lazy_l2_before_cp()` gated on `pdev->info.cp_sdma_ge_use_system_memory_scope` (zero extra flushes on GFX10/11 RDNA 2/3) and checking **both** `l2_wb_pending` and `l2_buf_wb_pending`.
+   - Wired all 4 CP-immediate paths on GFX12: `radv_update_memory_cp()`, `radv_CmdWriteMarkerToMemoryAMD()` (`TOP_OF_PIPE`), `radv_CmdResetQueryPool()`, and `radv_CmdWriteAccelerationStructuresPropertiesKHR()`.
+3. **Off-`um->lock` CPU `PROT_NONE` Unmaps & 64-Stripe `va_stripes` Concurrent `mmap` (`radv_amdgpu_winsys.h`, `radv_amdgpu_bo.{h,c}`, `um.rs`):**
+   - Added `um->va_rwlock`, `um->va_stripes[64]` (`32 MiB` stripes, ascending lock order), `um->page_move_gen`, and `bo->um_dying` under the strict deadlock-free DAG `move_lock -> flush_lock -> bo_lock -> um->lock`, `move_lock -> va_rwlock(wr) -> um->lock`, `va_rwlock(rd) -> va_stripes[0..63] -> um->lock`.
+   - Deferred `PROT_NONE` `mmap()` unmaps in `radv_amdgpu_um_drop()` into coalesced `radv_amdgpu_um_cpu_unmaps` flushed outside `um->lock` in `radv_amdgpu_winsys_bo_alias_unmap()` and `radv_amdgpu_um_bo_gone()`.
+   - Snapshotted backing fd / paged `um_page_maps[]` (64-entry stack fast path) under `um->lock`, issued `radv_amdgpu_um_cpu_map_snapshot()` `mmap()` **outside `um->lock`** under `va_rwlock(rd) + va_stripes`, and re-verified `um_dying` + `page_move_gen` on re-entry with clean `PROT_NONE` rollback + retry if a concurrent `um_swap` / replica raced; gated frame retirement in `radv_amdgpu_um_settle()` and `radv_amdgpu_um_bo_gone()` with `va_rwlock(wr)` so no frame or dma-buf fd can close or be reused while an off-lock `mmap()` references it.
+4. **Command-Buffer VRAM IB Pool Cache (`ws->ib_cache`) & Video-IP Local-BO Guard (`radv_amdgpu_winsys.{h,c}`, `radv_amdgpu_cs.c`):**
+   - Added a 12-bucket per-winsys VRAM CS IB BO cache covering `4 KiB..2 MiB` power-of-two grown IBs plus `VIctory-xmem`'s exact `80 KiB` (non-GFX/COMPUTE) and `320 KiB` (GFX/COMPUTE) initial IB sizes (preserving `320 KiB` initial GFX/COMPUTE IBs and `RADEON_FLAG_PREFER_LOCAL_BO`, capped at `~20.4 MiB` worst-case / `~14.25 MiB` active buckets), drained in `radv_amdgpu_winsys_destroy()` after tearing down `l2_wb_tail` and `rb_tail`.
+   - Scoped `bo->base.is_local` skip in `radv_amdgpu_cs_add_buffer()` to `AMD_IP_GFX | AMD_IP_COMPUTE | AMD_IP_SDMA` so video rings (`VCN`/`UVD`/`VCE`) keep their BO list entries.
+5. **Diagnostics & Optional GFX12 Kernel Patches (`radv_radeon_winsys.h`, `radv_queue.c`, `setup.sh`, `patches/linux-pv/`):**
+   - Added `ctx_export_last_fence` and `RADV_QUEUE_BO_LOG=<file>` (zero-cost when unset) for queue preamble/scratch/ring BO fault forensics.
+   - Added `meta/radv_meta_buffer.c`, `radv_query.c`, and `radv_queue.c` to `setup.sh` `radv_compiler()` runtime exclusions so `RADV_BUILD_ID` (`fcfd0d2d512d5819`) remains pinned with zero pipeline rewarm.
+   - Added optional GFX12 `amdgpu` recovery/devcoredump kernel patches `patches/linux-pv/0001..0003*.patch` with `patches/linux-pv/README.md` (not applied by `setup.sh`).
+
+### Offline & Live Card Verification (`0` failures across all suites)
+
+- `./tools/patch.sh mesa` + `./setup.sh mesa` in `distrobox development`: **0 errors, 0 warnings**, `radv_compiler()` hash unchanged (`fcfd0d2d512d5819`).
+- `bash -n setup.sh`, `launcher/tests` (`110/110`), Wine unit suites: `victory-gpu` (`633/633`), `victory-hle` (`266/266`), `victory-loader` (`129/129`).
+- Live RX 7900 XT UM card tests (**5/5 passed**):
+  - `um::tests::pages_move_between_ram_and_card_with_their_bytes` (`14.23 s`; `a map` held `um->lock` `0.0 ms` total / `0.0 ms` max across `12.2 ms` / `6.5 ms` max off-lock `mmap()`).
+  - `um::tests::pages_get_a_copy_on_the_card_and_lose_it` (`0.35 s`).
+  - `um::tests::concurrent_striped_alias_map_unmap_and_moves` (new multi-threaded stress test: `480` worker map/verify/unmap ops across 5 × 32 MiB stripes + `6` concurrent replicate/collapse/place/settle rounds: `PASS` in `0.34 s`).
+  - `um::tests::static_write_combined_pools_use_contiguous_vram` (`3.23 s`) and `um::tests::demand_2mib_pools_promote_and_preserve_bytes` (`0.35 s`).
+
+### Measured Run (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, HWRT on, 6-min BuildWatch `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Run:** `local/benchmark/20261211-023141-rt-buildwatch`, log `local/run/play-wave2-bench-6m.log`, telemetry `local/perf/samples-20261211-023142.csv`, go mark `2026-12-11T01:32:24` (`71` 5 s windows, `330 s` scored, `16,173` frames, `0` pipelines rebuilt out of `99,929` in `a8991d716c084a93`).
+
+| Metric | 6-min Baseline (`20261210-141031-rt-buildwatch`) | Wave 2 (`20261211-023141-rt-buildwatch`) | Delta |
+| --- | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 49.3 / 20.0 ms | 49.0 / 20.5 ms (`49.1` 5 s mean) | -0.3 raw (`+96` mean draws) |
+| Draws-normalized @ 6.5k (`frame_ms` / FPS) | 20.97 ms (`47.69 fps`) | **20.84 ms (`47.97 fps`)** (6,596 draws, 20.96 ms mean) | **-0.13 ms (+0.28 fps)** |
+| 1% / 0.1% low FPS | 31.9 / 19.6 | 31.2 / **20.0** | -0.7 / **+0.4** |
+| Lowest 1 s FPS / `min_equiv` | 31.5 / 12.8 | **34.3 / 13.9** | **+2.8 / +1.1** |
+| p99 / longest frame ms | 31.4 / 78.0 ms | 32.1 / **71.7 ms** | +0.7 / **-6.3 ms** |
+| `>50 ms` / `>100 ms` frames | 17 / 0 | 17 / **0** (`0` `>=80 ms`) | 0 / 0 |
+| Peak VRAM | 15.6 GB | **15.0 GB** (`12.95..14.70` checkpoints) | **-0.6 GB** |
+| HWRT losses / clock gaps `>1.4 s` / stalls | 0 / 0 / 0 | **0** (78.85M BLAS) / **0** / **0** | Parity |
+
+- **UM Lock Contention (`unified memory lock:` mean per 10 s window, Wave 1 `play-wave1-buildwatch.log` [16 windows] → Wave 2 `play-wave2-bench-6m.log` [40 windows]):**
+  - `a map` hold: **`80.8 ms → 22.0 ms` (`-72.8%`, 3.7× lower)**; max single hold **`16.3 ms → 2.8 ms` (`5.8×` lower)** even while off-lock `mmap()` still peaked at `16.3 ms` without holding `um->lock`.
+  - `an unmap` hold: **`68.2 ms → 26.9 ms` (`-60.6%`, 2.5× lower)**.
+  - `a flush` wait: **`0.83 ms → 0.43 ms` (`-48.2%`)**; `a map` wait: **`9.5 ms → 7.8 ms` (`-17.9%`)**.
+- **`texture_late` (go → end):** `written_to_shown` `25.38 ms` (`764,928` slots, `8` 5 s intervals `>50 ms`), `new_texture` `29.38 ms` (`0` `>50 ms`), `sharper_level` `28.91 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0 ms`, `settle=0.0 ms`, `page_move=0.0 ms`; `0` `ahead:` caps or held waits; spotless screenshot.
+- **What the expectation got wrong:** Expected `>50 ms` frames to drop from `17` into single digits and `1%` low / `p99` to beat `31.9` / `31.4 ms`; instead `>50 ms` stayed at `17` and `p99` moved `+0.7 ms` (`32.1 ms`) while the worst-case tail improved clearly (`longest_ms 78.0 → 71.7 ms`, `lowest` 1 s `31.5 → 34.3 fps`, `0.1%` low `19.6 → 20.0 fps`), draws-normalized throughput edged up (`+0.28 fps`), peak VRAM dropped `-0.6 GB`, and `um->lock` hold time fell `61–73%` (`max` hold `5.8×` lower) — confirming the remaining 17 `>50 ms` spikes on RX 7900 XT are GPU-bound / streaming frames (`99.4%` GPU busy) rather than `um->lock` or `sched_jobs` stalls.

@@ -57,6 +57,18 @@ index 5bda755..d1ae534 100644
     case nir_op_sdot_4x8_iadd: {
        if (ctx->options->gfx_level >= GFX11)
           emit_idot_instruction(ctx, instr, aco_opcode::v_dot4_i32_iu8, dst, false, 0x3);
+diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
+index 0b22c61..d94bade 100644
+--- a/src/amd/vulkan/meta/radv_meta_buffer.c
++++ b/src/amd/vulkan/meta/radv_meta_buffer.c
+@@ -392,6 +392,7 @@ radv_update_memory_cp(struct radv_cmd_buffer *cmd_buffer, uint64_t va, const voi
+ 
+    assert(size < RADV_BUFFER_UPDATE_THRESHOLD);
+ 
++   radv_lazy_l2_before_cp(cmd_buffer);
+    radv_emit_cache_flush(cmd_buffer, false);
+    radeon_check_space(device->ws, cs->b, words + 4);
+ 
 diff --git a/src/amd/vulkan/radv_buffer.c b/src/amd/vulkan/radv_buffer.c
 index 06dcc25..128f547 100644
 --- a/src/amd/vulkan/radv_buffer.c
@@ -83,7 +95,7 @@ index 06dcc25..128f547 100644
  
        if (buffer->vk.create_flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..45c9f10 100644
+index 6abb751..da75d5b 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -68,7 +68,7 @@ typedef enum {
@@ -367,7 +379,7 @@ index 6abb751..45c9f10 100644
  /* Return the latest PWS acquire point at which a barrier's destination stages may wait. */
  static enum ac_pws_acquire_point
  radv_dst_stage_to_acquire_point(VkPipelineStageFlags2 dst_stages)
-@@ -8071,22 +8219,97 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
+@@ -8071,22 +8219,117 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
     cmd_buffer->state.pws_acquire_point = MAX2(point, cmd_buffer->state.pws_acquire_point);
  }
  
@@ -432,14 +444,34 @@ index 6abb751..45c9f10 100644
 +   return (dst_flags & ~through_l2) != 0;
 +}
 +
-+static enum ac_barrier_flags
-+radv_dst_access_flush_impl(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 dst_stages,
-+                           VkAccessFlags2 dst_flags, VkAccessFlags3KHR dst3_flags, const struct radv_image *image,
-+                           const VkImageSubresourceRange *range, bool is_buffer, bool skip_img_rb_inv)
++/* On GFX12+ (cp_sdma_ge_use_system_memory_scope), the command processor reads/writes
++ * memory bypassing GL2, so any deferred L2 writeback (l2_wb_pending or l2_buf_wb_pending)
++ * must flush before CP-immediate reads/writes (UpdateBuffer CP path, TOP_OF_PIPE markers).
++ * GFX10/11 CP accesses are GL2-coherent and emit zero extra flushes.
++ */
++bool
++radv_lazy_l2_before_cp(struct radv_cmd_buffer *cmd_buffer)
  {
     struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
     const struct radv_physical_device *pdev = radv_device_physical(device);
 -   bool has_CB_meta = true, has_DB_meta = true;
++
++   if (!pdev->info.cp_sdma_ge_use_system_memory_scope)
++      return false;
++   if (!cmd_buffer->state.l2_wb_pending && !cmd_buffer->state.l2_buf_wb_pending)
++      return false;
++
++   cmd_buffer->state.flush_bits |= AC_BARRIER_WB_L2;
++   return true;
++}
++
++static enum ac_barrier_flags
++radv_dst_access_flush_impl(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 dst_stages,
++                           VkAccessFlags2 dst_flags, VkAccessFlags3KHR dst3_flags, const struct radv_image *image,
++                           const VkImageSubresourceRange *range, bool is_buffer, bool skip_img_rb_inv)
++{
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
 +   const bool non_renderable = is_buffer || (image && !radv_image_is_renderable(pdev, image));
 +   bool has_CB_meta = !is_buffer, has_DB_meta = !is_buffer;
     enum ac_barrier_flags flush_bits = 0;
@@ -471,7 +503,7 @@ index 6abb751..45c9f10 100644
  
     if (image) {
        if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
-@@ -8100,11 +8323,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8100,11 +8343,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           has_DB_meta = false;
     }
  
@@ -500,7 +532,7 @@ index 6abb751..45c9f10 100644
  
     if (dst_flags & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT)) {
        /* SMEM loads are used to read compute dispatch size in shaders */
-@@ -8112,12 +8350,11 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8112,12 +8370,11 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           flush_bits |= AC_BARRIER_INV_SMEM;
        }
  
@@ -518,7 +550,7 @@ index 6abb751..45c9f10 100644
     }
  
     if (dst_flags & (VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT)) {
-@@ -8161,7 +8398,7 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8161,7 +8418,7 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     }
  
     if (dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT) {
@@ -527,7 +559,7 @@ index 6abb751..45c9f10 100644
        if (pdev->info.gfx_level < GFX9)
           flush_bits |= AC_BARRIER_INV_L2;
     }
-@@ -8183,6 +8420,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8183,6 +8440,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     return flush_bits;
  }
  
@@ -575,7 +607,7 @@ index 6abb751..45c9f10 100644
  void
  radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_resolve_barrier *barrier)
  {
-@@ -8231,13 +8509,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -8231,13 +8529,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     radv_gang_barrier(cmd_buffer, barrier->src_stage_mask, barrier->dst_stage_mask);
  }
  
@@ -592,7 +624,7 @@ index 6abb751..45c9f10 100644
     /* If we have a stencil layout that's different from depth, we need to
      * perform the stencil transition separately.
      */
-@@ -8247,18 +8527,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
+@@ -8247,18 +8547,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
        /* Depth-only transitions. */
        if (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
           aspect_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -619,7 +651,7 @@ index 6abb751..45c9f10 100644
  }
  
  static void
-@@ -8954,12 +9236,49 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8954,12 +9256,49 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
  
@@ -673,7 +705,7 @@ index 6abb751..45c9f10 100644
  
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
-@@ -8995,8 +9314,43 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8995,8 +9334,43 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
  
@@ -717,7 +749,7 @@ index 6abb751..45c9f10 100644
     }
  
     radv_describe_end_cmd_buffer(cmd_buffer);
-@@ -10571,6 +10925,20 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10571,6 +10945,20 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
  
        /* Make sure CP DMA is idle on primary prior to executing secondary. */
        primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
@@ -738,7 +770,7 @@ index 6abb751..45c9f10 100644
  
        /* Emit pending flushes on primary prior to executing secondary */
        radv_emit_cache_flush(primary, false);
-@@ -10668,6 +11036,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10668,6 +11056,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
      *    buffers."
      */
     radv_invalidate_state(primary);
@@ -754,7 +786,7 @@ index 6abb751..45c9f10 100644
  }
  
  static void
-@@ -10679,9 +11056,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10679,9 +11076,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
     /* Have to be conservative in cmdbuffers with inherited attachments. */
     if (!render->has_image_views) {
        cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -770,7 +802,7 @@ index 6abb751..45c9f10 100644
     for (uint32_t i = 0; i < render->color_att_count; i++) {
        const struct radv_image_view *iview = render->color_att[i].iview;
  
-@@ -10692,17 +11075,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10692,17 +11095,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
  
        if (!radv_image_is_l2_coherent(device, iview->image, &range)) {
           cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -802,7 +834,7 @@ index 6abb751..45c9f10 100644
     }
  }
  
-@@ -11075,6 +11467,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11075,6 +11487,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
        VkImageLayout initial_layout = attachment_initial_layout(att_info);
        if (initial_layout != color_att[i].layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -818,7 +850,7 @@ index 6abb751..45c9f10 100644
           radv_handle_rendering_image_transition(cmd_buffer, color_att[i].iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_layout, VK_IMAGE_LAYOUT_UNDEFINED,
                                                  color_att[i].layout, VK_IMAGE_LAYOUT_UNDEFINED, NULL);
-@@ -11203,6 +11604,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11203,6 +11624,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
        if (initial_depth_layout != ds_att.layout || initial_stencil_layout != ds_att.stencil_layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -835,7 +867,7 @@ index 6abb751..45c9f10 100644
           radv_handle_rendering_image_transition(cmd_buffer, ds_att.iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_depth_layout, initial_stencil_layout,
                                                  ds_att.layout, ds_att.stencil_layout, sample_locs_info);
-@@ -11339,6 +11750,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11339,6 +11770,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
     radv_emit_fb_mip_change_flush(cmd_buffer);
  
@@ -870,7 +902,7 @@ index 6abb751..45c9f10 100644
     const uint32_t minx = render->area.offset.x;
     const uint32_t miny = render->area.offset.y;
     const uint32_t maxx = minx + render->area.extent.width;
-@@ -15149,6 +15588,12 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
+@@ -15149,6 +15608,12 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
           cmd_buffer->state.cond_render.enabled = false;
        }
  
@@ -883,7 +915,7 @@ index 6abb751..45c9f10 100644
        radv_prepare_dgc(cmd_buffer, pGeneratedCommandsInfo, cmd_buffer, old_predicating);
  
        if (suspend_conditional_rendering) {
-@@ -15777,6 +16222,14 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
+@@ -15777,6 +16242,14 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
     struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
  
@@ -898,7 +930,7 @@ index 6abb751..45c9f10 100644
     radv_compute_dispatch(cmd_buffer, &info);
  }
  
-@@ -16125,7 +16578,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
+@@ -16125,7 +16598,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
     cmd_buffer->state.flush_bits |= flush_bits;
  }
  
@@ -907,7 +939,7 @@ index 6abb751..45c9f10 100644
  radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range,
-@@ -16135,23 +16588,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16135,23 +16608,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     const struct radv_physical_device *pdev = radv_device_physical(device);
  
     if (!radv_htile_enabled(image, range->baseMipLevel) && (pdev->info.gfx_level < GFX12 || !radv_image_has_hiz(image)))
@@ -941,7 +973,7 @@ index 6abb751..45c9f10 100644
  }
  
  static uint32_t
-@@ -16346,7 +16806,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
+@@ -16346,7 +16826,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
  /**
   * Handle color image transitions for DCC/FMASK/CMASK.
   */
@@ -950,7 +982,7 @@ index 6abb751..45c9f10 100644
  radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range)
-@@ -16356,11 +16816,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16356,11 +16836,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     bool needs_fce = false, needs_fmask_decompress = false, needs_fmask_color_expand = false;
  
     if (!radv_image_has_cmask(image) && !radv_image_has_fmask(image) && !radv_dcc_enabled(image, range->baseMipLevel))
@@ -966,7 +998,7 @@ index 6abb751..45c9f10 100644
     }
  
     if (radv_dcc_enabled(image, range->baseMipLevel)) {
-@@ -16406,6 +16868,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16406,6 +16888,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
           needs_fmask_color_expand = true;
     }
  
@@ -978,7 +1010,7 @@ index 6abb751..45c9f10 100644
     if (needs_dcc_decompress) {
        radv_decompress_dcc(cmd_buffer, image, range);
     } else if (needs_fmask_decompress) {
-@@ -16429,6 +16896,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16429,6 +16916,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
  
     if (needs_dcc_retile)
        radv_retile_dcc(cmd_buffer, image);
@@ -987,7 +1019,7 @@ index 6abb751..45c9f10 100644
  }
  
  static unsigned
-@@ -16446,7 +16915,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
+@@ -16446,7 +16935,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
     return radv_image_queue_family_mask(image, qf);
  }
  
@@ -996,7 +1028,7 @@ index 6abb751..45c9f10 100644
  radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout src_layout,
                               VkImageLayout dst_layout, uint32_t src_family_index, uint32_t dst_family_index,
                               const VkImageSubresourceRange *range, const VkSampleLocationsInfoEXT *sample_locs)
-@@ -16464,29 +16933,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+@@ -16464,29 +16953,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
  
        if (cmd_buffer->qf == RADV_QUEUE_TRANSFER && (src_qf == RADV_QUEUE_GENERAL || dst_qf == RADV_QUEUE_GENERAL ||
                                                      src_qf == RADV_QUEUE_COMPUTE || dst_qf == RADV_QUEUE_COMPUTE))
@@ -1035,7 +1067,7 @@ index 6abb751..45c9f10 100644
  }
  
  void
-@@ -16533,9 +17004,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16533,9 +17024,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (radv_device_fault_detection_enabled(device))
        radv_cmd_buffer_trace_emit(cmd_buffer);
  
@@ -1073,7 +1105,7 @@ index 6abb751..45c9f10 100644
     /* Clear the caches that have been flushed to avoid syncing too much
      * when there is some pending active queries.
      */
-@@ -16574,17 +17072,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+@@ -16574,17 +17092,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
     return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
  }
  
@@ -1147,7 +1179,7 @@ index 6abb751..45c9f10 100644
  
     if (cmd_buffer->state.render.active)
        radv_mark_noncoherent_rb(cmd_buffer);
-@@ -16592,39 +17146,250 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16592,39 +17166,250 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_start(cmd_buffer, reason);
     radv_suspend_conditional_rendering(cmd_buffer);
  
@@ -1410,7 +1442,7 @@ index 6abb751..45c9f10 100644
        }
  
        has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;
-@@ -16632,6 +17397,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16632,6 +17417,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
           vk_find_struct_const(dep_info->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
        if (mem_barriers_info) {
@@ -1421,7 +1453,7 @@ index 6abb751..45c9f10 100644
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
  
-@@ -16639,21 +17408,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16639,21 +17428,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
                                                          NULL, barrier->pNext);
              dst_stage_mask |= barrier->dstStageMask;
@@ -1467,7 +1499,7 @@ index 6abb751..45c9f10 100644
  
     bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
     if (!inside_meta_op)
-@@ -16702,8 +17492,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16702,8 +17512,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              dst_stencil_layout = vk_image_layout_stencil_only(dep_info->pImageMemoryBarriers[i].newLayout);
           }
  
@@ -1517,7 +1549,7 @@ index 6abb751..45c9f10 100644
        }
     }
  
-@@ -16718,7 +17547,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16718,7 +17567,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
         * so we can't rely on it fow now.
         */
        radv_sdma_emit_nop(device, cs);
@@ -1527,7 +1559,7 @@ index 6abb751..45c9f10 100644
        dst_flush_bits |= AC_BARRIER_SYNC_CP_DMA;
     }
  
-@@ -16840,6 +17670,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
+@@ -16840,6 +17690,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
     if (cmd_buffer->qf == RADV_QUEUE_VIDEO_DEC || cmd_buffer->qf == RADV_QUEUE_VIDEO_ENC)
        return;
  
@@ -1536,8 +1568,18 @@ index 6abb751..45c9f10 100644
     for (unsigned i = 0; i < eventCount; ++i) {
        VK_FROM_HANDLE(radv_event, event, pEvents[i]);
        uint64_t va = radv_buffer_get_va(event->bo);
+@@ -17553,6 +18405,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+       return;
+    }
+ 
++   if (!(pInfo->stage & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT))
++      radv_lazy_l2_before_cp(cmd_buffer);
++
+    radv_emit_cache_flush(cmd_buffer, false);
+ 
+    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 12);
 diff --git a/src/amd/vulkan/radv_cmd_buffer.h b/src/amd/vulkan/radv_cmd_buffer.h
-index 5d2ebc6..d72156c 100644
+index 5d2ebc6..82cd358 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.h
 +++ b/src/amd/vulkan/radv_cmd_buffer.h
 @@ -345,8 +345,17 @@ struct radv_cmd_state {
@@ -1559,6 +1601,14 @@ index 5d2ebc6..d72156c 100644
  
     /* Inheritance info. */
     VkQueryPipelineStatisticFlags inherited_pipeline_statistics;
+@@ -783,6 +792,7 @@ uint32_t radv_init_fmask(struct radv_cmd_buffer *cmd_buffer, struct radv_image *
+ uint32_t radv_init_display_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, uint32_t value);
+ 
+ void radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed);
++bool radv_lazy_l2_before_cp(struct radv_cmd_buffer *cmd_buffer);
+ 
+ void radv_emit_set_predication_state(struct radv_cmd_buffer *cmd_buffer, bool draw_visible, unsigned pred_op,
+                                      uint64_t va);
 diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
 index da2a20c..50669ba 100644
 --- a/src/amd/vulkan/radv_device.c
@@ -2064,8 +2114,225 @@ index 7bc63a5..d31e957 100644
     if (stage->nir->info.cs.has_cooperative_matrix)
        NIR_PASS(_, stage->nir, radv_nir_opt_cooperative_matrix, gfx_level);
  
+diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
+index 4042dcd..ccd92c8 100644
+--- a/src/amd/vulkan/radv_query.c
++++ b/src/amd/vulkan/radv_query.c
+@@ -2507,6 +2507,9 @@ radv_CmdResetQueryPool(VkCommandBuffer commandBuffer, VkQueryPool queryPool, uin
+    radv_resume_conditional_rendering(cmd_buffer);
+ 
+    if (flush_bits) {
++      if (pdev->info.cp_sdma_ge_use_system_memory_scope &&
++          (cmd_buffer->state.l2_wb_pending || cmd_buffer->state.l2_buf_wb_pending))
++         flush_bits |= AC_BARRIER_INV_L2;
+       cmd_buffer->pending_reset_query = true;
+       cmd_buffer->state.flush_bits |= flush_bits;
+    }
+@@ -2731,12 +2734,17 @@ radv_CmdWriteAccelerationStructuresPropertiesKHR(VkCommandBuffer commandBuffer,
+    VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
+    VK_FROM_HANDLE(radv_query_pool, pool, queryPool);
+    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radv_cmd_stream *cs = cmd_buffer->cs;
+    uint64_t pool_va = radv_buffer_get_va(pool->bo);
+    uint64_t query_va = pool_va + pool->stride * firstQuery;
+ 
+    radv_cs_add_buffer(device->ws, cs->b, pool->bo);
+ 
++   if (pdev->info.cp_sdma_ge_use_system_memory_scope &&
++       (cmd_buffer->state.l2_wb_pending || cmd_buffer->state.l2_buf_wb_pending))
++      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
++
+    radv_emit_cache_flush(cmd_buffer, false);
+ 
+    ASSERTED unsigned cdw_max = radeon_check_space(device->ws, cs->b, 6 * accelerationStructureCount);
+diff --git a/src/amd/vulkan/radv_queue.c b/src/amd/vulkan/radv_queue.c
+index 80cfc66..f706ebe 100644
+--- a/src/amd/vulkan/radv_queue.c
++++ b/src/amd/vulkan/radv_queue.c
+@@ -9,6 +9,12 @@
+  */
+ 
+ #include "radv_queue.h"
++#include <linux/sync_file.h>
++#include <sys/ioctl.h>
++#include <unistd.h>
++#include "util/libsync.h"
++#include "util/os_misc.h"
++#include "util/u_thread.h"
+ #include "tools/radv_debug_hang.h"
+ #include "tools/radv_debug_nir.h"
+ #include "tools/radv_rmv.h"
+@@ -844,9 +850,110 @@ radv_init_graphics_state(struct radv_cmd_stream *cs, struct radv_device *device)
+    }
+ }
+ 
++/* RADV_QUEUE_BO_LOG=FILE: logs queue-owned preamble/scratch/ring BO creations and frees
++ * (with fence busy/completion status) for GPUVM fault forensics. Zero-cost when unset.
++ */
++static FILE *radv_queue_bo_log_file;
++static simple_mtx_t radv_queue_bo_log_lock = SIMPLE_MTX_INITIALIZER;
++static once_flag radv_queue_bo_log_once = ONCE_FLAG_INIT;
++
++static void
++radv_queue_bo_log_open(void)
++{
++   const char *path = os_get_option("RADV_QUEUE_BO_LOG");
++   if (path && *path)
++      radv_queue_bo_log_file = fopen(path, "a");
++}
++
++static uint64_t
++radv_queue_bo_log_now(void)
++{
++   struct timespec now;
++   clock_gettime(CLOCK_REALTIME, &now);
++   return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
++}
++
++static void PRINTFLIKE(1, 2)
++radv_queue_bo_log_line(const char *format, ...)
++{
++   va_list args;
++   va_start(args, format);
++   simple_mtx_lock(&radv_queue_bo_log_lock);
++   fprintf(radv_queue_bo_log_file, "%" PRIu64 " pid %d ", radv_queue_bo_log_now(), (int)getpid());
++   vfprintf(radv_queue_bo_log_file, format, args);
++   fputc('\n', radv_queue_bo_log_file);
++   fflush(radv_queue_bo_log_file);
++   simple_mtx_unlock(&radv_queue_bo_log_lock);
++   va_end(args);
++}
++
++struct radv_queue_bo_log_wait {
++   int fd;
++   const char *name;
++   uint64_t va, size, since;
++};
++
++static int
++radv_queue_bo_log_waiter(void *data)
++{
++   struct radv_queue_bo_log_wait *wait = data;
++   const int ret = sync_wait(wait->fd, 60000);
++   struct sync_file_info info = {0};
++   int status = ret ? -errno : 0;
++
++   if (!ret)
++      status = ioctl(wait->fd, SYNC_IOC_FILE_INFO, &info) ? -errno : info.status;
++   radv_queue_bo_log_line("ended %s va 0x%" PRIx64 " size 0x%" PRIx64 " status %d after %" PRIu64 " ms", wait->name,
++                          wait->va, wait->size, status, radv_queue_bo_log_now() - wait->since);
++   close(wait->fd);
++   free(wait);
++   return 0;
++}
++
++static void
++radv_queue_bo_log(struct radv_device *device, const struct radv_queue *queue, const char *name,
++                  struct radeon_winsys_bo *old, struct radeon_winsys_bo *bo)
++{
++   call_once(&radv_queue_bo_log_once, radv_queue_bo_log_open);
++   if (!radv_queue_bo_log_file || old == bo)
++      return;
++
++   const unsigned qf = queue->vk.queue_family_index, index = queue->vk.index_in_family;
++
++   if (bo) {
++      radv_queue_bo_log_line("made %s va 0x%" PRIx64 " size 0x%" PRIx64 " queue %u.%u", name, radv_buffer_get_va(bo),
++                             bo->size, qf, index);
++   }
++   if (!old)
++      return;
++
++   const uint64_t va = radv_buffer_get_va(old), size = old->size;
++   const int fd = device->ws->ctx_export_last_fence
++                     ? device->ws->ctx_export_last_fence(queue->hw_ctx, radv_queue_ring(queue), queue->vk.index_in_family)
++                     : -1;
++   const bool busy = fd >= 0 && sync_wait(fd, 0) != 0;
++
++   radv_queue_bo_log_line("freed %s va 0x%" PRIx64 " size 0x%" PRIx64 " queue %u.%u busy %d", name, va, size, qf, index,
++                          fd < 0 ? -1 : busy);
++   if (fd < 0)
++      return;
++
++   struct radv_queue_bo_log_wait *wait = malloc(sizeof(*wait));
++   thrd_t thread;
++   if (wait) {
++      *wait = (struct radv_queue_bo_log_wait){fd, name, va, size, radv_queue_bo_log_now()};
++      if (busy && u_thread_create(&thread, radv_queue_bo_log_waiter, wait) == thrd_success) {
++         thrd_detach(thread);
++         return;
++      }
++      free(wait);
++   }
++   close(fd);
++}
++
+ static VkResult
+ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *device,
+-                        const struct radv_queue_ring_info *needs, bool secure)
++                        const struct radv_queue *owner, const struct radv_queue_ring_info *needs, bool secure)
+ {
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    struct radeon_winsys *ws = device->ws;
+@@ -1114,6 +1221,16 @@ radv_update_preamble_cs(struct radv_queue_state *queue, struct radv_device *devi
+    queue->initial_preamble_cs = dest_cs[1];
+    queue->continue_preamble_cs = dest_cs[2];
+ 
++   radv_queue_bo_log(device, owner, "scratch", queue->scratch_bo, scratch_bo);
++   radv_queue_bo_log(device, owner, "compute_scratch", queue->compute_scratch_bo, compute_scratch_bo);
++   radv_queue_bo_log(device, owner, "esgs_ring", queue->esgs_ring_bo, esgs_ring_bo);
++   radv_queue_bo_log(device, owner, "gsvs_ring", queue->gsvs_ring_bo, gsvs_ring_bo);
++   radv_queue_bo_log(device, owner, "descriptor", queue->descriptor_bo, descriptor_bo);
++   radv_queue_bo_log(device, owner, "tess_rings", queue->tess_rings_bo, tess_rings_bo);
++   radv_queue_bo_log(device, owner, "task_rings", queue->task_rings_bo, task_rings_bo);
++   radv_queue_bo_log(device, owner, "mesh_scratch_ring", queue->mesh_scratch_ring_bo, mesh_scratch_ring_bo);
++   radv_queue_bo_log(device, owner, "ge_rings", queue->ge_rings_bo, ge_rings_bo);
++
+    if (scratch_bo != queue->scratch_bo) {
+       if (queue->scratch_bo) {
+          radv_rmv_log_command_buffer_bo_destroy(device, queue->scratch_bo);
+@@ -1193,7 +1310,7 @@ fail:
+ }
+ 
+ static VkResult
+-radv_update_preambles(struct radv_queue_state *queue, struct radv_device *device,
++radv_update_preambles(struct radv_queue_state *queue, struct radv_device *device, const struct radv_queue *owner,
+                       struct vk_command_buffer *const *cmd_buffers, uint32_t cmd_buffer_count, bool *use_perf_counters,
+                       bool *has_follower, bool secure)
+ {
+@@ -1273,7 +1390,7 @@ radv_update_preambles(struct radv_queue_state *queue, struct radv_device *device
+        queue->ring_info.sample_positions == needs.sample_positions)
+       return VK_SUCCESS;
+ 
+-   return radv_update_preamble_cs(queue, device, &needs, secure);
++   return radv_update_preamble_cs(queue, device, owner, &needs, secure);
+ }
+ 
+ /**
+@@ -1544,7 +1661,7 @@ radv_update_gang_preambles(struct radv_queue *queue, bool secure)
+    needs.compute_scratch_waves = queue->state.ring_info.scratch_waves;
+    needs.task_rings = queue->state.ring_info.task_rings;
+ 
+-   r = radv_update_preamble_cs(queue->follower_state, device, &needs, secure);
++   r = radv_update_preamble_cs(queue->follower_state, device, queue, &needs, secure);
+    if (r != VK_SUCCESS)
+       return r;
+ 
+@@ -1639,8 +1756,9 @@ radv_queue_submit_normal(struct radv_queue *queue, struct vk_queue_submit *submi
+    uint32_t wait_count = submission->wait_count;
+    struct vk_sync_wait *waits = submission->waits;
+ 
+-   result = radv_update_preambles(&queue->state, device, submission->command_buffers, submission->command_buffer_count,
+-                                  &use_perf_counters, &use_ace, submission->is_protected);
++   result = radv_update_preambles(&queue->state, device, queue, submission->command_buffers,
++                                  submission->command_buffer_count, &use_perf_counters, &use_ace,
++                                  submission->is_protected);
+    if (result != VK_SUCCESS)
+       return result;
+ 
 diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
-index e200bcb..74ca5e5 100644
+index e200bcb..a6fc6cb 100644
 --- a/src/amd/vulkan/radv_radeon_winsys.h
 +++ b/src/amd/vulkan/radv_radeon_winsys.h
 @@ -53,6 +53,7 @@ enum radeon_bo_flag { /* bitfield */
@@ -2076,7 +2343,7 @@ index e200bcb..74ca5e5 100644
  };
  
  enum radeon_ctx_priority {
-@@ -261,6 +262,11 @@ struct radeon_winsys {
+@@ -261,11 +262,18 @@ struct radeon_winsys {
  
     VkResult (*buffer_make_resident)(struct radeon_winsys *ws, struct radeon_winsys_bo *bo, bool resident);
  
@@ -2088,7 +2355,14 @@ index e200bcb..74ca5e5 100644
     VkResult (*ctx_create)(struct radeon_winsys *ws, enum radeon_ctx_priority priority, struct radeon_winsys_ctx **ctx);
     void (*ctx_destroy)(struct radeon_winsys_ctx *ctx);
  
-@@ -286,6 +292,14 @@ struct radeon_winsys {
+    bool (*ctx_wait_idle)(struct radeon_winsys_ctx *ctx, enum amd_ip_type amd_ip_type, int ring_index);
+ 
++   int (*ctx_export_last_fence)(struct radeon_winsys_ctx *ctx, enum amd_ip_type amd_ip_type, int ring_index);
++
+    int (*ctx_set_pstate)(struct radeon_winsys_ctx *ctx, uint32_t pstate, uint64_t timeout);
+ 
+    enum radeon_bo_domain (*cs_domain)(const struct radeon_winsys *ws);
+@@ -286,6 +294,14 @@ struct radeon_winsys {
  
     void (*cs_set_last_cp_dma_header)(struct ac_cmdbuf *cs, uint32_t *ib_ptr);
     uint32_t *(*cs_get_last_cp_dma_header)(struct ac_cmdbuf *cs);
@@ -2180,7 +2454,7 @@ index 0000000..2ff8b91
 +
 +#endif
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
-index ea78270..7fc41ef 100644
+index ea78270..a7955ef 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c
 @@ -14,6 +14,7 @@
@@ -2212,7 +2486,7 @@ index ea78270..7fc41ef 100644
  
        if ((bo_flags & RADEON_FLAG_GL2_BYPASS) && ws->info.gfx_level >= GFX9)
           flags |= AMDGPU_VM_MTYPE_UC;
-@@ -348,6 +352,2922 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
+@@ -348,6 +352,3165 @@ radv_amdgpu_global_bo_list_del(struct radv_amdgpu_winsys *ws, struct radv_amdgpu
     u_rwlock_wrunlock(&ws->global_bo_list.lock);
  }
  
@@ -2375,6 +2649,78 @@ index ea78270..7fc41ef 100644
 +   FREE(bo);
 +}
 +
++static inline void
++radv_amdgpu_um_stripes_bounds(uint64_t start, uint64_t end, uint32_t *a0, uint32_t *a1, uint32_t *b0, uint32_t *b1)
++{
++   const uint64_t first = start >> RADV_AMDGPU_UM_VA_STRIPE_SHIFT;
++   const uint64_t last = (end - 1) >> RADV_AMDGPU_UM_VA_STRIPE_SHIFT;
++   if (last - first + 1 >= RADV_AMDGPU_UM_VA_STRIPES) {
++      *a0 = 0;
++      *a1 = RADV_AMDGPU_UM_VA_STRIPES;
++      *b0 = 0;
++      *b1 = 0;
++      return;
++   }
++   const uint32_t lo = (uint32_t)(first & (RADV_AMDGPU_UM_VA_STRIPES - 1));
++   const uint32_t hi = (uint32_t)(last & (RADV_AMDGPU_UM_VA_STRIPES - 1));
++   if (lo <= hi) {
++      *a0 = lo;
++      *a1 = hi + 1;
++      *b0 = 0;
++      *b1 = 0;
++   } else {
++      *a0 = 0;
++      *a1 = hi + 1;
++      *b0 = lo;
++      *b1 = RADV_AMDGPU_UM_VA_STRIPES;
++   }
++}
++
++static inline uint64_t
++radv_amdgpu_um_stripes_mask(uint64_t start, uint64_t end)
++{
++   if (start >= end)
++      return 0;
++   uint32_t a0, a1, b0, b1;
++   radv_amdgpu_um_stripes_bounds(start, end, &a0, &a1, &b0, &b1);
++   uint64_t mask = 0;
++   if (a1 > a0) {
++      const uint32_t n = a1 - a0;
++      mask |= (n == 64 ? ~0ull : ((1ull << n) - 1ull) << a0);
++   }
++   if (b1 > b0) {
++      const uint32_t n = b1 - b0;
++      mask |= (n == 64 ? ~0ull : ((1ull << n) - 1ull) << b0);
++   }
++   return mask;
++}
++
++/* Lock hierarchy (strictly deadlock-free):
++ *   move_lock -> flush_lock -> bo_lock -> um->lock
++ *   move_lock -> va_rwlock (wr) -> um->lock
++ *   va_rwlock (rd) -> va_stripes[0..63 ascending] -> um->lock
++ * va_rwlock / va_stripes never nest with flush_lock or bo_lock. */
++static inline void
++radv_amdgpu_um_va_lock_range(struct radv_amdgpu_um *um, uint64_t start, uint64_t end)
++{
++   const uint64_t mask = radv_amdgpu_um_stripes_mask(start, end);
++   u_rwlock_rdlock(&um->va_rwlock);
++   for (uint64_t bits = mask; bits; bits &= bits - 1)
++      simple_mtx_lock(&um->va_stripes[__builtin_ctzll(bits)]);
++}
++
++static inline void
++radv_amdgpu_um_va_unlock_range(struct radv_amdgpu_um *um, uint64_t start, uint64_t end)
++{
++   uint64_t mask = radv_amdgpu_um_stripes_mask(start, end);
++   while (mask) {
++      const unsigned i = 63 - __builtin_clzll(mask);
++      simple_mtx_unlock(&um->va_stripes[i]);
++      mask &= ~(1ull << i);
++   }
++   u_rwlock_rdunlock(&um->va_rwlock);
++}
++
 +struct radv_amdgpu_um *
 +radv_amdgpu_um_acquire(uintptr_t cookie)
 +{
@@ -2393,6 +2739,9 @@ index ea78270..7fc41ef 100644
 +   if (um) {
 +      simple_mtx_init(&um->lock, mtx_plain);
 +      simple_mtx_init(&um->flush_lock, mtx_plain);
++      u_rwlock_init(&um->va_rwlock);
++      for (unsigned i = 0; i < RADV_AMDGPU_UM_VA_STRIPES; i++)
++         simple_mtx_init(&um->va_stripes[i], mtx_plain);
 +      u_rwlock_init(&um->bo_lock);
 +      um->refcount = 1;
 +      um->cookie = cookie;
@@ -2475,6 +2824,9 @@ index ea78270..7fc41ef 100644
 +   }
 +   simple_mtx_destroy(&um->move_lock);
 +   simple_mtx_destroy(&um->flush_lock);
++   for (unsigned i = 0; i < RADV_AMDGPU_UM_VA_STRIPES; i++)
++      simple_mtx_destroy(&um->va_stripes[i]);
++   u_rwlock_destroy(&um->va_rwlock);
 +   simple_mtx_destroy(&um->lock);
 +   u_rwlock_destroy(&um->bo_lock);
 +   free(um->bos);
@@ -3546,9 +3898,67 @@ index ea78270..7fc41ef 100644
 +   simple_mtx_unlock(&um->flush_lock);
 +}
 +
++struct radv_amdgpu_um_cpu_unmaps {
++   struct radv_amdgpu_um_range stack[64];
++   struct radv_amdgpu_um_range *items;
++   size_t count;
++   size_t cap;
++};
++
++static inline void
++radv_amdgpu_um_cpu_unmaps_init(struct radv_amdgpu_um_cpu_unmaps *u)
++{
++   u->items = u->stack;
++   u->count = 0;
++   u->cap = ARRAY_SIZE(u->stack);
++}
++
++static void
++radv_amdgpu_um_cpu_unmaps_push(struct radv_amdgpu_um_cpu_unmaps *u, uint64_t from, uint64_t to)
++{
++   if (from >= to)
++      return;
++   if (u->count && u->items[u->count - 1].end == from) {
++      u->items[u->count - 1].end = to;
++      return;
++   }
++   if (u->count == u->cap) {
++      const size_t new_cap = u->cap * 2;
++      struct radv_amdgpu_um_range *grown =
++         u->items == u->stack ? malloc(new_cap * sizeof(*grown)) : realloc(u->items, new_cap * sizeof(*grown));
++      if (!grown) {
++         /* Allocation fallback: unmap immediately. */
++         (void)mmap((void *)(uintptr_t)from, to - from, PROT_NONE,
++                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++         return;
++      }
++      if (u->items == u->stack)
++         memcpy(grown, u->stack, u->count * sizeof(*grown));
++      u->items = grown;
++      u->cap = new_cap;
++   }
++   u->items[u->count++] = (struct radv_amdgpu_um_range){from, to};
++}
++
++static void
++radv_amdgpu_um_cpu_unmaps_flush(struct radv_amdgpu_um_cpu_unmaps *u)
++{
++   for (size_t i = 0; i < u->count; i++) {
++      const uint64_t from = u->items[i].start;
++      const uint64_t len = u->items[i].end - from;
++      (void)mmap((void *)(uintptr_t)from, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
++                 0);
++   }
++   if (u->items != u->stack)
++      free(u->items);
++   u->items = u->stack;
++   u->count = 0;
++   u->cap = ARRAY_SIZE(u->stack);
++}
++
 +static struct radv_amdgpu_um_alias *
 +radv_amdgpu_um_drop(struct radv_amdgpu_um *um, uint64_t start, uint64_t end, bool reserve,
-+                    struct radv_amdgpu_um_alias *tail)
++                    struct radv_amdgpu_um_alias *tail, struct radv_amdgpu_um_cpu_unmaps *cpu_unmaps)
 +{
 +   struct radv_amdgpu_um_alias *alias = radv_amdgpu_um_first_overlap(um, start, end);
 +
@@ -3558,9 +3968,14 @@ index ea78270..7fc41ef 100644
 +      const uint64_t from = MAX2(start, alias->start);
 +      const uint64_t to = MIN2(end, alias_end);
 +
-+      if (reserve && alias->cpu)
-+         (void)mmap((void *)(uintptr_t)from, to - from, PROT_NONE,
-+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++      if (reserve && alias->cpu) {
++         if (cpu_unmaps) {
++            radv_amdgpu_um_cpu_unmaps_push(cpu_unmaps, from, to);
++         } else {
++            (void)mmap((void *)(uintptr_t)from, to - from, PROT_NONE,
++                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++         }
++      }
 +
 +      if (alias_end > end) {
 +         assert(tail);
@@ -4316,6 +4731,7 @@ index ea78270..7fc41ef 100644
 +      m->prev_seq = pool->um_page_seq[m->page];
 +      pool->um_page_seq[m->page] = UINT64_MAX;
 +   }
++   um->page_move_gen++;
 +   radv_amdgpu_um_reshow(ws, um, moves, n);
 +   t = radv_amdgpu_um_lap(um, 4, t);
 +   const uint32_t zero = radv_amdgpu_winsys_bo(um->zero_bo)->bo_handle;
@@ -4353,6 +4769,7 @@ index ea78270..7fc41ef 100644
 +         pool->um_page_card[moves[k].page] = moves[k].from.card;
 +         pool->um_page_seq[moves[k].page] = moves[k].prev_seq;
 +      }
++      um->page_move_gen++;
 +      radv_amdgpu_um_reshow(ws, um, moves, n);
 +      radv_amdgpu_um_unlock(um);
 +      u_rwlock_wrunlock(&um->bo_lock);
@@ -4562,10 +4979,13 @@ index ea78270..7fc41ef 100644
 +      }
 +   }
 +
-+   /* Return kept frames under um->lock, compacting any overflow into um->retiring[0..to_close]
-+    * (still exclusively owned by um->move_lock) to close OUTSIDE um->lock. */
++   /* Return kept frames under va_rwlock(wr) -> um->lock so any off-lock CPU alias_map
++    * mmap() referencing a retiring frame finishes before the frame is reused or GEM_CLOSEd.
++    * Overflow frames are compacted into um->retiring[0..to_close] (exclusively owned by
++    * um->move_lock) to close OUTSIDE um->lock and va_rwlock. */
 +   uint32_t to_close = 0;
 +   if (retiring_count) {
++      u_rwlock_wrlock(&um->va_rwlock);
 +      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_SETTLE);
 +      for (uint32_t i = 0; i < retiring_count; i++) {
 +         const struct radv_amdgpu_um_frame frame = um->retiring[i].frame;
@@ -4576,6 +4996,7 @@ index ea78270..7fc41ef 100644
 +      }
 +      um->retiring_count = 0;
 +      radv_amdgpu_um_unlock(um);
++      u_rwlock_wrunlock(&um->va_rwlock);
 +   }
 +   for (uint32_t i = 0; i < to_close; i++)
 +      radv_amdgpu_um_frame_close(ws, um, &um->retiring[i].frame);
@@ -4600,18 +5021,20 @@ index ea78270..7fc41ef 100644
 +}
 +
 +static bool
-+radv_amdgpu_um_cpu_map(struct radv_amdgpu_winsys *ws, struct radv_amdgpu_winsys_bo *bo, uint64_t offset,
-+                       uint64_t size, void *addr, int prot)
++radv_amdgpu_um_cpu_map_snapshot(struct radv_amdgpu_winsys *ws, bool paged, uint8_t grain_shift, uint64_t bo_size,
++                                int bo_fd, uint64_t first_page, const uint64_t *page_maps, uint64_t offset,
++                                uint64_t size, void *addr, int prot)
 +{
-+   if (!bo->um_paged)
-+      return mmap(addr, size, prot, MAP_SHARED | MAP_FIXED, bo->um_fd - 1, offset) != MAP_FAILED;
++   if (!paged)
++      return mmap(addr, size, prot, MAP_SHARED | MAP_FIXED, bo_fd, offset) != MAP_FAILED;
 +
-+   const uint64_t grain = 1ull << bo->um_grain;
++   const uint64_t grain = 1ull << grain_shift;
 +   for (uint64_t done = 0; done < size;) {
-+      const uint64_t page = (offset + done) >> bo->um_grain;
++      const uint64_t page = (offset + done) >> grain_shift;
 +      const uint64_t within = (offset + done) & (grain - 1);
-+      const uint64_t n = MIN2(size - done, radv_amdgpu_um_page_size(bo, page) - within);
-+      if (mmap((char *)addr + done, n, prot, MAP_SHARED | MAP_FIXED, ws->fd, bo->um_page_maps[page] + within) ==
++      const uint64_t page_bytes = MIN2(grain, bo_size - page * grain);
++      const uint64_t n = MIN2(size - done, page_bytes - within);
++      if (mmap((char *)addr + done, n, prot, MAP_SHARED | MAP_FIXED, ws->fd, page_maps[page - first_page] + within) ==
 +          MAP_FAILED)
 +         return false;
 +      done += n;
@@ -4719,13 +5142,15 @@ index ea78270..7fc41ef 100644
 +   }
 +
 +again:
++   radv_amdgpu_um_va_lock_range(um, start, start + size);
 +   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_MAP);
 +
 +   if (pool)
 +      bo = radv_amdgpu_um_pool_find(um, pool);
 +   const bool cpu = (prot & (PROT_READ | PROT_WRITE | VK_MEMORY_ALIAS_NOACCESS_BIT_RADV)) != 0;
-+   if (!bo || bo->base.is_virtual || offset + size > bo->base.size) {
++   if (!bo || bo->base.is_virtual || bo->um_dying || offset + size > bo->base.size) {
 +      radv_amdgpu_um_unlock(um);
++      radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +      free(alias);
 +      free(tail);
 +      return VK_ERROR_MEMORY_MAP_FAILED;
@@ -4739,18 +5164,20 @@ index ea78270..7fc41ef 100644
 +         need = MAX2(need, bo->um_page_seq[page]);
 +      if (need == UINT64_MAX) {
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +         os_time_sleep(100);
 +         bo = radv_amdgpu_winsys_bo(_bo);
 +         goto again;
 +      }
 +      if (need > p_atomic_read(&um->move_done_seq)) {
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +         radv_amdgpu_um_wait_done(ws, um, need, "a CPU map of a moving page");
 +         bo = radv_amdgpu_winsys_bo(_bo);
 +         goto again;
 +      }
 +      /* The CPU is about to reach the pages: one that has a copy on the card loses it before the CPU can write.
-+       * Take flush_lock before um->lock (strict lock hierarchy) only when a replica actually exists. */
++       * Release va_rwlock/va_stripes before taking flush_lock -> um->lock so va_rwlock and flush_lock never nest. */
 +      const uint64_t first_p = offset >> bo->um_grain;
 +      const uint64_t last_p = (offset + size - 1) >> bo->um_grain;
 +      bool has_rep = false;
@@ -4762,11 +5189,12 @@ index ea78270..7fc41ef 100644
 +      }
 +      if (has_rep) {
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +         simple_mtx_lock(&um->flush_lock);
 +         radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_MAP);
 +         if (pool)
 +            bo = radv_amdgpu_um_pool_find(um, pool);
-+         if (bo && !bo->base.is_virtual && offset + size <= bo->base.size && bo->um_paged) {
++         if (bo && !bo->base.is_virtual && !bo->um_dying && offset + size <= bo->base.size && bo->um_paged) {
 +            const int64_t collapsing = os_time_get_nano();
 +            radv_amdgpu_um_collapse(ws, um, bo, first_p, last_p);
 +            const uint64_t collapsed = os_time_get_nano() - collapsing;
@@ -4786,6 +5214,7 @@ index ea78270..7fc41ef 100644
 +         int r = ac_drm_bo_export(ws->dev, bo->bo, amdgpu_bo_handle_type_dma_buf_fd, &handle);
 +         if (r) {
 +            radv_amdgpu_um_unlock(um);
++            radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +            free(alias);
 +            free(tail);
 +            fprintf(stderr, "radv/amdgpu: Unified memory needs exportable memory (%d).\n", r);
@@ -4795,19 +5224,90 @@ index ea78270..7fc41ef 100644
 +      }
 +   }
 +
-+   const int64_t mapping = os_time_get_nano();
-+   const int cpu_prot = (prot & VK_MEMORY_ALIAS_NOACCESS_BIT_RADV) ? PROT_NONE : (prot & (PROT_READ | PROT_WRITE));
-+   const bool mapped = !cpu || radv_amdgpu_um_cpu_map(ws, bo, offset, size, addr, cpu_prot);
 +   if (cpu) {
++      /* Snapshot backing descriptors under um->lock, then issue mmap() outside um->lock.
++       * va_rwlock(rd) pins bo->um_fd and prevents um_settle / um_bo_gone from reusing or closing
++       * snapshotted frames; va_stripes serialize overlapping VA operations. */
++      uint64_t maps_stack[64];
++      uint64_t *maps = maps_stack;
++      const bool is_paged = bo->um_paged;
++      const uint8_t grain = bo->um_grain;
++      const uint64_t bo_size = bo->base.size;
++      const int bo_fd = is_paged ? -1 : bo->um_fd - 1;
++      const uint64_t snap_gen = um->page_move_gen;
++      uint64_t first_p = 0, n_pages = 0;
++
++      if (is_paged) {
++         first_p = offset >> grain;
++         n_pages = ((offset + size - 1) >> grain) - first_p + 1;
++         if (n_pages > ARRAY_SIZE(maps_stack)) {
++            maps = malloc(n_pages * sizeof(*maps));
++            if (!maps) {
++               radv_amdgpu_um_unlock(um);
++               radv_amdgpu_um_va_unlock_range(um, start, start + size);
++               free(alias);
++               free(tail);
++               return VK_ERROR_OUT_OF_HOST_MEMORY;
++            }
++         }
++         memcpy(maps, bo->um_page_maps + first_p, n_pages * sizeof(*maps));
++      }
++
++      radv_amdgpu_um_unlock(um);
++
++      const int64_t mapping = os_time_get_nano();
++      const int cpu_prot = (prot & VK_MEMORY_ALIAS_NOACCESS_BIT_RADV) ? PROT_NONE : (prot & (PROT_READ | PROT_WRITE));
++      const bool mapped = radv_amdgpu_um_cpu_map_snapshot(ws, is_paged, grain, bo_size, bo_fd, first_p, maps, offset,
++                                                          size, addr, cpu_prot);
 +      const uint64_t took = os_time_get_nano() - mapping;
++      if (!mapped) {
++         (void)mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
++         if (maps != maps_stack)
++            free(maps);
++         free(alias);
++         free(tail);
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      }
++
++      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_MAP);
 +      um->map_ns[2] += took;
 +      um->map_ns[3] = MAX2(um->map_ns[3], took);
-+   }
-+   if (!mapped) {
-+      radv_amdgpu_um_unlock(um);
-+      free(alias);
-+      free(tail);
-+      return VK_ERROR_MEMORY_MAP_FAILED;
++
++      if (bo->um_dying) {
++         radv_amdgpu_um_unlock(um);
++         (void)mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
++         if (maps != maps_stack)
++            free(maps);
++         free(alias);
++         free(tail);
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      }
++
++      if (is_paged && um->page_move_gen != snap_gen) {
++         const uint64_t done_seq = p_atomic_read(&um->move_done_seq);
++         bool raced = false;
++         for (uint64_t i = 0; i < n_pages; i++) {
++            const uint64_t p = first_p + i;
++            if (bo->um_page_maps[p] != maps[i] || bo->um_page_seq[p] > done_seq || bo->um_page_rep[p].handle != 0) {
++               raced = true;
++               break;
++            }
++         }
++         if (raced) {
++            radv_amdgpu_um_unlock(um);
++            (void)mmap(addr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++            radv_amdgpu_um_va_unlock_range(um, start, start + size);
++            if (maps != maps_stack)
++               free(maps);
++            bo = radv_amdgpu_winsys_bo(_bo);
++            goto again;
++         }
++      }
++
++      if (maps != maps_stack)
++         free(maps);
 +   }
 +
 +   const bool want_card = !(um->keep && (prot & VK_MEMORY_ALIAS_HIDDEN_BIT_RADV)) ||
@@ -4822,13 +5322,14 @@ index ea78270..7fc41ef 100644
 +          * enclosing alias and its 2 MiB GPU PTEs intact without a GEM_VA. */
 +         existing->cpu = true;
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +         free(alias);
 +         free(tail);
 +         return VK_SUCCESS;
 +      }
 +   }
 +
-+   free(radv_amdgpu_um_drop(um, start, start + size, false, tail));
++   free(radv_amdgpu_um_drop(um, start, start + size, false, tail, NULL));
 +
 +   alias->start = start;
 +   alias->size = size;
@@ -4847,14 +5348,16 @@ index ea78270..7fc41ef 100644
 +      if (um->keep) {
 +         radv_amdgpu_um_sync_range(ws, um, start, start + size);
 +      } else if (radv_amdgpu_um_mirrors_update(ws, um, start, size, bo, offset)) {
-+         radv_amdgpu_um_drop(um, start, start + size, true, NULL);
++         radv_amdgpu_um_drop(um, start, start + size, true, NULL, NULL);
 +         radv_amdgpu_um_mirrors_update(ws, um, start, size, NULL, 0);
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 +      }
 +   }
 +
 +   radv_amdgpu_um_unlock(um);
++   radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +
 +   return VK_SUCCESS;
 +}
@@ -4877,6 +5380,7 @@ index ea78270..7fc41ef 100644
 +      radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_UNMAP);
 +      struct radv_amdgpu_winsys_bo *pool = radv_amdgpu_um_pool_find(um, start);
 +      if (pool) {
++         pool->um_dying = true;
 +         list_del(&pool->um_pool_link);
 +         for (uint32_t i = 0; i < pool->um_page_count; i++) {
 +            if (pool->um_page_card[i] || pool->um_page_rep[i].handle)
@@ -4900,9 +5404,13 @@ index ea78270..7fc41ef 100644
 +   if (!tail)
 +      return VK_ERROR_OUT_OF_HOST_MEMORY;
 +
++   struct radv_amdgpu_um_cpu_unmaps cpu_unmaps;
++   radv_amdgpu_um_cpu_unmaps_init(&cpu_unmaps);
++
++   radv_amdgpu_um_va_lock_range(um, start, start + size);
 +   radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_UNMAP);
 +   if (radv_amdgpu_um_first_overlap(um, start, start + size)) {
-+      tail = radv_amdgpu_um_drop(um, start, start + size, true, tail);
++      tail = radv_amdgpu_um_drop(um, start, start + size, true, tail, &cpu_unmaps);
 +      if (um->keep && !um->audit) {
 +         um->counts[2]++;
 +         if (radv_amdgpu_um_tree_first(&um->shown, start, start + size))
@@ -4915,6 +5423,8 @@ index ea78270..7fc41ef 100644
 +      }
 +   }
 +   radv_amdgpu_um_unlock(um);
++   radv_amdgpu_um_cpu_unmaps_flush(&cpu_unmaps);
++   radv_amdgpu_um_va_unlock_range(um, start, start + size);
 +   free(tail);
 +
 +   return r ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_SUCCESS;
@@ -4934,7 +5444,12 @@ index ea78270..7fc41ef 100644
 +      simple_mtx_unlock(&um->flush_lock);
 +   }
 +
-+   if (um && bo->um_aliases) {
++   if (um && (bo->um_listed || bo->um_paged || bo->um_aliases || bo->um_fd)) {
++      /* Wait for any off-um->lock CPU alias_map / alias_unmap referencing this BO or its
++       * pages to complete before dropping aliases or closing bo->um_fd. */
++      u_rwlock_wrlock(&um->va_rwlock);
++      struct radv_amdgpu_um_cpu_unmaps cpu_unmaps;
++      radv_amdgpu_um_cpu_unmaps_init(&cpu_unmaps);
 +      for (;;) {
 +         radv_amdgpu_um_lock(um, RADV_AMDGPU_UM_LOCK_FLUSH);
 +         if (!bo->um_aliases) {
@@ -4947,7 +5462,7 @@ index ea78270..7fc41ef 100644
 +            struct radv_amdgpu_um_alias *next = (struct radv_amdgpu_um_alias *)rb_node_next(&alias->node);
 +            if (alias->bo == bo) {
 +               const uint64_t start = alias->start, size = alias->size;
-+               radv_amdgpu_um_drop(um, start, start + size, true, NULL);
++               radv_amdgpu_um_drop(um, start, start + size, true, NULL, &cpu_unmaps);
 +               if (!um->keep)
 +                  radv_amdgpu_um_mirrors_update(ws, um, start, size, NULL, 0);
 +               dropped++;
@@ -4956,9 +5471,11 @@ index ea78270..7fc41ef 100644
 +         }
 +         const bool more = bo->um_aliases != 0 && dropped > 0;
 +         radv_amdgpu_um_unlock(um);
++         radv_amdgpu_um_cpu_unmaps_flush(&cpu_unmaps);
 +         if (!more)
 +            break;
 +      }
++      u_rwlock_wrunlock(&um->va_rwlock);
 +   }
 +
 +   if (um && bo->um_shown) {
@@ -5135,7 +5652,7 @@ index ea78270..7fc41ef 100644
  static void
  radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo *_bo)
  {
-@@ -355,6 +3275,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
+@@ -355,6 +3518,11 @@ radv_amdgpu_winsys_virtual_bo_destroy(struct radeon_winsys *_ws, struct radeon_w
     struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
     int r;
  
@@ -5147,7 +5664,7 @@ index ea78270..7fc41ef 100644
     r = radv_amdgpu_virtual_bo_clear_mapping(ws, bo);
     if (r) {
        fprintf(stderr, "radv/amdgpu: Failed to clear a PRT VA region (%d).\n", r);
-@@ -377,6 +3302,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
+@@ -377,6 +3545,8 @@ radv_amdgpu_winsys_bo_destroy(struct radeon_winsys *_ws, struct radeon_winsys_bo
        return;
     }
  
@@ -5156,7 +5673,7 @@ index ea78270..7fc41ef 100644
     if (bo->cpu_map)
        munmap(bo->cpu_map, bo->base.size);
  
-@@ -567,7 +3494,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -567,7 +3737,9 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     bo->va_handle = va_handle;
  
     request.alloc_size = size;
@@ -5167,7 +5684,7 @@ index ea78270..7fc41ef 100644
  
     if (initial_domain & RADEON_DOMAIN_VRAM) {
        request.preferred_heap |= AMDGPU_GEM_DOMAIN_VRAM;
-@@ -608,8 +3537,13 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -608,8 +3780,13 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
        request.flags |= AMDGPU_GEM_CREATE_CPU_GTT_USWC;
     if (!(flags & RADEON_FLAG_IMPLICIT_SYNC))
        request.flags |= AMDGPU_GEM_CREATE_EXPLICIT_SYNC;
@@ -5183,7 +5700,7 @@ index ea78270..7fc41ef 100644
        bo->base.is_local = true;
        request.flags |= AMDGPU_GEM_CREATE_VM_ALWAYS_VALID;
     }
-@@ -647,7 +3581,19 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -647,7 +3824,19 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
     r = ac_drm_bo_export(ws->dev, buf_handle, amdgpu_bo_handle_type_kms, &kms_handle);
     assert(!r);
  
@@ -5204,7 +5721,7 @@ index ea78270..7fc41ef 100644
     if (r) {
        result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
        goto error_va_map;
-@@ -655,7 +3601,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+@@ -655,7 +3844,7 @@ radv_amdgpu_winsys_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
  
     if (flags & RADEON_FLAG_VM_PAD_1PAGE) {
        /* Map the first page of the same BO as read-only after the BO itself. */
@@ -5213,7 +5730,7 @@ index ea78270..7fc41ef 100644
                                 AMDGPU_VA_OP_MAP);
        if (r) {
           result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-@@ -815,6 +3761,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
+@@ -815,6 +4004,11 @@ radv_amdgpu_winsys_bo_from_ptr(struct radeon_winsys *_ws, void *pointer, uint64_
      */
     *out_bo = NULL;
  
@@ -5225,7 +5742,7 @@ index ea78270..7fc41ef 100644
     bo = CALLOC_STRUCT(radv_amdgpu_winsys_bo);
     if (!bo)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
-@@ -1212,7 +4163,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
+@@ -1212,7 +4406,7 @@ radv_amdgpu_winsys_bo_make_resident(struct radeon_winsys *_ws, struct radeon_win
     /* Do not add the BO to the global list if it's a local BO because the
      * kernel maintains a list for us.
      */
@@ -5234,7 +5751,7 @@ index ea78270..7fc41ef 100644
        return VK_SUCCESS;
  
     /* Do not add the BO twice to the global list if the allbos debug
-@@ -1324,6 +4275,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1324,6 +4518,8 @@ radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.buffer_virtual_bind = radv_amdgpu_winsys_bo_virtual_bind;
     ws->base.buffer_get_flags_from_fd = radv_amdgpu_bo_get_flags_from_fd;
     ws->base.buffer_make_resident = radv_amdgpu_winsys_bo_make_resident;
@@ -5244,10 +5761,10 @@ index ea78270..7fc41ef 100644
     ws->base.dump_bo_log = radv_amdgpu_dump_bo_log;
     ws->base.bo_wait_for_idle = radv_amdgpu_bo_wait_for_idle;
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
-index 5458cf0..50d3e94 100644
+index 5458cf0..e8c9230 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.h
-@@ -37,6 +37,34 @@ struct radv_amdgpu_winsys_bo {
+@@ -37,6 +37,35 @@ struct radv_amdgpu_winsys_bo {
     void *cpu_map;
  
     bool emulate_sparse_residency;
@@ -5264,6 +5781,7 @@ index 5458cf0..50d3e94 100644
 +   uint64_t um_shown_longest;
 +   bool um_mirror;
 +   bool um_arena;
++   bool um_dying;
 +   uint64_t um_mirror_start;
 +   struct list_head um_mirror_link;
 +   bool um_paged;
@@ -5282,7 +5800,7 @@ index 5458cf0..50d3e94 100644
  };
  
  static inline struct radv_amdgpu_winsys_bo *
-@@ -47,4 +75,16 @@ radv_amdgpu_winsys_bo(struct radeon_winsys_bo *bo)
+@@ -47,4 +76,16 @@ radv_amdgpu_winsys_bo(struct radeon_winsys_bo *bo)
  
  void radv_amdgpu_bo_init_functions(struct radv_amdgpu_winsys *ws);
  
@@ -5300,18 +5818,33 @@ index 5458cf0..50d3e94 100644
 +
  #endif /* RADV_AMDGPU_BO_H */
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
-index 7c01a41..01cbb7d 100644
+index 7c01a41..156c1b8 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
-@@ -15,6 +15,7 @@
+@@ -6,15 +6,22 @@
+  */
+ 
+ #include <assert.h>
++#include <inttypes.h>
+ #include <libsync.h>
+ #include <pthread.h>
++#include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include "drm-uapi/amdgpu_drm.h"
+ 
+ #include "tools/radv_debug.h"
  #include "util/detect_os.h"
  #include "util/os_time.h"
++#include "util/u_atomic.h"
++#include "util/u_call_once.h"
++#include "util/u_math.h"
  #include "util/u_memory.h"
 +#include "ac_barrier.h"
  #include "ac_cmdbuf_cp.h"
  #include "ac_debug.h"
  #include "ac_linux_drm.h"
-@@ -80,6 +81,18 @@ struct radv_amdgpu_cs {
+@@ -80,6 +87,18 @@ struct radv_amdgpu_cs {
  
     /* The header dword of the last CP DMA packet in the command buffer. */
     uint32_t *last_cp_dma_header;
@@ -5330,17 +5863,140 @@ index 7c01a41..01cbb7d 100644
  };
  
  struct radv_winsys_sem_counts {
-@@ -233,7 +246,8 @@ radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
+@@ -128,6 +147,7 @@ struct radv_amdgpu_cs_request {
+     */
+    struct drm_amdgpu_bo_list_entry *handles;
+    uint32_t num_handles;
++   int follower_ip; /* a gang's follower IP, or -1 */
+ 
+    /** Number of IBs to submit in the field ibs. */
+    uint32_t number_of_ibs;
+@@ -174,6 +194,90 @@ radv_amdgpu_cs_free_annotation(struct hash_entry *entry)
+    free(entry->data);
+ }
+ 
++static inline enum radeon_bo_flag
++radv_amdgpu_cs_vram_flags(void)
++{
++   return RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING | RADEON_FLAG_PREFER_LOCAL_BO |
++          RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | RADEON_FLAG_GTT_WC;
++}
++
++/* Per-bucket caps for 4 KiB..2 MiB power-of-two + 80 KiB / 320 KiB initial VRAM CS IB BOs (~20.4 MiB worst-case). */
++static const uint8_t radv_amdgpu_ib_cache_caps[RADV_AMDGPU_IB_CACHE_BUCKETS] = {
++   8,  /* 4 KiB */
++   16, /* 8 KiB */
++   16, /* 16 KiB */
++   16, /* 32 KiB */
++   12, /* 64 KiB */
++   8,  /* 128 KiB */
++   6,  /* 256 KiB */
++   4,  /* 512 KiB */
++   4,  /* 1 MiB */
++   2,  /* 2 MiB */
++   16, /* 80 KiB (initial non-GFX/COMPUTE CS) */
++   16, /* 320 KiB (initial GFX/COMPUTE CS) */
++};
++
++static inline int
++radv_amdgpu_ib_cache_bucket(uint64_t size)
++{
++   if (size == 80ull * 1024)
++      return RADV_AMDGPU_IB_CACHE_BUCKET_80K;
++   if (size == 320ull * 1024)
++      return RADV_AMDGPU_IB_CACHE_BUCKET_320K;
++   const uint64_t min_size = 1ull << RADV_AMDGPU_IB_CACHE_MIN_SHIFT;
++   const uint64_t max_size = 1ull << RADV_AMDGPU_IB_CACHE_MAX_SHIFT;
++   if (size >= min_size && size <= max_size && util_is_power_of_two_nonzero64(size))
++      return (int)(util_logbase2_64(size) - RADV_AMDGPU_IB_CACHE_MIN_SHIFT);
++   return -1;
++}
++
++static struct radeon_winsys_bo *
++radv_amdgpu_cs_ib_cache_pop(struct radv_amdgpu_winsys *ws, uint64_t size, uint32_t alignment,
++                            enum radeon_bo_domain domain, enum radeon_bo_flag flags)
++{
++   if (ws->debug_all_bos || domain != RADEON_DOMAIN_VRAM || flags != radv_amdgpu_cs_vram_flags() ||
++       alignment > (1ull << RADV_AMDGPU_IB_CACHE_MIN_SHIFT))
++      return NULL;
++
++   const int bucket = radv_amdgpu_ib_cache_bucket(size);
++   if (bucket < 0)
++      return NULL;
++
++   struct radeon_winsys_bo *bo = NULL;
++   simple_mtx_lock(&ws->ib_cache.lock);
++   if (ws->ib_cache.count[bucket] > 0)
++      bo = ws->ib_cache.bos[bucket][--ws->ib_cache.count[bucket]];
++   simple_mtx_unlock(&ws->ib_cache.lock);
++
++   return bo;
++}
++
++static void
++radv_amdgpu_cs_ib_cache_put(struct radv_amdgpu_winsys *ws, struct radeon_winsys_bo *_bo)
++{
++   if (!_bo)
++      return;
++
++   struct radv_amdgpu_winsys_bo *bo = radv_amdgpu_winsys_bo(_bo);
++   if (!ws->debug_all_bos && bo->base.initial_domain == RADEON_DOMAIN_VRAM &&
++       bo->flags == radv_amdgpu_cs_vram_flags() && bo->priority == RADV_BO_PRIORITY_CS && bo->cpu_map != NULL) {
++      const int bucket = radv_amdgpu_ib_cache_bucket(bo->base.size);
++      if (bucket >= 0) {
++         bool cached = false;
++         simple_mtx_lock(&ws->ib_cache.lock);
++         if (ws->ib_cache.count[bucket] < radv_amdgpu_ib_cache_caps[bucket]) {
++            ws->ib_cache.bos[bucket][ws->ib_cache.count[bucket]++] = _bo;
++            cached = true;
++         }
++         simple_mtx_unlock(&ws->ib_cache.lock);
++         if (cached)
++            return;
++      }
++   }
++
++   ws->base.buffer_destroy(&ws->base, _bo);
++}
++
+ static void
+ radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
+ {
+@@ -182,10 +286,10 @@ radv_amdgpu_cs_destroy(struct ac_cmdbuf *rcs)
+    _mesa_hash_table_destroy(cs->annotations, radv_amdgpu_cs_free_annotation);
+ 
+    if (cs->ib_buffer)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffer);
++      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffer);
+ 
+    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
++      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffers[i].bo);
+ 
+    free(cs->ib_buffers);
+    free(cs->handles);
+@@ -233,10 +337,17 @@ radv_amdgpu_cs_bo_create(struct radv_amdgpu_cs *cs, uint32_t ib_size)
     const enum radeon_bo_flag gtt_wc_flag = avoid_vram ? 0 : RADEON_FLAG_GTT_WC;
     /* Bypass GL2 because command buffers are read only once and it's better for latency. */
     const enum radeon_bo_flag flags = RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING |
 -                                     RADEON_FLAG_READ_ONLY | RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
 +                                     RADEON_FLAG_PREFER_LOCAL_BO | RADEON_FLAG_READ_ONLY |
 +                                     RADEON_FLAG_GL2_BYPASS | gtt_wc_flag;
++
++   const uint32_t ib_alignment = cs->ws->info.ip[cs->hw_ip].ib_alignment;
++   struct radeon_winsys_bo *cached = radv_amdgpu_cs_ib_cache_pop(cs->ws, ib_size, ib_alignment, domain, flags);
++   if (cached) {
++      cs->ib_buffer = cached;
++      return VK_SUCCESS;
++   }
  
-    return ws->buffer_create(ws, ib_size, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0,
-                             &cs->ib_buffer);
-@@ -277,7 +291,8 @@ radv_amdgpu_cs_get_initial_size(struct radv_amdgpu_winsys *ws, enum amd_ip_type
+-   return ws->buffer_create(ws, ib_size, cs->ws->info.ip[cs->hw_ip].ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0,
+-                            &cs->ib_buffer);
++   return ws->buffer_create(ws, ib_size, ib_alignment, domain, flags, RADV_BO_PRIORITY_CS, 0, &cs->ib_buffer);
+ }
+ 
+ static VkResult
+@@ -277,7 +388,8 @@ radv_amdgpu_cs_get_initial_size(struct radv_amdgpu_winsys *ws, enum amd_ip_type
  {
     const uint32_t ib_alignment = ws->info.ip[ip_type].ib_alignment;
     assert(util_is_power_of_two_nonzero(ib_alignment));
@@ -5350,7 +6006,21 @@ index 7c01a41..01cbb7d 100644
  }
  
  static struct ac_cmdbuf *
-@@ -460,6 +475,38 @@ radv_amdgpu_cs_set_last_cp_dma_header(struct ac_cmdbuf *_cs, uint32_t *ib_ptr)
+@@ -412,9 +524,11 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
+ 
+    cs->ws->base.cs_finalize(_cs);
+ 
+-   uint64_t ib_size = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
++   uint64_t ib_size = MAX2(min_size * 4 + 16, (uint64_t)cs->base.max_dw * 4 * 2);
+ 
+-   ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
++   ib_size = align64(MIN2(ib_size, (uint64_t)~C_3F3_IB_SIZE), ib_alignment);
++   if (ib_size >= (1ull << RADV_AMDGPU_IB_CACHE_MIN_SHIFT) && ib_size <= (1ull << RADV_AMDGPU_IB_CACHE_MAX_SHIFT))
++      ib_size = util_next_power_of_two64(ib_size);
+ 
+    VkResult result = radv_amdgpu_cs_bo_create(cs, ib_size);
+ 
+@@ -460,6 +574,38 @@ radv_amdgpu_cs_set_last_cp_dma_header(struct ac_cmdbuf *_cs, uint32_t *ib_ptr)
     cs->last_cp_dma_header = ib_ptr;
  }
  
@@ -5389,7 +6059,7 @@ index 7c01a41..01cbb7d 100644
  static uint32_t *
  radv_amdgpu_cs_get_last_cp_dma_header(struct ac_cmdbuf *_cs)
  {
-@@ -538,6 +585,15 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
+@@ -538,6 +684,15 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
     cs->base.reserved_dw = 0;
     cs->status = VK_SUCCESS;
     cs->last_cp_dma_header = NULL;
@@ -5405,7 +6075,16 @@ index 7c01a41..01cbb7d 100644
  
     for (unsigned i = 0; i < cs->num_buffers; ++i) {
        unsigned hash = cs->handles[i].bo_handle & (ARRAY_SIZE(cs->buffer_hash_table) - 1);
-@@ -573,6 +629,9 @@ radv_amdgpu_cs_unchain(struct ac_cmdbuf *cs)
+@@ -554,7 +709,7 @@ radv_amdgpu_cs_reset(struct ac_cmdbuf *_cs)
+    cs->ws->base.cs_add_buffer(&cs->base, cs->ib_buffer);
+ 
+    for (unsigned i = 0; i < cs->num_ib_buffers; ++i)
+-      cs->ws->base.buffer_destroy(&cs->ws->base, cs->ib_buffers[i].bo);
++      radv_amdgpu_cs_ib_cache_put(cs->ws, cs->ib_buffers[i].bo);
+ 
+    cs->num_ib_buffers = 0;
+    cs->ib.ib_mc_address = radv_amdgpu_winsys_bo(cs->ib_buffer)->base.va;
+@@ -573,6 +728,9 @@ radv_amdgpu_cs_unchain(struct ac_cmdbuf *cs)
  {
     struct radv_amdgpu_cs *acs = radv_amdgpu_cs(cs);
  
@@ -5415,7 +6094,7 @@ index 7c01a41..01cbb7d 100644
     if (!acs->chained_to)
        return;
  
-@@ -601,9 +660,24 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
+@@ -601,9 +759,24 @@ radv_amdgpu_cs_chain(struct ac_cmdbuf *cs, struct ac_cmdbuf *next_cs, bool pre_e
     if (!acs->chain_ib)
        return false;
  
@@ -5440,16 +6119,22 @@ index 7c01a41..01cbb7d 100644
  
     cs->buf[cs->cdw - 4] = PKT3(PKT3_INDIRECT_BUFFER, 2, 0);
     cs->buf[cs->cdw - 3] = next_acs->ib.ib_mc_address;
-@@ -675,7 +749,7 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
-    if (cs->status != VK_SUCCESS)
+@@ -678,6 +851,14 @@ radv_amdgpu_cs_add_buffer(struct ac_cmdbuf *_cs, struct radeon_winsys_bo *_bo)
+    if (bo->base.is_virtual)
        return;
  
--   if (bo->base.is_virtual)
-+   if (bo->base.is_virtual || bo->base.is_local)
-       return;
- 
++   /* An always-valid (local) BO is in the VM for every submission, so GFX/COMPUTE/SDMA
++    * need no list entry for it. Video rings (VCN/UVD/VCE) parse their IBs in the kernel
++    * and require the entry (#1673).
++    */
++   if (bo->base.is_local &&
++       (cs->hw_ip == AMD_IP_GFX || cs->hw_ip == AMD_IP_COMPUTE || cs->hw_ip == AMD_IP_SDMA))
++      return;
++
     radv_amdgpu_cs_add_buffer_internal(cs, bo->bo_handle, bo->priority);
-@@ -945,14 +1019,17 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+ }
+ 
+@@ -945,14 +1126,17 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
     struct drm_amdgpu_bo_list_entry *handles = NULL;
     unsigned num_handles = 0;
  
@@ -5469,7 +6154,7 @@ index 7c01a41..01cbb7d 100644
        struct radv_amdgpu_cs *cs = (struct radv_amdgpu_cs *)cs_array[0];
        if (cs->num_buffers == 0)
           return VK_SUCCESS;
-@@ -964,7 +1041,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -964,7 +1148,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
        memcpy(handles, cs->handles, sizeof(handles[0]) * cs->num_buffers);
        num_handles = cs->num_buffers;
     } else {
@@ -5478,7 +6163,7 @@ index 7c01a41..01cbb7d 100644
        total_buffer_count += radv_amdgpu_count_cs_array_bo(cs_array, count);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(initial_preamble_array, num_initial_preambles);
        total_buffer_count += radv_amdgpu_count_cs_array_bo(continue_preamble_array, num_continue_preambles);
-@@ -978,6 +1055,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
+@@ -978,6 +1162,7 @@ radv_amdgpu_get_bo_list(struct radv_amdgpu_winsys *ws, struct ac_cmdbuf **cs_arr
           return VK_ERROR_OUT_OF_HOST_MEMORY;
  
        num_handles = radv_amdgpu_copy_global_bo_list(ws, handles);
@@ -5486,7 +6171,192 @@ index 7c01a41..01cbb7d 100644
        num_handles = radv_amdgpu_add_cs_array_to_bo_list(cs_array, count, handles, num_handles);
        num_handles =
           radv_amdgpu_add_cs_array_to_bo_list(initial_preamble_array, num_initial_preambles, handles, num_handles);
-@@ -1043,6 +1121,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -998,6 +1183,184 @@ radv_assign_last_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_reque
+    radv_amdgpu_request_to_fence(ctx, &ctx->last_submission[request->ip_type][request->ring], request);
+ }
+ 
++/* amdgpu_cs_ioctl locks the page directory and every listed buffer before amdgpu_ctx_wait_prev_fence waits for
++ * the submission amdgpu.sched_jobs earlier on the same entity (context, IP, ring). A queue that far ahead of the
++ * card then sleeps holding the process's GPU address-space lock, and page faults, GEM_VA and other submissions
++ * wait behind it. So the wait is done here first, with no lock held, for a submission a margin newer than the
++ * kernel's: entities complete in order, so the next margin + 1 submissions on the entity find the kernel's one
++ * done. RADV_UM_AHEAD_WAIT=0 turns it off, RADV_UM_AHEAD_LIMIT=n waits for n ahead instead of sched_jobs - margin,
++ * RADV_UM_AHEAD_STATS=1 prints the counters every 5 s.
++ *
++ * The unlocked pre-wait waits RADV_AHEAD_CAP_NS at most so a submission waiting on work this thread has yet to
++ * send does not deadlock; the in-lock wait waits until finished, as the kernel would.
++ */
++#define RADV_AHEAD_CAP_NS UINT64_C(100000000)
++static struct {
++   bool on, stats;
++   uint64_t sched_jobs, limit;
++   uint64_t submits, waits, in_lock_waits, uf_skips, slept, wait_ns, last_print, capped, held;
++} radv_ahead;
++static util_once_flag radv_ahead_once = UTIL_ONCE_FLAG_INIT;
++
++static bool
++radv_amdgpu_ip_has_user_fence(unsigned ip_type)
++{
++   return ip_type < AMDGPU_HW_IP_NUM && ip_type != AMDGPU_HW_IP_UVD && ip_type != AMDGPU_HW_IP_VCE &&
++          ip_type != AMDGPU_HW_IP_UVD_ENC && ip_type != AMDGPU_HW_IP_VCN_DEC && ip_type != AMDGPU_HW_IP_VCN_ENC &&
++          ip_type != AMDGPU_HW_IP_VCN_JPEG;
++}
++
++static void
++radv_ahead_init(void)
++{
++   uint64_t jobs = 32;
++   FILE *f = fopen("/sys/module/amdgpu/parameters/sched_jobs", "r");
++   if (f) {
++      uint64_t value;
++      if (fscanf(f, "%" SCNu64, &value) == 1 && util_is_power_of_two_nonzero64(value))
++         jobs = value;
++      fclose(f);
++   }
++   const uint64_t margin = jobs >= 4 ? 2 : 1;
++   const char *limit = getenv("RADV_UM_AHEAD_LIMIT");
++   const char *on = getenv("RADV_UM_AHEAD_WAIT");
++   const char *stats = getenv("RADV_UM_AHEAD_STATS");
++
++   radv_ahead.sched_jobs = jobs;
++   radv_ahead.limit = jobs > margin ? jobs - margin : 1;
++   if (limit && strtoull(limit, NULL, 10) > 0)
++      radv_ahead.limit = MIN2(strtoull(limit, NULL, 10), jobs);
++   radv_ahead.on = !on || strcmp(on, "0");
++   radv_ahead.stats = stats && !strcmp(stats, "1");
++}
++
++static void
++radv_ahead_max(uint64_t *value, uint64_t seq)
++{
++   uint64_t old = p_atomic_read(value);
++   while (old < seq) {
++      const uint64_t seen = p_atomic_cmpxchg(value, old, seq);
++      if (seen == old)
++         break;
++      old = seen;
++   }
++}
++
++static void
++radv_amdgpu_ctx_ahead_wait(struct radv_amdgpu_ctx *ctx, unsigned ip_type, unsigned ring, bool in_lock)
++{
++   if (ip_type >= AMDGPU_HW_IP_NUM || ring >= MAX_RINGS_PER_TYPE)
++      return;
++
++   util_call_once(&radv_ahead_once, radv_ahead_init);
++   const uint64_t ahead = in_lock ? radv_ahead.sched_jobs : radv_ahead.limit;
++   const uint64_t last = p_atomic_read(&ctx->ahead_last_seq[ip_type][ring]);
++   if (!radv_ahead.on || last < ahead)
++      return;
++   const uint64_t seq = last + 1 - ahead;
++   if (seq <= p_atomic_read(&ctx->ahead_done_seq[ip_type][ring]))
++      return;
++
++   /* The CP writes request->seq_no into QWORD[0] right before the EOP interrupt signals the kernel fence;
++    * requiring uf > seq keeps the kernel's sched_jobs-behind fence strictly finished without a WAIT_CS ioctl.
++    */
++   if (!in_lock && ctx->fence_map && radv_amdgpu_ip_has_user_fence(ip_type)) {
++      const uint64_t uf = p_atomic_read(&ctx->fence_map[(ip_type * MAX_RINGS_PER_TYPE + ring) * 4]);
++      if (uf > seq && uf <= last + radv_ahead.sched_jobs) {
++         radv_ahead_max(&ctx->ahead_done_seq[ip_type][ring], uf - 1);
++         if (radv_ahead.stats)
++            p_atomic_inc(&radv_ahead.uf_skips);
++         return;
++      }
++   }
++
++   const uint64_t start = radv_ahead.stats ? os_time_get_nano() : 0;
++   uint32_t expired = 0;
++   int r = ac_drm_cs_query_fence_status(ctx->ws->dev, ctx->ctx_handle, ip_type, 0, ring, seq, RADV_AHEAD_CAP_NS, 0,
++                                        &expired);
++   if (!r && !expired && in_lock) {
++      const uint64_t held = p_atomic_inc_return(&radv_ahead.held);
++      if (util_is_power_of_two_nonzero64(held)) {
++         char name[16] = "?";
++         pthread_getname_np(pthread_self(), name, sizeof(name));
++         fprintf(stderr,
++                 "radv/amdgpu: ahead: wait %" PRIu64 " with the winsys locks held passed %" PRIu64
++                 " ms: submission %" PRIu64 " of ip %u ring %u (%" PRIu64
++                 " sent on it) not finished, thread '%s'; it waits on\n",
++                 held, RADV_AHEAD_CAP_NS / 1000000, seq, ip_type, ring, last, name);
++      }
++      r = ac_drm_cs_query_fence_status(ctx->ws->dev, ctx->ctx_handle, ip_type, 0, ring, seq, OS_TIMEOUT_INFINITE, 0,
++                                       &expired);
++   }
++   if (!r && expired)
++      radv_ahead_max(&ctx->ahead_done_seq[ip_type][ring], seq);
++   if (!r && !expired && !in_lock) {
++      const uint64_t capped = p_atomic_inc_return(&radv_ahead.capped);
++      if (util_is_power_of_two_nonzero64(capped)) {
++         char name[16] = "?";
++         pthread_getname_np(pthread_self(), name, sizeof(name));
++         fprintf(stderr,
++                 "radv/amdgpu: ahead: wait %" PRIu64 " reached its %" PRIu64 " ms cap: submission %" PRIu64
++                 " of ip %u ring %u (%" PRIu64 " sent on it) not finished, thread '%s'; this submission goes on\n",
++                 capped, RADV_AHEAD_CAP_NS / 1000000, seq, ip_type, ring, last, name);
++      }
++   }
++   if (radv_ahead.stats) {
++      const uint64_t ns = os_time_get_nano() - start;
++      p_atomic_inc(&radv_ahead.waits);
++      if (in_lock)
++         p_atomic_inc(&radv_ahead.in_lock_waits);
++      p_atomic_add(&radv_ahead.wait_ns, ns);
++      if (ns > 20000)
++         p_atomic_inc(&radv_ahead.slept);
++   }
++}
++
++static void
++radv_amdgpu_ctx_ahead_submitted(struct radv_amdgpu_ctx *ctx, const struct radv_amdgpu_cs_request *request)
++{
++   if (request->ip_type >= AMDGPU_HW_IP_NUM || request->ring >= MAX_RINGS_PER_TYPE)
++      return;
++
++   radv_ahead_max(&ctx->ahead_last_seq[request->ip_type][request->ring], request->seq_no);
++   if (!radv_ahead.stats)
++      return;
++
++   p_atomic_inc(&radv_ahead.submits);
++   const uint64_t now = os_time_get_nano();
++   const uint64_t last = p_atomic_read(&radv_ahead.last_print);
++   if (!last) {
++      p_atomic_cmpxchg(&radv_ahead.last_print, 0, now);
++      return;
++   }
++   if (now - last < 5000000000ull || p_atomic_cmpxchg(&radv_ahead.last_print, last, now) != last)
++      return;
++
++   const uint64_t submits = p_atomic_xchg(&radv_ahead.submits, 0);
++   const uint64_t waits = p_atomic_xchg(&radv_ahead.waits, 0);
++   const uint64_t in_lock_waits = p_atomic_xchg(&radv_ahead.in_lock_waits, 0);
++   const uint64_t uf_skips = p_atomic_xchg(&radv_ahead.uf_skips, 0);
++   const uint64_t slept = p_atomic_xchg(&radv_ahead.slept, 0);
++   const uint64_t wait_ns = p_atomic_xchg(&radv_ahead.wait_ns, 0);
++   fprintf(stderr,
++           "radv/amdgpu: ahead: on=%d sched_jobs=%" PRIu64 " limit=%" PRIu64 " submits=%" PRIu64 " prewaits=%" PRIu64
++           " in_lock=%" PRIu64 " uf_skips=%" PRIu64 " slept_over_20us=%" PRIu64 " wait_ms=%.1f capped_so_far=%" PRIu64
++           " held_so_far=%" PRIu64 " in %.1f s\n",
++           radv_ahead.on, radv_ahead.sched_jobs, radv_ahead.limit, submits, waits, in_lock_waits, uf_skips, slept,
++           wait_ns / 1e6, p_atomic_read(&radv_ahead.capped), p_atomic_read(&radv_ahead.held), (now - last) / 1e9);
++}
++
++/* The entity of a gang's follower, which the kernel waits on too, or -1. */
++static int
++radv_amdgpu_follower_ip(struct ac_cmdbuf **cs_array, unsigned cs_count, unsigned leader_ip)
++{
++   for (unsigned i = 0; i < cs_count; i++) {
++      if (radv_amdgpu_cs(cs_array[i])->hw_ip != leader_ip)
++         return radv_amdgpu_cs(cs_array[i])->hw_ip;
++   }
++   return -1;
++}
++
+ static unsigned
+ radv_amdgpu_submitted_ibs_per_cs(const struct radv_amdgpu_cs *cs)
+ {
+@@ -1043,6 +1406,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
     unsigned num_handles = 0;
  
     u_rwlock_rdlock(&ws->global_bo_list.lock);
@@ -5495,7 +6365,22 @@ index 7c01a41..01cbb7d 100644
  
     result = radv_amdgpu_get_bo_list(ws, &cs_array[0], cs_count, initial_preamble_cs, initial_preamble_count,
                                      continue_preamble_cs, continue_preamble_count, postamble_cs, postamble_count,
-@@ -1173,6 +1253,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+@@ -1052,12 +1417,14 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
+ 
+    /* Configure the CS request. */
+    const uint32_t *max_ib_per_ip = ws->info.max_submitted_ibs;
++   const int follower_ip = radv_amdgpu_follower_ip(cs_array, cs_count, last_cs->hw_ip);
+    struct radv_amdgpu_cs_request request = {
+       .ip_type = last_cs->hw_ip,
+       .ip_instance = 0,
+       .ring = queue_idx,
+       .handles = handles,
+       .num_handles = num_handles,
++      .follower_ip = follower_ip,
+       .ibs = ibs,
+       .number_of_ibs = 0, /* set below */
+    };
+@@ -1173,6 +1540,8 @@ radv_amdgpu_winsys_cs_submit_internal(struct radv_amdgpu_ctx *ctx, int queue_idx
  
  fail:
     free(handles);
@@ -5504,7 +6389,7 @@ index 7c01a41..01cbb7d 100644
     u_rwlock_rdunlock(&ws->global_bo_list.lock);
     STACK_ARRAY_FINISH(ibs);
     return result;
-@@ -1265,6 +1347,122 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
+@@ -1265,6 +1634,122 @@ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type
     return VK_SUCCESS;
  }
  
@@ -5627,10 +6512,21 @@ index 7c01a41..01cbb7d 100644
  static VkResult
  radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_winsys_submit_info *submit,
                               uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
-@@ -1285,6 +1483,22 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
+@@ -1285,6 +1770,33 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
        goto out;
     }
  
++   /* Wait before taking any winsys/UM lock (um->flush_lock, global_bo_list.lock,
++    * um->bo_lock, or the kernel's vm->root.bo->resv) if this entity is approaching
++    * amdgpu.sched_jobs ahead of the GPU. */
++   if (submit->cs_count > 0) {
++      const unsigned leader_ip = radv_amdgpu_cs(submit->cs_array[submit->cs_count - 1])->hw_ip;
++      const int follower_ip = radv_amdgpu_follower_ip(submit->cs_array, submit->cs_count, leader_ip);
++      if (follower_ip >= 0)
++         radv_amdgpu_ctx_ahead_wait(ctx, follower_ip, submit->queue_index, false);
++      radv_amdgpu_ctx_ahead_wait(ctx, leader_ip, submit->queue_index, false);
++   }
++
 +   /* Only flush dirty unified-memory GPU VA mappings on non-empty GFX
 +    * submissions that can read title unified memory; skip empty timeline-signal
 +    * submits (e.g. vkd3d UnlockCommandQueue), SDMA copy-queue texture uploads,
@@ -5650,7 +6546,7 @@ index 7c01a41..01cbb7d 100644
     for (uint32_t i = 0; i < wait_count; ++i) {
        if (waits[i].sync->type == &vk_sync_dummy_type)
           continue;
-@@ -1333,10 +1547,159 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
+@@ -1333,10 +1845,159 @@ radv_amdgpu_winsys_cs_submit(struct radeon_winsys_ctx *_ctx, const struct radv_w
     if (!submit->cs_count) {
        result = radv_amdgpu_cs_submit_zero(ctx, submit->ip_type, submit->queue_index, &sem_info);
     } else {
@@ -5812,7 +6708,36 @@ index 7c01a41..01cbb7d 100644
     }
  
  out:
-@@ -1748,6 +2111,7 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1566,6 +2227,9 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
+    if (result != VK_SUCCESS) {
+       goto fail_alloc;
+    }
++   ctx->fence_map = (uint64_t *)radv_buffer_map(&ws->base, ctx->fence_bo);
++   if (ctx->fence_map)
++      memset(ctx->fence_map, 0, 4096);
+ 
+    *rctx = (struct radeon_winsys_ctx *)ctx;
+    return VK_SUCCESS;
+@@ -1624,6 +2288,18 @@ radv_amdgpu_ctx_wait_idle(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_t
+    return true;
+ }
+ 
++static int
++radv_amdgpu_ctx_export_last_fence(struct radeon_winsys_ctx *rwctx, enum amd_ip_type ip_type, int ring_index)
++{
++   struct radv_amdgpu_ctx *ctx = (struct radv_amdgpu_ctx *)rwctx;
++   const uint32_t syncobj = radv_amdgpu_ctx_queue_syncobj(ctx, ip_type, ring_index);
++   int fd;
++
++   if (!syncobj || ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, syncobj, &fd) < 0)
++      return -1;
++   return fd;
++}
++
+ static uint32_t
+ radv_to_amdgpu_pstate(enum radeon_ctx_pstate radv_pstate)
+ {
+@@ -1748,6 +2424,7 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
     struct drm_amdgpu_cs_chunk *chunks;
     struct drm_amdgpu_cs_chunk_data *chunk_data;
     struct drm_amdgpu_bo_list_in bo_list_in;
@@ -5820,7 +6745,7 @@ index 7c01a41..01cbb7d 100644
     void *wait_syncobj = NULL, *signal_syncobj = NULL;
     int i;
     VkResult result = VK_SUCCESS;
-@@ -1758,7 +2122,7 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1758,7 +2435,7 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
     if (!queue_syncobj)
        return VK_ERROR_OUT_OF_HOST_MEMORY;
  
@@ -5829,7 +6754,7 @@ index 7c01a41..01cbb7d 100644
  
     chunks = malloc(sizeof(chunks[0]) * size);
     if (!chunks)
-@@ -1846,6 +2210,15 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+@@ -1846,6 +2523,15 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
        num_chunks++;
     }
  
@@ -5845,7 +6770,39 @@ index 7c01a41..01cbb7d 100644
     bo_list_in.operation = ~0;
     bo_list_in.list_handle = ~0;
     bo_list_in.bo_number = request->num_handles;
-@@ -1918,6 +2291,9 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+@@ -1863,6 +2549,13 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+     */
+    uint64_t abs_timeout_ns = os_time_get_absolute_timeout(1000000000ull); /* 1s */
+ 
++   /* The caller waited before taking its locks; this waits (with them held) only when more submissions than the
++    * margin went in on the entity since, so that the kernel would sleep holding the address-space lock as well.
++    */
++   if (request->follower_ip >= 0)
++      radv_amdgpu_ctx_ahead_wait(ctx, request->follower_ip, request->ring, true);
++   radv_amdgpu_ctx_ahead_wait(ctx, request->ip_type, request->ring, true);
++
+    r = 0;
+    do {
+       /* Wait 1 ms and try again. */
+@@ -1872,6 +2565,9 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
+       r = ac_drm_cs_submit_raw2(ctx->ws->dev, ctx->ctx_handle, 0, num_chunks, chunks, &request->seq_no);
+    } while (r == -ENOMEM && os_time_get_nano() < abs_timeout_ns);
+ 
++   if (!r)
++      radv_amdgpu_ctx_ahead_submitted(ctx, request);
++
+    if (r) {
+       if (r == -ENOMEM) {
+          fprintf(stderr, "radv/amdgpu: Not enough memory for command submission.\n");
+@@ -1911,6 +2607,7 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
+    ws->base.ctx_create = radv_amdgpu_ctx_create;
+    ws->base.ctx_destroy = radv_amdgpu_ctx_destroy;
+    ws->base.ctx_wait_idle = radv_amdgpu_ctx_wait_idle;
++   ws->base.ctx_export_last_fence = radv_amdgpu_ctx_export_last_fence;
+    ws->base.ctx_set_pstate = radv_amdgpu_ctx_set_pstate;
+    ws->base.cs_domain = radv_amdgpu_cs_domain;
+    ws->base.cs_create = radv_amdgpu_cs_create;
+@@ -1918,6 +2615,9 @@ radv_amdgpu_cs_init_functions(struct radv_amdgpu_winsys *ws)
     ws->base.cs_grow = radv_amdgpu_cs_grow;
     ws->base.cs_set_last_cp_dma_header = radv_amdgpu_cs_set_last_cp_dma_header;
     ws->base.cs_get_last_cp_dma_header = radv_amdgpu_cs_get_last_cp_dma_header;
@@ -5855,11 +6812,26 @@ index 7c01a41..01cbb7d 100644
     ws->base.cs_finalize = radv_amdgpu_cs_finalize;
     ws->base.cs_reset = radv_amdgpu_cs_reset;
     ws->base.cs_chain = radv_amdgpu_cs_chain;
+diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
+index 77f8e02..0d5d920 100644
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.h
+@@ -30,6 +30,10 @@ struct radv_amdgpu_ctx {
+    struct radv_amdgpu_fence last_submission[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
+ 
+    struct radeon_winsys_bo *fence_bo;
++   uint64_t *fence_map;
++
++   uint64_t ahead_last_seq[AMDGPU_HW_IP_NUM][MAX_RINGS_PER_TYPE];
++   uint64_t ahead_done_seq[AMDGPU_HW_IP_NUM][MAX_RINGS_PER_TYPE];
+ 
+    uint32_t queue_syncobj[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
+    bool queue_syncobj_wait[AMDGPU_HW_IP_NUM + 1][MAX_RINGS_PER_TYPE];
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
-index 8d06821..417092a 100644
+index 8d06821..c5b0c3e 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.c
-@@ -171,6 +171,18 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
+@@ -171,6 +171,25 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
           ws->base.buffer_destroy(&ws->base, ws->null_prt_bug.bo);
     }
  
@@ -5875,10 +6847,17 @@ index 8d06821..417092a 100644
 +         ws->base.cs_destroy(ws->rb_tail.cs[i]);
 +   }
 +
++   for (unsigned b = 0; b < RADV_AMDGPU_IB_CACHE_BUCKETS; b++) {
++      for (unsigned i = 0; i < ws->ib_cache.count[b]; i++)
++         ws->base.buffer_destroy(&ws->base, ws->ib_cache.bos[b][i]);
++      ws->ib_cache.count[b] = 0;
++   }
++   simple_mtx_destroy(&ws->ib_cache.lock);
++
     u_rwlock_destroy(&ws->global_bo_list.lock);
     free(ws->global_bo_list.bos);
  
-@@ -182,6 +194,7 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
+@@ -182,6 +201,7 @@ radv_amdgpu_winsys_destroy(struct radeon_winsys *rws)
  
     u_rwlock_destroy(&ws->log_bo_list_lock);
  
@@ -5886,7 +6865,7 @@ index 8d06821..417092a 100644
     radv_amdgpu_alloc_tracker_release(ws->alloc_tracker);
  
     ac_drm_device_deinitialize(ws->dev);
-@@ -249,6 +262,8 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
+@@ -249,6 +269,8 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
        goto winsys_fail;
     }
  
@@ -5895,17 +6874,18 @@ index 8d06821..417092a 100644
     memcpy(&ws->info, info, sizeof(ws->info));
  
     ws->chain_ib = !BITSET_TEST(debug_flags, RADV_DEBUG_NO_IB_CHAINING);
-@@ -286,6 +301,8 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
+@@ -286,6 +308,9 @@ radv_amdgpu_winsys_create(int fd, const struct radeon_info *info, const BITSET_W
  
     if (ws->info.compiler_info.has_smem_with_null_prt_bug)
        simple_mtx_init(&ws->null_prt_bug.lock, mtx_plain);
 +   simple_mtx_init(&ws->l2_wb_tail.lock, mtx_plain);
 +   simple_mtx_init(&ws->rb_tail.lock, mtx_plain);
++   simple_mtx_init(&ws->ib_cache.lock, mtx_plain);
  
     *winsys = &ws->base;
  
 diff --git a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
-index bf1236b..2f7b874 100644
+index bf1236b..c0da0f5 100644
 --- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 +++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h
 @@ -13,6 +13,7 @@
@@ -5916,7 +6896,7 @@ index bf1236b..2f7b874 100644
  #include "util/rwlock.h"
  #include "util/simple_mtx.h"
  #include "ac_gpu_info.h"
-@@ -37,6 +38,162 @@ struct radv_amdgpu_alloc_tracker {
+@@ -37,6 +38,183 @@ struct radv_amdgpu_alloc_tracker {
     uint32_t refcount;
  };
  
@@ -5946,6 +6926,19 @@ index bf1236b..2f7b874 100644
 +
 +#define RADV_AMDGPU_UM_MOVE_SLOTS 16
 +
++/* Per-winsys VRAM CS IB BO cache (4 KiB..2 MiB power-of-two + 80 KiB / 320 KiB initial IB buckets). */
++#define RADV_AMDGPU_IB_CACHE_MIN_SHIFT      12 /* 4 KiB */
++#define RADV_AMDGPU_IB_CACHE_MAX_SHIFT      21 /* 2 MiB */
++#define RADV_AMDGPU_IB_CACHE_POT_BUCKETS    (RADV_AMDGPU_IB_CACHE_MAX_SHIFT - RADV_AMDGPU_IB_CACHE_MIN_SHIFT + 1)
++#define RADV_AMDGPU_IB_CACHE_BUCKET_80K     RADV_AMDGPU_IB_CACHE_POT_BUCKETS
++#define RADV_AMDGPU_IB_CACHE_BUCKET_320K    (RADV_AMDGPU_IB_CACHE_POT_BUCKETS + 1)
++#define RADV_AMDGPU_IB_CACHE_BUCKETS        (RADV_AMDGPU_IB_CACHE_POT_BUCKETS + 2)
++#define RADV_AMDGPU_IB_CACHE_MAX_PER_BUCKET 16
++
++/* 64 stripes of 32 MiB each for concurrent off-um->lock CPU alias mmap / PROT_NONE unmap. */
++#define RADV_AMDGPU_UM_VA_STRIPES      64
++#define RADV_AMDGPU_UM_VA_STRIPE_SHIFT 25
++
 +/* Who takes radv_amdgpu_um::lock, for the report of how long each waits for it and holds it. */
 +enum radv_amdgpu_um_lock_site {
 +   RADV_AMDGPU_UM_LOCK_MAP,
@@ -5974,6 +6967,14 @@ index bf1236b..2f7b874 100644
 +   struct radv_amdgpu_um *next;
 +   simple_mtx_t lock;
 +   simple_mtx_t flush_lock;
++   /* Protects CPU VA ranges during off-um->lock mmap / PROT_NONE unmap:
++    *   va_rwlock (rd) -> va_stripes[0..63 ascending] -> um->lock  (alias_map / alias_unmap)
++    *   move_lock -> va_rwlock (wr) -> um->lock                    (settle retire / pool destroy)
++    *   va_rwlock (wr) -> um->lock                                 (bo_gone)
++    * Never nested with flush_lock or bo_lock. */
++   struct u_rwlock va_rwlock;
++   simple_mtx_t va_stripes[RADV_AMDGPU_UM_VA_STRIPES];
++   uint64_t page_move_gen;
 +   bool flush_delay;
 +   uint32_t flush_in_progress;
 +   struct radv_amdgpu_um_va_op *flush_ops;
@@ -6079,7 +7080,7 @@ index bf1236b..2f7b874 100644
  struct radv_amdgpu_winsys {
     struct radeon_winsys base;
     ac_drm_device *dev;
-@@ -53,6 +210,7 @@ struct radv_amdgpu_winsys {
+@@ -53,6 +231,7 @@ struct radv_amdgpu_winsys {
     uint64_t perftest;
  
     struct radv_amdgpu_alloc_tracker *alloc_tracker;
@@ -6087,7 +7088,7 @@ index bf1236b..2f7b874 100644
  
     /* Global BO list */
     struct {
-@@ -75,6 +233,21 @@ struct radv_amdgpu_winsys {
+@@ -75,6 +254,29 @@ struct radv_amdgpu_winsys {
        struct radeon_winsys_bo *bo;
        simple_mtx_t lock;
     } null_prt_bug;
@@ -6106,6 +7107,14 @@ index bf1236b..2f7b874 100644
 +      struct ac_cmdbuf *cs[3];
 +      simple_mtx_t lock;
 +   } rb_tail;
++
++   /* Free-list cache of VRAM CS IB BOs so reset/destroy/create/grow reuse BOs without
++    * DRM GEM_CREATE / VA_OP_MAP / GEM_MMAP / GEM_CLOSE round trips. */
++   struct {
++      simple_mtx_t lock;
++      struct radeon_winsys_bo *bos[RADV_AMDGPU_IB_CACHE_BUCKETS][RADV_AMDGPU_IB_CACHE_MAX_PER_BUCKET];
++      uint32_t count[RADV_AMDGPU_IB_CACHE_BUCKETS];
++   } ib_cache;
  };
  
  static inline struct radv_amdgpu_winsys *

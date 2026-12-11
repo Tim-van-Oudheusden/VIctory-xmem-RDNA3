@@ -255,7 +255,9 @@ radv_compiler() {
       --src-prefix=a/ --dst-prefix=b/ -U3 --diff-algorithm=myers --indent-heuristic \
       HEAD -- . ':!src/amd/vulkan/winsys' ':!src/amd/vulkan/radv_device_memory.c' \
       ':!src/amd/vulkan/radv_radeon_winsys.h' ':!src/amd/vulkan/radv_um.h' \
-      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h'
+      ':!src/amd/vulkan/radv_cmd_buffer.c' ':!src/amd/vulkan/radv_cmd_buffer.h' \
+      ':!src/amd/vulkan/meta/radv_meta_buffer.c' ':!src/amd/vulkan/radv_query.c' \
+      ':!src/amd/vulkan/radv_queue.c'
   } | sha256sum | cut -c1-16
 }
 

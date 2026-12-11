@@ -2926,6 +2926,120 @@ mod tests {
         assert!(!window_on_card(win2, K64));
     }
 
+    /// Multi-threaded stress test for Wave 2 Item 2.3 (off-`um->lock` `PROT_NONE`
+    /// CPU unmaps and 64-stripe `va_stripes` concurrent `mmap`): hammers disjoint
+    /// 32 MiB stripes, an overlapping VA stripe, concurrent replica/collapse, and
+    /// concurrent non-replica RAM<->VRAM moves + `settle`, then checks CPU and GPU bytes.
+    #[test]
+    #[ignore = "on the card: run it by name with --ignored --nocapture"]
+    fn concurrent_striped_alias_map_unmap_and_moves() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        assert!(um.paging(), "the driver does not move pages");
+
+        const PAGES: usize = 256; // 16 MiB pool: 0..128 replicated/collapsed, 128..256 moved
+        const STRIPE: usize = 32 << 20; // 32 MiB = 1 << RADV_AMDGPU_UM_VA_STRIPE_SHIFT
+        const WORKERS: usize = 4;
+        const ITERS: usize = 120;
+
+        let bytes = PAGES * K64;
+        let (id, window) = pool(bytes as u64, false, true).expect("16 MiB paged RAM pool");
+        // Reserve 5 x 32 MiB = 160 MiB: stripes 0..4 disjoint per worker, stripe 4 shared overlap.
+        let arena = title_range(5 * STRIPE);
+        span(arena, 5 * STRIPE);
+        fill(window, 0..PAGES, 41);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let ops = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+
+        // 4 workers: each owns a distinct 32 MiB stripe for map -> read/verify -> unmap
+        // on pages 0..128 (while mover replicates/collapses them), plus hammers a shared
+        // overlapping VA in stripe 4 (exercising va_stripes serialization).
+        for w in 0..WORKERS {
+            let stop = Arc::clone(&stop);
+            let ops = Arc::clone(&ops);
+            handles.push(std::thread::spawn(move || {
+                let my_base = arena + w * STRIPE;
+                let shared_base = arena + 4 * STRIPE;
+                for iter in 0..ITERS {
+                    let page = (w * 32 + iter) % 128;
+                    let va = my_base + (iter % 16) * K64;
+                    assert!(alias(id, (page * K64) as u64, K64, va), "worker {w} disjoint alias");
+                    let got = cpu(va, 0..1);
+                    assert_eq!(
+                        wrong(&got, page, 41),
+                        Vec::<usize>::new(),
+                        "worker {w} iter {iter} disjoint page {page}"
+                    );
+                    assert!(unalias(va, K64), "worker {w} disjoint unalias");
+
+                    // Overlapping VA stripe contention across workers (unmapped cleanly after).
+                    let overlap_va = shared_base + (iter % 2) * K64;
+                    let _ = alias(id, (page * K64) as u64, K64, overlap_va);
+                    let _ = unalias(overlap_va, K64);
+
+                    ops.fetch_add(1, Ordering::Relaxed);
+                }
+                stop.load(Ordering::Relaxed);
+            }));
+        }
+
+        // 5th thread: concurrently replicates/collapses pages 0..128 AND moves pages 128..256
+        // RAM <-> VRAM + settle() to exercise page_move_gen race detection and settle's va_rwlock(wr).
+        let mover_stop = Arc::clone(&stop);
+        let mover = std::thread::spawn(move || {
+            let mut rounds = 0usize;
+            while !mover_stop.load(Ordering::Relaxed) || rounds < 6 {
+                let rep_run = [[window as u64, 0, (128 * K64) as u64]];
+                assert!(um.replicate_runs(&rep_run), "mover replicate_runs");
+                assert!(
+                    um.collapse_runs(&[[window as u64, ((rounds % 8) * 16 * K64) as u64, (16 * K64) as u64]]),
+                    "mover collapse_runs"
+                );
+                let to_card = (rounds & 1) == 0;
+                assert!(
+                    um.place(window, (128 * K64) as u64, 128 * K64, to_card, true),
+                    "mover place {to_card}"
+                );
+                assert!(um.settle(), "mover settle");
+                rounds += 1;
+                if rounds >= 24 && mover_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+            rounds
+        });
+
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
+        stop.store(true, Ordering::Relaxed);
+        let mover_rounds = mover.join().expect("mover panicked");
+        assert!(um.settle(), "final settle");
+        let _ = unalias(arena + 4 * STRIPE, 2 * K64);
+
+        // Final full-pool CPU + GPU byte verification after concurrent storm.
+        assert!(alias(id, 0, bytes, arena), "final full alias");
+        assert_eq!(wrong(&cpu(window, 0..PAGES), 0, 41), Vec::<usize>::new(), "final window");
+        assert_eq!(wrong(&cpu(arena, 0..PAGES), 0, 41), Vec::<usize>::new(), "final title cpu");
+        assert_eq!(wrong(&card(arena, bytes), 0, 41), Vec::<usize>::new(), "final card read");
+        assert!(unalias(arena, bytes));
+        pool_gone(id);
+        println!(
+            "concurrent stripe stress: {} worker map/verify/unmap ops across {} stripes + {} move/replicate/settle rounds: PASS",
+            ops.load(Ordering::Relaxed),
+            WORKERS + 1,
+            mover_rounds
+        );
+    }
+
     #[test]
     fn title_vram_room_keeps_large_cards_identical() {
         const GIB: u64 = 1 << 30;
