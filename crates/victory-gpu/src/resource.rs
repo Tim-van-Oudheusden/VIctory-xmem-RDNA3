@@ -2854,6 +2854,7 @@ pub(crate) fn card_accounting(
     if std::thread::Builder::new()
         .name("card accounting".into())
         .spawn(move || {
+            crate::cores::pin_background_worker("card accounting");
             crate::cores::set_background_priority(true);
             walk();
         })

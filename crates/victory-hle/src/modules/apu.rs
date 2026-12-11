@@ -261,6 +261,8 @@ fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
             std::thread::Builder::new()
                 .name(format!("victory audio decode {i}"))
                 .spawn(move || {
+                    #[cfg(windows)]
+                    victory_gpu::cores::pin_background_worker("victory audio decode");
                     loop {
                         // FIFO across threads: a stream's earlier command is
                         // always taken before its later ones, so waiting for

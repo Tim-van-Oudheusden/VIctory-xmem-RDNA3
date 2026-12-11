@@ -396,6 +396,8 @@ impl TimerWheel {
             let _ = std::thread::Builder::new()
                 .name("victory-xtaskqueue-timer".into())
                 .spawn(move || {
+                    #[cfg(windows)]
+                    victory_gpu::cores::pin_background_worker("victory-xtaskqueue-timer");
                     worker.run();
                 });
             wheel

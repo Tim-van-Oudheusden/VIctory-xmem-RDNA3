@@ -448,10 +448,13 @@ fn start_sweep() {
     STARTED.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("victory-sweep".into())
-            .spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_millis(1000));
-                if host().is_some() {
-                    sweep();
+            .spawn(|| {
+                crate::cores::pin_background_worker("victory-sweep");
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(1000));
+                    if host().is_some() {
+                        sweep();
+                    }
                 }
             });
     });
@@ -578,6 +581,7 @@ fn burier() -> Option<&'static std::sync::mpsc::SyncSender<Vec<(u64, u64, Retire
         std::thread::Builder::new()
             .name("victory-bury".into())
             .spawn(move || {
+                crate::cores::pin_background_worker("victory-bury");
                 // SAFETY: plain priority call on our own background thread.
                 unsafe {
                     use windows::Win32::System::Threading::*;
@@ -9265,6 +9269,7 @@ fn meter_lines(lines: impl FnOnce() + Send + 'static) {
         std::thread::Builder::new()
             .name("victory-meter".into())
             .spawn(move || {
+                crate::cores::pin_background_worker("victory-meter");
                 crate::cores::set_background_priority(true);
                 for lines in from {
                     lines();
@@ -9788,6 +9793,7 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("victory-caption".into())
                 .spawn(|| {
+                    crate::cores::pin_background_worker("victory-caption");
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {

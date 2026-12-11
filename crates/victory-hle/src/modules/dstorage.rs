@@ -596,12 +596,15 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
                         #[cfg(windows)]
-                        if priority != 0 {
-                            unsafe {
-                                windows_sys::Win32::System::Threading::SetThreadPriority(
-                                    windows_sys::Win32::System::Threading::GetCurrentThread(),
-                                    priority,
-                                );
+                        {
+                            victory_gpu::cores::pin_background_worker("dstorage");
+                            if priority != 0 {
+                                unsafe {
+                                    windows_sys::Win32::System::Threading::SetThreadPriority(
+                                        windows_sys::Win32::System::Threading::GetCurrentThread(),
+                                        priority,
+                                    );
+                                }
                             }
                         }
                         work(scheduler);
