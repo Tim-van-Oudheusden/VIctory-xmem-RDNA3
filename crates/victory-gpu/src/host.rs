@@ -10978,7 +10978,13 @@ impl Host {
                 ..desc
             };
             let proxy = if !crate::framegen::direct() {
-                crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc)
+                crate::framegen::Presentation::create(
+                    &factory,
+                    &self.device,
+                    &self.queue,
+                    hwnd,
+                    &desc,
+                )
             } else {
                 None
             };
