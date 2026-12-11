@@ -209,7 +209,6 @@ const COMMON: &str = r#"
 RWByteAddressBuffer dst_args : register(u0);
 globallycoherent RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
-static const uint GROUPS = 1u << 20;
 void store_rec(uint at, uint words, uint4 r03, uint r4) {
     if (words == 3u) {
         dst_args.Store3(at, r03.xyz);
@@ -274,20 +273,24 @@ const RECORD: &str = r#"
         words = min((job.x >> 8) & 15, 5);
         load_rec(job.x & 7, job.y, words, r03, r4);
         if (kind <= 1) {
-            if (r03.x >= 1u << 23) {
-                r03.x = 0;
-                r03.y = 0;
-            }
             r03.y = min(r03.y, (1u << 26) / max(r03.x, 1u));
             cost = r03.x * r03.y;
         } else if (kind == 2) {
             uint3 g = r03.xyz;
             empty = (g.x == 0 || g.y == 0 || g.z == 0) ? job.x >> 16 : 0u;
-            g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
-            if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+            if (g.y > 65535u || g.z > 65535u) {
                 g = uint3(0, 0, 0);
+            } else {
+                g.x = min(g.x, g.x <= WIDEST ? WIDEST : 65535u);
             }
-            cost = g.x * g.y * g.z * 64u;
+            uint max_groups = BUDGET / 64u;
+            if (g.x == 0 || g.y == 0 || g.z == 0) {
+                cost = 0u;
+            } else if (g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z) {
+                cost = BUDGET + 1u;
+            } else {
+                cost = g.x * g.y * g.z * 64u;
+            }
             r03.xyz = g;
         } else {
             if (r03.x > 65535u) {
@@ -305,7 +308,8 @@ const RECORD: &str = r#"
 #endif
             cost = r03.x * r03.y * r03.z * 128u;
         }
-        cost *= job.x >> 16;
+        uint times = job.x >> 16;
+        cost = (times == 0u) ? 0u : ((cost > BUDGET / times) ? (BUDGET + 1u) : (cost * times));
 "#;
 
 /// The groups of 64 after the clamp of their records: each charges the
