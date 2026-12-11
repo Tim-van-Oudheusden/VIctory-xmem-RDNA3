@@ -6492,6 +6492,37 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
   - **What the expectation got wrong (critical hardware-floor finding):** Cutting `-16%` to `-23%` VALU, `-623` to `-787` instructions, and `87–100%` of SGPR spills while unlocking `331–455` dual-issue VOPD pairs across all 6 heaviest PS — plus bounded SMEM descriptor speculation/LICM and native `v_cvt_pkrtz`/`u24`/`perm` ISA lowering — moved OLS@6.5k by **`-0.14 ms` (`+0.31 FPS`, draw slope `-5%`)** rather than `-0.8..1.8 ms`, even as sustained board power rose `+4.7 W` (`191.7 → 196.4 W`) at `98.2%` `gpu_busy` and `11.6%` `mem_busy`. At 1706×960 internal render resolution (1440p FSR 4 Quality) on an 84-CU RX 7900 XT, shader throughput is largely hidden behind memory-latency stalls, dispatch/wave-tail drains, and barrier serialization across `~2,000` compute dispatches + `~6,700` draws per frame rather than pure PS VALU throughput.
   - **Verdict:** New all-time draws-normalized record (`20.93 ms` / `47.78 FPS` skip-30s, `20.90 ms` / `47.84 FPS` full 71w, `48.2` raw despite `+189` draws/f, `+1.6–1.7 FPS` in `4–6k`/`8–10k` buckets, `32.5` 1% low, `0` errors, `0` HWRT losses, `0` clamped triangles, spotless visuals). Keep and merge to `unstable`.
 
+### Stage 3 (Reverted — `docs/tried/rt-60fps-stage3-cmdstream-prefetch-hwrt.patch`): Zero-Rewarm GFX11 Indirect Prefetch, UCONFIG/`SET_BASE` Dedup, Drirc Image Flags & HWRT/Copy Barriers
+- **What was tested:**
+  1. **RADV (`radv_cmd_buffer.{c,h}`, `RADV_BUILD_ID` unchanged):** skipped CP DMA shader prefetch through L2 on indirect compute dispatches (`info->indirect_va != 0`, targeting `~663/f` empty `CS_RaytracingResolve*` bins), deduplicated untracked GFX11 `UCONFIG`/mesh SH writes (`GE_PC_ALLOC`, `VGT_GS_OUT_PRIM_TYPE`, `VGT_PRIMITIVE_TYPE`, `SPI_SHADER_PGM_RSRC3_GS`, `SPI_SHADER_GS_MESHLET_DIM/EXP_ALLOC`), deduplicated GFX `PKT3_SET_BASE` via native 32-bit `data_offset` on indirect mesh/draw packets, and skipped `radv_meta_begin`/`radv_meta_end` on zero-image `vkCmdPipelineBarrier2`.
+  2. **vkd3d (`command.c`):** mapped `EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO` to `AS_BUILD | COMPUTE_SHADER | COPY` instead of `ALL_COMMANDS_BIT`.
+  3. **`victory-gpu` (`hwrt.rs`, `host/place.rs`, `draw.rs`):** dropped `BUILD_RTAS`/`EMIT_POSTBUILD` from `SyncAfter` on post-TLAS, post-copy, and final-wave non-compacting post-BLAS barriers (avoiding `PFP_SYNC_ME`), removed LDS + workgroup barriers from `REMAP_HLSL` and `copy_vb`/`decode_quant24` with bit-identical counters, gated `COPY_DEST` in HWRT pre-barriers on `COPIES`, switched `place_copy` compute pass to `ran_buf_only(COMPUTE)` + no-op pre-barrier skip, and gated `BY_COMPUTE_WRITE` clamp batch splits on `Translated::stores`.
+  4. **Stage 3a only (`run.sh`):** also tested `radv_force_exclusive_image=true` and `radv_prefer_2d_swizzle_for_3d_storage=true`; Stage 3b dropped both drirc flags.
+- **Offline verification:** `victory-gpu` **`651/651` Wine tests passed** + **`1/1` live RX 7900 XT UM card test passed**.
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`BENCH_NO_RESTART=1`, `0` errors, `0` HWRT losses, `0` clamped tris, spotless screenshots):**
+  - **Pre-run expectation `[inference]`:** `-0.4` to `-1.1 ms` OLS@6.5k (`20.93 → 19.8–20.5 ms`).
+
+| Metric (6-min BuildWatch 1440p RT `downtown`, 330 s) | Stage 2 (`56d940f7`) | Stage 3a +drirc (`87d5145c`) | Stage 3b no-drirc (`b08ec7f9`) | Stage 3b vs Stage 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Run Dir | `20261211-095122-rt-buildwatch` | `20261211-103847-rt-buildwatch` | `20261211-104721-rt-buildwatch` | — |
+| Mean draws / frame (skip-30s 65w) | `6,769` | `6,490` | `6,481` | `-288` lighter spawn |
+| Raw Avg FPS (frames) | `48.2` (`15,890`) | `48.2` (`15,910`) | `49.3` (`16,268`) | `+1.1` raw (draw shift) |
+| **OLS Frame Time @ 6.5k (skip-30s 65w)** | **`20.93 ms` (`47.78 FPS`)** | `21.12 ms` (`47.35 FPS`) | `21.02 ms` (`47.56 FPS`) | **`+0.09 ms` (flat/worse)** |
+| **OLS Frame Time @ 6.5k (full 71w)** | **`20.90 ms` (`47.84 FPS`)** | `21.09 ms` (`47.41 FPS`) | `21.00 ms` (`47.62 FPS`) | **`+0.10 ms` (flat/worse)** |
+| OLS Draw Slope (65w / 71w) | **`1.34 / 1.34 ms/1k`** | `1.52 / 1.51 ms/1k` | `1.39 / 1.38 ms/1k` | `+0.05 ms/1k` |
+| Draw Buckets (`4–6k / 6–8k / 8–10k / 10–12k`) | `53.6 / 46.7 / 42.3 / 38.3` | `53.1 / 45.9 / 40.7 / 36.0` | `52.6 / 46.0 / 42.6 / 37.6` | `-1.0 / -0.7 / +0.3 / -0.7` |
+| Median / 1% / 0.1% Low | `20.5 ms` / **`32.5`** / `23.0` | `20.6 ms` / `32.3` / `22.3` | `20.4 ms` / `32.1` / `23.4` | `-0.1 ms` / `-0.4` / `+0.4` |
+| Lowest 1 s / Longest / `>50 ms` | `33.2 / 98.1 ms / 8` | `36.4 / 62.5 ms / 6` | `34.9 / 71.3 ms / 7` | Tighter single spike |
+| `gpu_wait_ms` / `preparing_ms` (65w) | `7.59 / 3.89 ms` | `7.48 / 3.88 ms` | `6.95 / 3.96 ms` | `-0.64 / +0.07 ms` |
+| GPU Busy / Mem Busy / Power (65w) | `98.2% / 11.6% / 196.4 W` | `98.1% / 11.7% / 193.5 W` | `97.9% / 12.1% / 200.0 W` | `+3.6 W` |
+| `RB dirty` L2 invalidations | `182,540` (`11.49/f`) | `195,062` (`12.26/f`) | `195,410` (`12.01/f`) | `+4.5%` to `+6.7%` |
+
+- **What the expectation got wrong:**
+  1. **`radv_force_exclusive_image=true` conflicts with `radv_disable_dcc_stores=true`:** In `radv_image.c:804-805`, `radv_image_alloc_single_sample_cmask` only allocates CMASK when `!radv_image_has_dcc(image) && image->exclusive`. Forcing `exclusive=true` on non-DCC `STORAGE` render targets gave them CMASK metadata and fast-clear eliminates, driving draw slope up to `1.52 ms/1k` and regressing OLS@6.5k by `+0.19 ms` (`20.93 → 21.12 ms`) and heavy buckets by `-0.8` to `-2.3 FPS`.
+  2. **Stage 3b (without drirc flags) still failed to beat Stage 2 on draws-normalized frame time (`21.02 ms` vs `20.93 ms`, `+0.09 ms`, `1%` low `32.1` vs `32.5`),** even though `clamp batches/f` dropped (`118–120 → 111–115`) and `longest_ms` improved (`98.1 → 71.3 ms`). On GFX11, CP command-stream/UCONFIG/`SET_BASE` dedup and HWRT micro-barriers sit inside noise (`< 0.1 ms`), while skipping CP DMA shader prefetch on indirect dispatches likely hurt cold-ICache fetch latency on the `~500+/f` non-empty indirect compute dispatches (`CS_Prop/Tree_BatchCull`, `CS_BatchCullMeshlets`, active `66/f` `CS_RaytracingResolve*`).
+- **Verdict:** Reverted cleanly per policy; full diff preserved at `docs/tried/rt-60fps-stage3-cmdstream-prefetch-hwrt.patch`.
+
+
 
 
 
