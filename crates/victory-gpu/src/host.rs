@@ -3452,7 +3452,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    uploads: Vec<upload_pool::HeldUpload>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
@@ -3537,13 +3537,13 @@ struct Deferred {
 }
 
 impl Deferred {
-    /// Holds `buffer` (`size` bytes of upload memory) until the list is
+    /// Holds `held` (`held.capacity` bytes of upload memory) until the list is
     /// reset.
-    fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
+    fn hold_upload(&mut self, held: upload_pool::HeldUpload) {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
-        ALIVE[7].fetch_add(size, Ordering::Relaxed);
-        self.upload_bytes += size;
-        self.uploads.push(buffer);
+        ALIVE[7].fetch_add(held.capacity, Ordering::Relaxed);
+        self.upload_bytes += held.capacity;
+        self.uploads.push(held);
     }
 
     /// Holds title memory in place until the list is reset.
@@ -3581,6 +3581,7 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        upload_pool::give_back(std::mem::take(&mut self.uploads));
     }
 }
 
@@ -4796,6 +4797,7 @@ pub(crate) mod spans;
 mod stamps;
 #[cfg(feature = "diagnostics")]
 mod traffic;
+mod upload_pool;
 mod write_pages;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
@@ -7592,10 +7594,13 @@ impl HostList {
     /// reset.
     ///
     /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// Allocates or reuses `size` bytes of host-visible upload staging memory
+    /// held until this list is reset.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-        let (buffer, data) = host.shared_buffer(size)?;
-        name(&buffer, || format!("list upload {size:#x}"));
-        self.deferred().hold_upload(buffer.clone(), size);
+        let held = upload_pool::take(host, size, upload_pool::UploadKind::Shared)?;
+        let buffer = held.chunk.buffer.clone();
+        let data = held.chunk.data as *mut u8;
+        self.deferred().hold_upload(held);
         Some((buffer, data))
     }
 
@@ -7614,9 +7619,10 @@ impl HostList {
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let len = len.max(1).next_multiple_of(256);
         if len > SCRATCH_CHUNK {
-            let (buffer, data) = host.upload_buffer(len)?;
-            name(&buffer, || format!("list scratch {len:#x}"));
-            self.deferred().hold_upload(buffer.clone(), len);
+            let held = upload_pool::take(host, len, upload_pool::UploadKind::OversizedScratch)?;
+            let buffer = held.chunk.buffer.clone();
+            let data = held.chunk.data as *mut u8;
+            self.deferred().hold_upload(held);
             return Some((buffer, 0, data));
         }
         // The chunk in use while `len` fits in what is left of it, else the
