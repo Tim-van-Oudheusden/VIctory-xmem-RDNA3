@@ -260,6 +260,29 @@ class DiagnosticsTests(unittest.TestCase):
         url = build_issue_url(report, filename="r.txt")
         self.assertLessEqual(len(url), MAX_ISSUE_URL)
 
+    def test_issue_url_preserves_attachment_when_summary_is_oversized(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text="", summary={"GPU": "ä" * MAX_ISSUE_URL})
+        filename = "xmem-diagnostic-20261211-110000.txt"
+        url = build_issue_url(report, filename=filename)
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn(filename, query["body"][0])
+        self.assertIn("### What happened", query["body"][0])
+        self.assertIn("### Diagnostic report", query["body"][0])
+        self.assertEqual(query["labels"], ["bug"])
+
+    def test_issue_url_preserves_generic_prompt_for_oversized_filename(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        report = DiagnosticReport(text="", summary={"GPU": "x"})
+        url = build_issue_url(report, filename="ä" * MAX_ISSUE_URL)
+        self.assertLessEqual(len(url), MAX_ISSUE_URL)
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        self.assertIn("Attach the diagnostic report created by Xmemlauncher", query["body"][0])
+        self.assertEqual(query["labels"], ["bug"])
+
 
 if __name__ == "__main__":
     unittest.main()

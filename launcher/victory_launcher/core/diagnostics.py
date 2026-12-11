@@ -421,6 +421,17 @@ def build_issue_url(report: DiagnosticReport, *, filename: str) -> str:
         )
         if len(url) <= MAX_ISSUE_URL:
             return url
+    # Keep the attachment prompt even when the summary itself is too long.
+    for prompt in (
+        f"Attach the diagnostic report `{filename}` here. Full system details are in the file.",
+        "Attach the diagnostic report created by Xmemlauncher here.",
+    ):
+        body = "### What happened\n\n### Diagnostic report\n" + prompt
+        url = f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode(
+            {"title": title, "body": body, "labels": "bug"}, quote_via=urllib.parse.quote
+        )
+        if len(url) <= MAX_ISSUE_URL:
+            return url
     return f"{ISSUES_NEW_URL}?" + urllib.parse.urlencode({"title": title}, quote_via=urllib.parse.quote)
 
 
