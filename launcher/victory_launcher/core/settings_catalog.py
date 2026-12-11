@@ -754,7 +754,7 @@ _CURATED: dict[str, SettingMeta] = {
             "native": "Native — Honor title VRS calls only",
             "opaque_1x2": "Opaque 1×2 — Safe opaque draws at 1×2",
             "opaque_2x1": "Opaque 2×1 — Safe opaque draws at 2×1",
-            "blended": "Blended 1×2 — Safe blended draws at 1×2",
+            "blended": "Blended 2×2 — Safe blended draws at 2×2",
             "opaque_1x2_blended_1x2": "Opaque 1×2 + Blend 1×2 — Both at 1×2",
             "opaque_1x2_blended_2x2": "Opaque 1×2 + Blend 2×2 — Opaque 1×2, blended 2×2",
             "force_opaque_2x2": "Opaque 2×2 — Safe opaque draws at 2×2",

@@ -102,7 +102,7 @@ impl Rec {
     pub(crate) fn set_shading_rate(
         &self,
         rate: D3D12_SHADING_RATE,
-        combiners: &[D3D12_SHADING_RATE_COMBINER; 2],
+        combiners: Option<&[D3D12_SHADING_RATE_COMBINER; 2]>,
     ) {
         use windows::core::Interface;
         let Some(list) = self.list5.get_or_init(|| self.list.cast().ok()).as_ref() else {
@@ -114,9 +114,10 @@ impl Rec {
                 run.record(&self.list);
             }
         }
-        // SAFETY: an open command list; `combiners` points to 2 valid D3D12 combiners.
+        // SAFETY: an open command list; when `Some`, `combiners` points to 2 valid D3D12 combiners.
+        // Passing `None` (`NULL`) is required on D3D12 VRS Tier 1 devices.
         unsafe {
-            list.RSSetShadingRate(rate, Some(combiners.as_ptr()));
+            list.RSSetShadingRate(rate, combiners.map(|c| c.as_ptr()));
         }
     }
 

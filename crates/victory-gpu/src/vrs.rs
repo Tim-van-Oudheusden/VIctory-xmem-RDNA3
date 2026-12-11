@@ -4,6 +4,7 @@
 //! with zero shader-cache invalidation and a mandatory `1x1 + [PASSTHROUGH, PASSTHROUGH]`
 //! safety contract on every blacklisted draw.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -50,6 +51,9 @@ const VRS_STATS_LOG_INTERVAL_SECS: u64 = 30;
 /// Check the monotonic clock only once every 4096 draws so the per-draw hot path
 /// never invokes a clock syscall.
 const VRS_STATS_CHECK_MASK: u64 = 0xfff;
+/// Flush per-thread VRS draw stats to the global atomics once per 1024 draws
+/// so parallel command recording threads avoid cross-core atomic contention.
+const VRS_TLS_FLUSH: u64 = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VrsMode {
@@ -159,6 +163,46 @@ pub(crate) fn mode() -> VrsMode {
     })
 }
 
+/// Host device's D3D12 Variable Shading Rate tier (`0` = unsupported, `1` = Tier 1, `2` = Tier 2).
+///
+/// Queried once via `D3D12_FEATURE_D3D12_OPTIONS6` when VRS is active so Tier 0 GPUs never
+/// call `RSSetShadingRate` and Tier 1 GPUs pass `NULL` combiners per the D3D12 specification.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn device_vrs_tier() -> u32 {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static TIER: OnceLock<u32> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        let Some(host) = crate::host::host() else {
+            return 0;
+        };
+        let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS6::default();
+        // SAFETY: valid D3D12_FEATURE_DATA_D3D12_OPTIONS6 query against a live device.
+        let ok = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS6,
+                (&raw mut o).cast(),
+                std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS6>() as u32,
+            )
+        };
+        let tier = if ok.is_ok() {
+            (o.VariableShadingRateTier.0).max(0) as u32
+        } else {
+            0
+        };
+        if tier == 0 {
+            tracing::warn!("VICTORY_VRS requested but host GPU reports VariableShadingRateTier=0; disabling VRS");
+        } else {
+            tracing::info!(
+                vrs_tier = tier,
+                additional_rates = o.AdditionalShadingRatesSupported.as_bool(),
+                "VICTORY_VRS host capability"
+            );
+        }
+        tier
+    })
+}
+
 /// Classification bucket for periodic lock-free draw-routing statistics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VrsDrawBucket {
@@ -216,6 +260,7 @@ impl VrsStats {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn record_bucket(&self, bucket: VrsDrawBucket) -> u64 {
         match bucket {
@@ -239,13 +284,62 @@ impl VrsStats {
     }
 
     #[inline]
+    fn record_batch(&self, counts: [u64; 5], total: u64) -> u64 {
+        if counts[0] != 0 {
+            self.draws_1x1_unsafe.fetch_add(counts[0], Ordering::Relaxed);
+        }
+        if counts[1] != 0 {
+            self.draws_1x1_clean.fetch_add(counts[1], Ordering::Relaxed);
+        }
+        if counts[2] != 0 {
+            self.draws_1x2_or_2x1.fetch_add(counts[2], Ordering::Relaxed);
+        }
+        if counts[3] != 0 {
+            self.draws_2x2_native.fetch_add(counts[3], Ordering::Relaxed);
+        }
+        if counts[4] != 0 {
+            self.draws_2x2_forced.fetch_add(counts[4], Ordering::Relaxed);
+        }
+        self.draws_total.fetch_add(total, Ordering::Relaxed)
+    }
+
+    #[inline]
     fn record(&self, mode: VrsMode, bucket: VrsDrawBucket) {
         if mode == VrsMode::Off {
             return;
         }
-        let n = self.record_bucket(bucket);
-        if (n & VRS_STATS_CHECK_MASK) == 0 {
-            self.maybe_log(mode);
+        let idx = match bucket {
+            VrsDrawBucket::OneByOneUnsafe => 0,
+            VrsDrawBucket::OneByOneClean => 1,
+            VrsDrawBucket::OneByTwoOrTwoByOne => 2,
+            VrsDrawBucket::TwoByTwoNative => 3,
+            VrsDrawBucket::TwoByTwoForced => 4,
+        };
+        thread_local! {
+            static LOCAL_COUNTS: Cell<[u64; 5]> = const { Cell::new([0; 5]) };
+            static LOCAL_TOTAL: Cell<u64> = const { Cell::new(0) };
+        }
+        let mut flush: Option<([u64; 5], u64)> = None;
+        LOCAL_COUNTS.with(|c| {
+            let mut arr = c.get();
+            arr[idx] += 1;
+            LOCAL_TOTAL.with(|t| {
+                let next = t.get() + 1;
+                if next >= VRS_TLS_FLUSH {
+                    flush = Some((arr, next));
+                    c.set([0; 5]);
+                    t.set(0);
+                } else {
+                    c.set(arr);
+                    t.set(next);
+                }
+            });
+        });
+        if let Some((counts, total)) = flush {
+            let prev = self.record_batch(counts, total);
+            if ((prev ^ (prev + total)) & !VRS_STATS_CHECK_MASK) != 0 || prev == 0 {
+                self.maybe_log(mode);
+            }
         }
     }
 
@@ -499,6 +593,7 @@ impl VrsTracker {
 
     /// Resolves the effective shading rate for an upcoming draw. Returns `Some(rate)`
     /// only when the host command list needs an `RSSetShadingRate` call.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn resolve_for_draw(
         &mut self,
@@ -507,16 +602,33 @@ impl VrsTracker {
         is_blended: bool,
         is_opaque: bool,
     ) -> Option<(u32, [u32; 2])> {
-        if mode == VrsMode::Off {
+        self.resolve_for_draw_tier(mode, 2, draw_unsafe, is_blended, is_opaque)
+    }
+
+    /// Resolves the effective shading rate for an upcoming draw, respecting the host
+    /// device's D3D12 VRS tier (`1` ignores combiners so deduplication stays exact).
+    #[inline]
+    pub(crate) fn resolve_for_draw_tier(
+        &mut self,
+        mode: VrsMode,
+        tier: u32,
+        draw_unsafe: bool,
+        is_blended: bool,
+        is_opaque: bool,
+    ) -> Option<(u32, [u32; 2])> {
+        if mode == VrsMode::Off || tier == 0 {
             return None;
         }
-        let (desired, bucket) = classify_shading_rate(
+        let (mut desired, bucket) = classify_shading_rate(
             mode,
             self.title_shading_rate,
             draw_unsafe,
             is_blended,
             is_opaque,
         );
+        if tier == 1 {
+            desired.1 = [COMBINER_PASSTHROUGH, COMBINER_PASSTHROUGH];
+        }
         VRS_STATS.record(mode, bucket);
         if desired != self.emitted_shading_rate {
             self.emitted_shading_rate = desired;

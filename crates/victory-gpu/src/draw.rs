@@ -1648,18 +1648,28 @@ impl State {
         self.rebound(OTHERS, changed);
     }
 
-    fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2])) {
-        let comb = [
-            D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
-            D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
-        ];
-        list.list
-            .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), &comb);
+    fn emit_shading_rate(list: &HostList, rate: (u32, [u32; 2]), tier: u32) {
+        if tier >= 2 {
+            let comb = [
+                D3D12_SHADING_RATE_COMBINER(rate.1[0] as i32),
+                D3D12_SHADING_RATE_COMBINER(rate.1[1] as i32),
+            ];
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), Some(&comb));
+        } else {
+            // D3D12 VRS Tier 1 requires pCombiners == NULL.
+            list.list
+                .set_shading_rate(D3D12_SHADING_RATE(rate.0 as i32), None);
+        }
     }
 
     fn apply_shading_rate(&mut self, list: &HostList, p: &HostPipeline) {
         let mode = crate::vrs::mode();
         if mode == crate::vrs::VrsMode::Off {
+            return;
+        }
+        let tier = crate::vrs::device_vrs_tier();
+        if tier == 0 {
             return;
         }
         let partial_quad =
@@ -1671,9 +1681,9 @@ impl State {
             || self.targets.is_empty();
         if let Some(rate) =
             self.vrs
-                .resolve_for_draw(mode, draw_unsafe, p.vrs_blended, p.vrs_opaque)
+                .resolve_for_draw_tier(mode, tier, draw_unsafe, p.vrs_blended, p.vrs_opaque)
         {
-            Self::emit_shading_rate(list, rate);
+            Self::emit_shading_rate(list, rate, tier);
         }
     }
 
@@ -1954,7 +1964,7 @@ impl State {
             };
             self.targets.push(record.resource as usize);
             if let Some((w, h, samples)) = crate::resource::target_info(record.resource) {
-                if w == 3840 && h == 2160 {
+                if w >= 3840 && h == 2160 {
                     self.target_is_ui_4k = true;
                 }
                 if samples > 1 {
@@ -2366,7 +2376,10 @@ impl State {
             }
         }
         if let Some(rate) = self.vrs.reset_host_to_default() {
-            Self::emit_shading_rate(list, rate);
+            let tier = crate::vrs::device_vrs_tier();
+            if tier > 0 {
+                Self::emit_shading_rate(list, rate, tier);
+            }
         }
         list.planes_now(&late);
         let set = self.targets_set.then(|| self.host_targets.clone());

@@ -355,7 +355,11 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let ps_vrs_unsafe = coverage || ps_vrs_unsafe(&programs);
+    let ps_vrs_unsafe = if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+        true
+    } else {
+        coverage || ps_vrs_unsafe(&programs)
+    };
     let used = programs
         .into_iter()
         .find(|p| {
@@ -608,17 +612,19 @@ fn ps_vrs_unsafe(programs: &[victory_shader::NativeProgram]) -> bool {
         return true;
     };
     let writes_uav = stores_any_uav(ps);
+    if crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, false) {
+        return true;
+    }
     let Ok(code) = decode(&ps.code) else {
         return true;
     };
-    let has_pops = code.iter().any(|i| {
+    code.iter().any(|i| {
         i.name() == Some("s_setreg_b32")
             && matches!(
                 i.fields(ps.wave64),
                 Fields::Sop { imm: Some(imm), .. } if imm & 0x3F == crate::vrs::HW_REG_POPS_PACKER
             )
-    });
-    crate::vrs::ps_header_vrs_unsafe(*input_addr, *db_shader_control, writes_uav, has_pops)
+    })
 }
 
 #[repr(C)]
