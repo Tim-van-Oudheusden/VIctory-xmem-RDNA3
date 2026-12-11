@@ -6405,6 +6405,23 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
 - **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-074622-rt-buildwatch`, `play-pr-cpu-batch-rt-6m.log`, `samples-20261211-074623.csv`, go `2026-12-11T06:47:03`, `BENCH_NO_RESTART=1`):**
   - **`preparing_ms` dropped to an all-time low `3.77 ms`** (`3.99 → 3.77 ms`, **`-5.5%`**), `gpu_wait_ms` rose `6.85 → 7.70 ms`, heavy exterior buckets improved (`6–8k: 44.9 → 45.4 FPS`, `8–10k: 40.6 → 40.7 FPS`, `worst-10% window: 39.3 → 39.5 FPS`), raw `47.8 FPS` at `6,680` draws (`21.25 ms` norm@6.5k vs Wave 5's `21.15 ms` at `6,567` draws — flat within noise on GPU-bound 7900 XT), `0` HWRT losses, `0` errors, spotless screenshot. Merged to `unstable` so `#1036` validates lower-end i5-10400 gains.
 
+### `#1036` Run #8 HWRT GPU Compute Decode Bounds Fix (`ee102458`)
+
+- **Symptom:** `#1036` Run #8 (`4e8e53c`, RX 9060 XT 1080p RT) hit a 2nd consecutive post-Wave-4 GPUVM fault (`0x802594a4d000`) alongside `288` unreadable-header meshlet warnings (`nort` was 8/8 crash-free with all-time tail-latency records: `11.7` 1% low, `9.0` 0.1% low, `p99 85.7 ms`, `>100 ms` halved `42 → 21`).
+- **Root cause & fix (`crates/victory-gpu/src/hwrt.rs`):** `decode_meshlet_ib` previously dispatched on a raw root SRV without validating the 8-byte header, without calling `sh.refresh()`, checking only `sh.left(ib) >= tris * 4 + 12`, and with no shader-side bounds checks on `g_src.Load`; `q24_gpu` also omitted `sh.left(hdr_va) >= total`. Fixed by validating the 8-byte header via `read_title`, checking `left >= min_bytes`, refreshing the shadow span, packing `src_bytes` into `mode` (`0x7FFF_FFFC`, `flip_winding` in bit 31), bounds-checking every `g_src.Load` in `decode_meshlet_ib` (`meshlet_vi` word mask `0xFFFFFFFCu`), and checking `sh.left(hdr_va) >= total` in `q24_gpu`. Verified with live RX 7900 XT Wine GPU tests (`5/5` `decode_` tests passing).
+
+### Batch B: PR `#940` Opt-in Hardware VRS (`feat/pr-940-vrs`) — Merged
+
+- **Taken (cherry-picked `-x` `a2fb02e2`, `610245ea`, hardened in `75b1089`):**
+  - Wires opt-in dynamic Tier 1/Tier 2 hardware Variable Rate Shading (`VICTORY_VRS=off|native|blended|opaque_1x2|opaque_2x1|force_opaque_2x2|...`, default `off`, zero shader-cache impact) via `ID3D12GraphicsCommandList5::RSSetShadingRate` without flushing held barriers, enforcing `1×1 + [PASSTHROUGH, PASSTHROUGH]` on UI, MSAA, quad-mask, depth-only, integer RTV, screen-pass, discard, oMask, UAV-store, sample/pull-barycentric, and POPS pixel shaders.
+  - **Audit hardening applied before merge (`75b1089`):** queried `D3D12_FEATURE_D3D12_OPTIONS6::VariableShadingRateTier` once (disabling on Tier 0 and passing `NULL` combiners with normalized tracker deduplication on Tier 1 per D3D12 spec), moved per-draw `VRS_STATS` increments into thread-local accumulators flushed every `1024` draws (eliminating cross-core atomic contention across recording threads), skipped `HW_REG_POPS_PACKER` GFX10 ISA decode in `pipeline::translate` when `VICTORY_VRS=off` (and short-circuited header/UAV checks first when active), widened the 4K UI guard to `w >= 3840 && h == 2160` for ultrawide UI targets, and fixed the launcher catalog label for `blended` (`1×2 → 2×2`).
+- **Offline & Wine verification (`0` failures):** `launcher/tests` **`111 / 111` passed**, `victory-gpu` Wine tests **`651 / 651` passed (`0` failed)**.
+- **Measured 6-min BuildWatch 1440p RT `downtown` (`20261211-080822-rt-buildwatch`, `play-pr-940-vrs-native-rt-6m.log`, `samples-20261211-080823.csv`, `VICTORY_VRS=native`, `BENCH_NO_RESTART=1`):**
+  - **Pre-run expectation `[inference]`:** If the title issues coarse shading rates on Series X `downtown`, `VICTORY_VRS=native` should cut GPU fragment time (`-0.3` to `-1.5 ms`) with zero visual or CPU regression.
+  - **Measured result:** Reported `vrs_tier=2`; `VICTORY_VRS draw stats` showed **`1x1_unsafe=90,788,477`**, **`1x1_clean=24,235,395`**, **`1x2_or_2x1=0`**, **`2x2_native=0`** across `115M` draws — the title did not issue non-`1×1` native `RSSetShadingRate` calls on Series X sunny `downtown` (unlike Series S / storm passes). Performance matched PR Batch A cleanly (`norm@6.5k = 21.13 ms / 47.32 FPS` vs `21.21 ms / 47.14 FPS` at `6,701` vs `6,708` draws; raw `47.2 FPS`, `31.1 / 22.1` lows, `median 20.8 ms`, `>50 / >100 ms = 9 / 0`, `6–8k: 45.3`, `8–10k: 42.3`, `worst-10%: 40.5`, `prep 3.97 ms`, `16.1 GB` VRAM, `0` errors, `0` HWRT losses, spotless screenshot).
+  - **Verdict:** Merged to `unstable` — zero overhead when `off` (default), clean parity in `native`, and provides opt-in fragment-bound shading-rate relief (`native` / `opaque_1x2` / `blended`) targeted at lower-end GPUs (`RX 7600M XT` / `Series S` / storm passes).
+
+
 
 
 
