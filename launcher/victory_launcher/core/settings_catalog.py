@@ -714,9 +714,17 @@ _CURATED: dict[str, SettingMeta] = {
         key="VICTORY_WEATHER",
         title="Weather",
         group="Visual Fixes",
-        summary="Varied enables the full dynamic weather cycle instead of story and season restrictions. Requires restart; ignored during benchmark runs and routes.",
+        summary=(
+            "Game leaves the title untouched. Fix repairs the title's 3 weather schedule bugs in place while "
+            "preserving seasons and story (recommended). Varied overrides the schedule to cycle every weather "
+            "type on the game clock. Requires restart; ignored during benchmark runs and routes."
+        ),
         default_label="Game (stock)",
-        choice_labels={"game": "Game", "varied": "Varied"},
+        choice_labels={
+            "game": "Game (stock)",
+            "fix": "Schedule Fix (seasons & story intact)",
+            "varied": "Varied (all weather types)",
+        },
         impacts=("Restart required",),
     ),
     "VICTORY_KILL_CONTINUE": SettingMeta(

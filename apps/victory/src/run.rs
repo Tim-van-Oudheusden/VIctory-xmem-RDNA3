@@ -474,34 +474,104 @@ pub fn run(
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it). FSR's own patch has the
     // upscaler's sites: only the output size goes with it.
+    // Must apply `apply_even_render_size` AFTER `apply_asked`/`apply_output`
+    // (so `FFX_SCALE` matches before `FSR_SIZE` is overwritten), followed by
+    // automatic Pool 2 + transient expansion for internal sizes > 2560x1440.
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        match fsr {
-            None => unsafe { victory_loader::resolution::apply_asked(image.base(), size) },
-            Some(_) => unsafe {
-                victory_loader::resolution::apply_output(image.base(), size, fsr_output)
-            },
+        let active_output = match fsr {
+            None => {
+                unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+                victory_loader::resolution::asked_output()
+            }
+            Some(_) => {
+                unsafe {
+                    victory_loader::resolution::apply_output(image.base(), size, fsr_output)
+                };
+                fsr_output
+            }
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        unsafe {
+            victory_loader::resolution::apply_even_render_size(image.base(), size, active_output);
+        }
+        let render = configured_render_size(
+            console,
+            fsr.map(|preset| preset.render_scale()),
+            active_output,
+            victory_loader::resolution::asked_upscaler(),
+            victory_loader::resolution::asked_render_scale(),
+            victory_loader::resolution::asked_ffx_scale(),
+        );
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let pools_ok =
+            unsafe { victory_loader::pool_sizes::apply(image.base(), size, Some(render)) };
+        let pixels = u64::from(render.0) * u64::from(render.1);
+        if pixels > victory_loader::pool_sizes::OWN_PIXELS {
+            if pools_ok {
+                tracing::info!(
+                    render_w = render.0,
+                    render_h = render.1,
+                    "expanded Pool 2 and transient page budgets for >1440p internal render (recommended: 16 GiB+ VRAM)"
+                );
+            } else {
+                victory_core::menu::needs_attention(
+                    "VICTORY_RENDER_SCALE",
+                    "Pool 2 / transient page expansion did not match this title build; internal sizes above 2560x1440 may run out of GPU pool memory",
+                );
+            }
         }
     }
-    // Darner's varied weather is opt-in and never affects benchmark routes.
+    // Optional weather fixes (`VICTORY_WEATHER=game|fix|varied`; stock default
+    // `game` untouched; always disabled during benchmark runs and routes).
     #[cfg(windows)]
     if execute {
-        use victory_loader::weather::{Patched, asked, apply_classic};
+        use victory_loader::weather::{Patched, WeatherMode, apply_classic, apply_fix, asked};
+        let size = image.info().size_of_image as usize;
         match asked() {
-            Ok(false) => {}
-            Err(value) => tracing::warn!(%value, "VICTORY_WEATHER: expected game or varied; weather unchanged"),
-            Ok(true) if victory_core::bench::running() || victory_core::bench::route().is_some() => {
-                tracing::info!("VICTORY_WEATHER: varied weather disabled during benchmark runs and routes");
+            Ok(WeatherMode::Off) => {}
+            Err(value) => tracing::warn!(
+                %value,
+                "VICTORY_WEATHER: expected game, fix, or varied; weather unchanged"
+            ),
+            Ok(_) if victory_core::bench::running() || victory_core::bench::route().is_some() => {
+                tracing::info!("VICTORY_WEATHER: weather patches disabled during benchmark runs and routes");
             }
-            Ok(true) => {
+            Ok(WeatherMode::Fix) => {
+                // SAFETY: the title image is mapped and its code has not run.
+                match unsafe { apply_fix(image.base(), size) } {
+                    Patched::Done => println!(
+                        "weather: schedule fix (PengVIn #1209); shifted release hold, day-0 wrap, and persist clear fixed in place"
+                    ),
+                    Patched::Differs => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather schedule fix sites do not match this title build",
+                    ),
+                    Patched::Failed | Patched::RollbackFailed => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather schedule fix failed to allocate stub or unwind table",
+                    ),
+                }
+            }
+            Ok(WeatherMode::Classic) => {
                 // SAFETY: the title image is mapped and its code has not run.
                 match unsafe { apply_classic(image.base(), image.info()) } {
-                    Patched::Done => println!("weather: varied (Darner / VI-Patch); story and season restrictions disabled"),
-                    Patched::Differs => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather sites do not match this title build"),
-                    Patched::Failed => victory_core::menu::needs_attention("VICTORY_WEATHER", "weather patch failed; original bytes restored"),
-                    Patched::RollbackFailed => anyhow::bail!("weather patch rollback failed; refusing to run a partially patched title"),
+                    Patched::Done => println!(
+                        "weather: varied (Darner / VI-Patch); story and season restrictions disabled"
+                    ),
+                    Patched::Differs => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather sites do not match this title build",
+                    ),
+                    Patched::Failed => victory_core::menu::needs_attention(
+                        "VICTORY_WEATHER",
+                        "weather patch failed; original bytes restored",
+                    ),
+                    Patched::RollbackFailed => anyhow::bail!(
+                        "weather patch rollback failed; refusing to run a partially patched title"
+                    ),
                 }
             }
         }

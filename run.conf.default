@@ -226,10 +226,11 @@ VICTORY_GLASS_DIRT_OPACITY=
 # label: Fix frosted glass lines
 VICTORY_KILL_CONTINUE=
 
-# Weather cycle: game follows story and seasons; varied cycles all weather
-# types on the game clock (Darner / VI-Patch). Restart required. Benchmarks
-# and benchmark routes always retain the stock weather logic.
-# choices: game|varied
+# Weather: game leaves the title untouched; fix repairs the title's 3 schedule
+# bugs in place while keeping story and seasons (PengVIn #1209); varied cycles
+# all weather types on the game clock (Darner / VI-Patch). Restart required.
+# Benchmarks and benchmark routes always retain the stock weather logic.
+# choices: game|fix|varied
 # label: Weather
 VICTORY_WEATHER=game
 
