@@ -436,6 +436,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         cached_heads = dict(self._remote_branch_heads.get(str(repo), {}))
         doc = self._doc
         gamescope_hdr = bool(self._gamescope.options.enabled and self._gamescope.options.hdr)
+        self._settings.set_gamescope_hdr(gamescope_hdr)
 
         def _worker() -> None:
             expected_id = host.query_expected_source_id(repo)
@@ -537,8 +538,14 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             return
         self._settings.load_document(self._doc)
         if wrote:
-            if edits.get("VICTORY_HDR") == "1":
-                self.toast("Saved run.conf — warning: HDR is currently broken and prevents the game from booting.")
+            hdr_val, _ = self._doc.effective_value("VICTORY_HDR")
+            wl_val, _ = self._doc.effective_value("VICTORY_WAYLAND")
+            gs_hdr = bool(self._gamescope.options.enabled and self._gamescope.options.hdr)
+            wl_on = (wl_val or "").strip().lower() in ("1", "true", "yes", "on")
+            if edits.get("VICTORY_HDR") == "1" and not wl_on and not gs_hdr:
+                self.toast(
+                    "Saved run.conf — tip: enable Native Wayland (VICTORY_WAYLAND=1) or Gamescope --hdr-enabled for HDR10."
+                )
             elif "VICTORY_HW_RT" in edits:
                 mode_label = "Software RT fallback" if edits.get("VICTORY_HW_RT") == "0" else "Hardware RT"
                 self.toast(f"Saved {mode_label} — check Setup & Readiness on Play & Status if shaders/warm are needed.")
@@ -776,6 +783,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         curr_hdr = bool(opts.enabled and opts.hdr)
         self._cfg.gamescope = opts.to_mapping()
         self._cfg.save()
+        self._settings.set_gamescope_hdr(curr_hdr)
         if prev_hdr != curr_hdr and self._repo is not None:
             self.refresh_all()
 
@@ -812,32 +820,21 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if step_id == "game":
             self.prompt_choose_game_dir()
             return
-        if step_id == "disable_hdr":
-            self._disable_all_hdr()
+        if step_id == "enable_wayland_for_hdr":
+            self._enable_wayland_for_hdr()
             return
         self._run_prepare_step(step_id)
 
-    def _disable_all_hdr(self) -> None:
-        changed = False
-        if self._doc is not None:
-            hdr_val, _ = self._doc.effective_value("VICTORY_HDR")
-            if hdr_val == "1":
-                try:
-                    self._doc.save_changes({"VICTORY_HDR": None})
-                    self._settings.load_document(self._doc)
-                    changed = True
-                except OSError as exc:
-                    self.toast(f"Could not write run.conf: {exc}")
-                    return
-        opts = self._gamescope.options
-        if opts.hdr:
-            updated = GamescopeOptions.from_mapping({**opts.to_mapping(), "hdr": False})
-            self._gamescope.load_options(updated)
-            self._cfg.gamescope = updated.to_mapping()
-            self._cfg.save()
-            changed = True
-        if changed:
-            self.toast("Disabled HDR (broken) in settings.")
+    def _enable_wayland_for_hdr(self) -> None:
+        if self._doc is None:
+            return
+        try:
+            self._doc.save_changes({"VICTORY_WAYLAND": "1"})
+            self._settings.load_document(self._doc)
+        except OSError as exc:
+            self.toast(f"Could not write run.conf: {exc}")
+            return
+        self.toast("Enabled Native Wayland (VICTORY_WAYLAND=1) for HDR10 output.")
         self.refresh_all()
 
     def _run_all_missing_steps(self) -> None:

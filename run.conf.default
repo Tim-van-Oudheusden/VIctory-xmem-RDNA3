@@ -97,10 +97,10 @@ VICTORY_FIDELITYFX_FRAMEGEN_DIRECT=
 # label: Separate 4K HUD
 VICTORY_UI_PLANE=
 
-# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020.
-# Decided at start; needs an HDR display and a surface that presents HDR
-# (e.g. gamescope --hdr-enabled), else the frame goes out as SDR.
-# Peak brightness told to the game: VICTORY_HDR_NITS (1000).
+# HDR10 output: the game is told the display is HDR and renders PQ/BT.2020
+# (including two-plane 4K SDR HUD compositing). Decided at start; needs an HDR
+# display with native Wayland (VICTORY_WAYLAND=1) or gamescope --hdr-enabled,
+# else the frame goes out as SDR. Peak brightness: VICTORY_HDR_NITS (1000).
 # label: HDR output
 VICTORY_HDR=
 
@@ -108,6 +108,27 @@ VICTORY_HDR=
 # choices: 400|600|800|1000|1500|2000
 # label: HDR peak brightness
 VICTORY_HDR_NITS=1000
+
+# Native Wayland Wine driver (bypass XWayland). Enables direct Wayland VRR
+# and desktop HDR10 without gamescope on Proton builds with winewayland.drv.
+# Ignored inside gamescope unless --expose-wayland is active.
+# choices: 0|1
+# label: Native Wayland
+VICTORY_WAYLAND=
+
+# Primary monitor connector when VICTORY_WAYLAND=1 (e.g. DP-1, HDMI-1).
+# Leave unset or auto for automatic selection.
+# choices: auto|DP-1|DP-2|DP-3|HDMI-1|HDMI-A-1|HDMI-2|eDP-1
+# label: Wayland primary monitor
+VICTORY_WAYLAND_MONITOR=
+
+# Vulkan swapchain present mode for VRR and frame pacing (vkd3d-proton).
+# auto leaves vkd3d-proton's default (MAILBOX on Wayland, recommended for VRR);
+# mailbox avoids compositor wait stalls under VRR; fifo caps at refresh rate
+# with strict 1:1 scanout; immediate allows tearing where supported.
+# choices: auto|mailbox|fifo|immediate|fifo_relaxed|fifo_latest_ready
+# label: Present mode (VRR)
+VICTORY_PRESENT_MODE=
 
 # Ray tracing (0: off).
 # label: Ray tracing

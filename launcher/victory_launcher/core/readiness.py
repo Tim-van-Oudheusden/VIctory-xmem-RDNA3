@@ -163,6 +163,14 @@ def hdr_enabled_in_conf(doc: RunConfDocument | None) -> bool:
     return hdr_val == "1"
 
 
+def wayland_enabled_in_conf(doc: RunConfDocument | None) -> bool:
+    """Return True when `VICTORY_WAYLAND=1` is active in `run.conf`."""
+    if doc is None:
+        return False
+    wl_val, _ = doc.effective_value("VICTORY_WAYLAND")
+    return (wl_val or "").strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass
 class LauncherCacheStamps:
     """Lightweight stamps stored in `<repo>/local/cache/.xmemlauncher-stamps.json`."""
@@ -855,6 +863,8 @@ class ReadinessReport:
     warm_reason: str = ""
     hwrt_enabled: bool = False
     hdr_enabled: bool = False
+    wayland_enabled: bool = False
+    hdr_missing_surface: bool = False
 
     @property
     def can_play(self) -> bool:
@@ -1022,7 +1032,10 @@ def inspect_readiness(
     stamps = load_cache_stamps(repo)
     hwrt_mode = hwrt_shader_mode(doc)
     hwrt_enabled = bool(hwrt_mode)
-    hdr_enabled = hdr_enabled_in_conf(doc) or gamescope_hdr
+    hdr_in_conf = hdr_enabled_in_conf(doc)
+    wayland_enabled = wayland_enabled_in_conf(doc)
+    hdr_enabled = hdr_in_conf or gamescope_hdr
+    hdr_missing_surface = hdr_in_conf and not wayland_enabled and not gamescope_hdr
     revs = parse_cache_revisions(repo, pins, hwrt_mode=hwrt_mode)
     protected_folders = protected_pipeline_folders_for_checkout(repo, pins=pins, stamps=stamps)
     preferred_folder = preferred_pipeline_folder_for_doc(repo, doc, pins=pins, stamps=stamps)
@@ -1387,18 +1400,18 @@ def inspect_readiness(
     # --- Assemble granular checklist items ---
     items: list[ReadinessItem] = []
 
-    # 0. Broken HDR warning (surface prominently when enabled in run.conf or Gamescope)
-    if hdr_enabled:
+    # 0. HDR surface check: VICTORY_HDR=1 needs either Native Wayland or Gamescope --hdr-enabled.
+    if hdr_missing_surface:
         items.append(
             ReadinessItem(
-                step_id="disable_hdr",
-                title="HDR Output (Broken)",
+                step_id="enable_wayland_for_hdr",
+                title="HDR Needs Wayland or Gamescope",
                 status=StepStatus.WARNING,
                 summary=(
-                    "HDR is currently broken — it does not work and prevents the game from booting. "
-                    "Disable HDR before playing."
+                    "VICTORY_HDR=1 is enabled without Native Wayland or Gamescope HDR — XWayland "
+                    "falls back to SDR. Enable Native Wayland (VICTORY_WAYLAND=1) or Gamescope (--hdr-enabled)."
                 ),
-                action_label="Disable HDR",
+                action_label="Enable Native Wayland",
             )
         )
 
@@ -1756,4 +1769,6 @@ def inspect_readiness(
         warm_reason=warm_reason,
         hwrt_enabled=hwrt_enabled,
         hdr_enabled=hdr_enabled,
+        wayland_enabled=wayland_enabled,
+        hdr_missing_surface=hdr_missing_surface,
     )
