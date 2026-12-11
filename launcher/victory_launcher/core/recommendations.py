@@ -2,7 +2,7 @@
 
 Produces clear, plain-English recommendations with per-setting reasoning and
 hardware advisories (such as ReBAR disabled, non-AMD GPU, low system RAM, or
-Ryzen 5800X3D / RDNA 4 cross-queue joining caveats). Recommendations are NEVER
+6-core CPU / Ryzen 5800X3D / RDNA 4 cross-queue joining caveats). Recommendations are NEVER
 auto-applied to `run.conf` — the user always reviews them side-by-side and
 explicitly accepts or declines.
 """
@@ -262,6 +262,7 @@ def generate_recommendations(
             )
         )
 
+    is_low_core_cpu = 0 < cpu.physical_cores <= 6
     if cpu.is_5800x3d:
         advisories.append(
             HardwareAdvisory(
@@ -269,6 +270,17 @@ def generate_recommendations(
                 title="Ryzen 5800X3D family detected",
                 detail=(
                     "Cross-queue submission joining is known to hurt frame rates on Ryzen 5800X3D setups — "
+                    "we recommend setting VICTORY_CROSS_QUEUE_JOIN=0."
+                ),
+            )
+        )
+    elif is_low_core_cpu:
+        advisories.append(
+            HardwareAdvisory(
+                severity="info",
+                title=f"{cpu.physical_cores}-core CPU detected",
+                detail=(
+                    f"Cross-queue submission joining can hurt frame rates on ≤6-core CPUs (detected {cpu.model}) — "
                     "we recommend setting VICTORY_CROSS_QUEUE_JOIN=0."
                 ),
             )
@@ -367,9 +379,17 @@ def generate_recommendations(
     )
 
     # --- CPU & Queue Scheduling ---
-    if cpu.is_5800x3d or gpu.arch is GpuArch.RDNA4:
+    if cpu.is_5800x3d or is_low_core_cpu or gpu.arch is GpuArch.RDNA4:
+        causes: list[str] = []
+        if cpu.is_5800x3d:
+            causes.append("Ryzen 5800X3D CPUs")
+        elif is_low_core_cpu:
+            causes.append(f"{cpu.physical_cores}-core CPUs")
+        if gpu.arch is GpuArch.RDNA4:
+            causes.append("AMD RDNA 4 (RX 9000) GPUs")
         why = (
-            "Ryzen 5800X3D and AMD RDNA 4 (RX 9000) setups can suffer major FPS regressions with cross-queue joining on."
+            f"Cross-queue submission joining can hurt FPS on {' and '.join(causes)} — "
+            "turning it off restricts joining to one queue at a time."
         )
         add("VICTORY_CROSS_QUEUE_JOIN", "0", why)
 

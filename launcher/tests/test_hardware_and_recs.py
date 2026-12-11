@@ -32,6 +32,10 @@ _CPU_7950X3D = "\n\n".join(
     f"processor\t: {i}\nmodel name\t: AMD Ryzen 9 7950X3D 16-Core Processor\nphysical id\t: 0\ncore id\t\t: {i % 16}\ncpu cores\t: 16"
     for i in range(32)
 )
+_CPU_9600X = "\n\n".join(
+    f"processor\t: {i}\nmodel name\t: AMD Ryzen 5 9600X 6-Core Processor\nphysical id\t: 0\ncore id\t\t: {i % 6}\ncpu cores\t: 6"
+    for i in range(12)
+)
 
 _VULKAN_7900XT = """
 GPU0:
@@ -242,6 +246,48 @@ class HardwareAndRecommendationTests(unittest.TestCase):
         self.assertFalse(
             render_scale_exceeds_4k_budget(output="3840x2160", console="series-s", render_scale="1.0")
         )
+
+    def test_six_core_cpu_recommends_cross_queue_join_off(self) -> None:
+        cards = [
+            DrmCardInfo(
+                card_name="card1",
+                vendor_id="0x1002",
+                device_id="0x744c",
+                vram_total_bytes=21458059264,
+                vis_vram_total_bytes=21458059264,
+                boot_vga=True,
+            )
+        ]
+        profile = build_hardware_profile(
+            cards=cards,
+            connected_modes=["2560x1440"],
+            cpuinfo_text=_CPU_9600X,
+            meminfo_text="MemTotal:       31917772 kB\n",
+            vulkaninfo_text=_VULKAN_7900XT,
+        )
+        self.assertEqual(profile.cpu.physical_cores, 6)
+        self.assertEqual(profile.cpu.logical_threads, 12)
+        self.assertFalse(profile.cpu.is_5800x3d)
+
+        plan = generate_recommendations(profile)
+        rec_map = {r.key: r.recommended for r in plan.recommendations}
+        self.assertEqual(rec_map["VICTORY_CROSS_QUEUE_JOIN"], "0")
+        self.assertTrue(
+            any("6-core CPU" in a.title and "VICTORY_CROSS_QUEUE_JOIN=0" in a.detail for a in plan.advisories)
+        )
+
+        # Missing /proc/cpuinfo (0 physical cores) must not falsely force cross-queue join off.
+        unknown_cpu_profile = build_hardware_profile(
+            cards=cards,
+            connected_modes=["2560x1440"],
+            cpuinfo_text="",
+            meminfo_text="MemTotal:       31917772 kB\n",
+            vulkaninfo_text=_VULKAN_7900XT,
+        )
+        self.assertEqual(unknown_cpu_profile.cpu.physical_cores, 0)
+        unknown_plan = generate_recommendations(unknown_cpu_profile)
+        unknown_rec_map = {r.key: r.recommended for r in unknown_plan.recommendations}
+        self.assertNotIn("VICTORY_CROSS_QUEUE_JOIN", unknown_rec_map)
 
 
 if __name__ == "__main__":

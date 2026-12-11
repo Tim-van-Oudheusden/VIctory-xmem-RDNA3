@@ -302,7 +302,7 @@ VICTORY_KEEP_HOST_BUFFERS=
 
 # Join ready submissions across console queues (Direct and Compute) into one
 # ExecuteCommandLists batch (0: off, one queue at a time). Can hurt frame rate
-# badly on Ryzen 5800X3D and RDNA 4 (RX 9000) setups.
+# badly on 6-core CPUs, Ryzen 5800X3D, and RDNA 4 (RX 9000) setups.
 # label: Cross-queue submission join
 VICTORY_CROSS_QUEUE_JOIN=1
 

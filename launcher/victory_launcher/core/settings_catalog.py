@@ -699,11 +699,11 @@ _CURATED: dict[str, SettingMeta] = {
         group="Performance & Memory",
         summary=(
             "Combines ready Direct and Compute GPU submissions into fewer driver calls. Helps significantly on "
-            "RX 7900 XT + 7800X3D, but can severely hurt FPS on Ryzen 5800X3D or AMD RDNA 4 (RX 9000) — turn OFF there."
+            "RX 7900 XT + 7800X3D, but can severely hurt FPS on 6-core CPUs, Ryzen 5800X3D, or AMD RDNA 4 (RX 9000) — turn OFF there."
         ),
-        default_label="Default (On — Best for RDNA 2/3 + 7800X3D)",
+        default_label="Default (On — Best for RDNA 2/3 + 8+ core CPUs)",
         choice_labels={
-            "0": "Off — Recommended for Ryzen 5800X3D & RX 9000 GPUs",
+            "0": "Off — Recommended for ≤6-core CPUs, Ryzen 5800X3D & RX 9000 GPUs",
             "1": "On — Batch Direct & Compute queues together",
         },
         impacts=("FPS: High on some CPUs/GPUs",),
