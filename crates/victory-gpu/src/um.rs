@@ -3644,7 +3644,7 @@ mod tests {
             demand::flush();
 
             let started = std::time::Instant::now();
-            for step in 0..4u64 {
+            for step in 0..8u64 {
                 let src = if step % 2 == 0 { &stream_buf_a } else { &stream_buf_b };
                 let src_next = if step % 2 == 0 { &stream_buf_b } else { &stream_buf_a };
                 assert!(unsafe {
@@ -3712,14 +3712,14 @@ mod tests {
             v[v.len() / 2]
         };
 
-        for _ in 0..2 {
+        for _ in 0..4 {
             let _ = run_primary(false);
             let _ = run_primary(true);
             let _ = run_control_static(false);
             let _ = run_control_static(true);
         }
 
-        const BLOCKS: usize = 8;
+        const BLOCKS: usize = 24;
         let (mut p_base, mut p_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
         let (mut c_base, mut c_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
         let (mut aa0_a, mut aa0_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
