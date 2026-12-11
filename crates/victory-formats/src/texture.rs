@@ -48,8 +48,7 @@ impl Swizzle {
     pub(crate) const SW_64KB_S_T: Swizzle = Swizzle(17);
     #[cfg(test)]
     pub(crate) const SW_64KB_D_T: Swizzle = Swizzle(18);
-    #[cfg(test)]
-    pub(crate) const SW_4KB_S_X: Swizzle = Swizzle(21);
+    pub const SW_4KB_S_X: Swizzle = Swizzle(21);
     #[cfg(test)]
     pub(crate) const SW_4KB_D_X: Swizzle = Swizzle(22);
     #[cfg(test)]
@@ -116,6 +115,9 @@ impl Pipes {
 
 #[rustfmt::skip]
 mod patterns;
+
+mod resource;
+pub use resource::*;
 
 #[cfg(test)]
 mod generate;
@@ -331,10 +333,14 @@ impl Layout {
                 || (d.block == 1
                     && d.dimension == Dimension::Tex2d
                     && d.mips == 1
-                    && d.swizzle != Swizzle::LINEAR))
-            && (d.dimension != Dimension::Tex1d || d.height == 1)
-            && (d.dimension != Dimension::Tex3d
-                || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
+                    && matches!(d.swizzle.0, 24 | 27)))
+            && (d.dimension != Dimension::Tex1d || (d.height == 1 && d.block == 1))
+            && (!d.swizzle.z_order() || (d.block == 1 && d.element_bytes <= 8))
+            && match d.dimension {
+                Dimension::Tex1d => matches!(d.swizzle.0, 0 | 24 | 27),
+                Dimension::Tex2d => true,
+                Dimension::Tex3d => matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27),
+            };
         if !valid {
             return Err(Error::Invalid);
         }
@@ -956,12 +962,15 @@ pub struct TextureDesc {
 pub struct Plane {
     /// From the start of the texture.
     pub offset: u64,
+    /// The second plane of a pair (stencil beside depth, chroma beside luma).
     pub stencil: bool,
+    /// What the console's library calls the plane.
+    pub usage: u32,
     pub layout: Layout,
 }
 
-/// Every data plane of a texture (depth, then stencil), placed one after
-/// the other.
+/// Every data plane of a texture (depth then stencil, luma then chroma),
+/// placed one after the other, as the console's layout library places them.
 ///
 /// shortcut: no compression metadata planes (HTILE, CMASK, FMASK, DCC);
 /// the console adds them to render targets and depth buffers unless the
@@ -971,6 +980,7 @@ pub struct Plane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Texture {
     pub planes: Vec<Plane>,
+    pub empty: Option<u32>,
     pub size: u64,
     pub alignment: u64,
 }
@@ -982,59 +992,29 @@ impl Texture {
     }
 
     /// The texture on a GPU of `pipes`; every plane takes base swizzle
-    /// `pipe_bank_xor` (see [`Layout::for_gpu`]).
+    /// `pipe_bank_xor` (see [`Layout::for_gpu`]). A description without the
+    /// title's layout and flags: a depth mode stands for a depth target.
+    /// [`Texture::of`] takes the title's own description.
     pub fn for_gpu(desc: &TextureDesc, pipes: Pipes, pipe_bank_xor: u32) -> Result<Texture, Error> {
-        let f = format(desc.format).ok_or(Error::Invalid)?;
-        let depth3d = if desc.dimension == Dimension::Tex3d {
-            desc.depth_or_array
-        } else {
-            1
-        };
-        let mips = match desc.mips {
-            0 => {
-                32 - desc
-                    .width
-                    .max(desc.height)
-                    .max(depth3d)
-                    .max(1)
-                    .leading_zeros()
-            }
-            n => n,
-        };
-        let plane = |bytes| Desc {
-            dimension: desc.dimension,
-            width: desc.width,
-            height: desc.height,
-            depth: desc.depth_or_array,
-            mips,
-            element_bytes: bytes,
-            block: f.block,
-            samples: desc.samples.max(1),
-            swizzle: desc.swizzle,
-        };
-        let layout = |bytes| Layout::for_gpu(&plane(bytes), pipes, pipe_bank_xor);
-        let mut planes = vec![Plane {
-            offset: 0,
-            stencil: false,
-            layout: layout(f.bytes)?,
-        }];
-        if f.stencil {
-            let layout = layout(1)?;
-            let offset = planes[0].layout.size.next_multiple_of(layout.alignment);
-            planes.push(Plane {
-                offset,
-                stencil: true,
-                layout,
-            });
-        }
-        let last = &planes[planes.len() - 1];
-        let size = last.offset + last.layout.size;
-        let alignment = planes.iter().map(|p| p.layout.alignment).max().unwrap_or(1);
-        Ok(Texture {
-            planes,
-            size,
-            alignment,
-        })
+        Texture::place(
+            &Resource {
+                dimension: desc.dimension,
+                width: desc.width,
+                height: desc.height,
+                depth_or_array: desc.depth_or_array,
+                mips: desc.mips,
+                format: desc.format,
+                samples: desc.samples,
+                layout: LAYOUT_SWIZZLE | desc.swizzle.0,
+                flags: if desc.swizzle.z_order() {
+                    DEPTH_STENCIL
+                } else {
+                    0
+                },
+            },
+            pipes,
+            pipe_bank_xor,
+        )
     }
 }
 
@@ -1369,6 +1349,9 @@ mod tests {
                     (n, Pipes::SERIES_S, 5),
                 ]
             }) {
+                if swizzle == Swizzle::SW_64KB_Z_X && n > 8 {
+                    continue;
+                }
                 let l = Layout::for_gpu(
                     &Desc {
                         depth: 2,
@@ -1910,7 +1893,13 @@ mod tests {
                 },
                 ..desc(1, 1, 1, 1 << p.element_log2, p.swizzle)
             };
-            let l = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), 0).unwrap();
+            let made = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), 0);
+            // Z order is for depth, which has no 16-byte elements.
+            if p.swizzle == Swizzle::SW_64KB_Z_X && p.element_log2 == 4 {
+                assert_eq!(made.err(), Some(Error::Invalid), "{d:?} {:?}", p.pipes);
+                continue;
+            }
+            let l = made.unwrap_or_else(|e| panic!("{d:?} {:?}: {e:?}", p.pipes));
             let [bw, bh, bd] = l.block;
             let elements = 1usize << (p.bits.len() as u32 - p.element_log2);
             assert_eq!((bw * bh * bd) as usize, elements);
@@ -2064,7 +2053,12 @@ mod tests {
                 },
                 ..desc(1, 1, 1, 1 << p.element_log2, p.swizzle)
             };
-            let l = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), u32::MAX).unwrap();
+            let made = Layout::for_gpu(&d, p.pipes.unwrap_or(Pipes::SERIES_X), u32::MAX);
+            if p.swizzle == Swizzle::SW_64KB_Z_X && p.element_log2 == 4 {
+                assert_eq!(made.err(), Some(Error::Invalid), "{d:?} {:?}", p.pipes);
+                continue;
+            }
+            let l = made.unwrap();
             let flips = l.flips.unwrap();
             let rows = flips[1..].as_flattened().iter().fold(l.xor, |a, &f| a | f);
             let columns = flips[0].iter().fold(0, |a, &f| a | f);

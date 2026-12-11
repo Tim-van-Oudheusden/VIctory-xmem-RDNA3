@@ -173,6 +173,7 @@ fn store() -> Option<&'static SyncSender<Job>> {
             std::thread::Builder::new()
                 .name("victory-pipeline-store".into())
                 .spawn(move || {
+                    crate::cores::pin_background_worker("victory-pipeline-store");
                     crate::cores::set_background_priority(true);
                     for job in rx {
                         match job {
@@ -534,6 +535,7 @@ mod preload {
     }
 
     fn run(dir: PathBuf, cache_root: PathBuf, cap: u64) {
+        crate::cores::pin_background_worker("victory-pso-preload");
         crate::cores::set_background_priority(true);
         let started = std::time::Instant::now();
         let keys = collect_keys(&dir);
