@@ -1361,9 +1361,14 @@ void decode_quant24(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     }
 }
 
-uint meshlet_vi(uint vi_off, uint base_vi, uint loc) {
-    uint off = vi_off + ((base_vi + loc) << 1);
-    uint word_off = off & 0x7FFFFFFCu;
+uint meshlet_vi(uint vi_off, uint base_vi, uint loc, uint src_bytes, inout bool ok) {
+    uint delta = (base_vi + loc) << 1;
+    uint off = vi_off + delta;
+    uint word_off = off & 0xFFFFFFFCu;
+    if (off < vi_off || word_off + 4u > src_bytes) {
+        ok = false;
+        return 0u;
+    }
     uint w = g_src.Load(src_bias + word_off);
     return ((off & 2u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
 }
@@ -1375,35 +1380,52 @@ void decode_meshlet_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     if (t >= count) {
         return;
     }
+    uint src_bytes = mode & 0x7FFFFFFCu;
+    bool flip = (mode & 0x80000000u) != 0u;
+    if (src_bytes < 12u) {
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+        g_dst.Store3(t * 12u, uint3(0, 0, 0));
+        return;
+    }
     uint w0 = g_src.Load(src_bias);
     uint w1 = g_src.Load(src_bias + 4u);
     uint num_meshlets = w0 & 0x1FFFFu;
-    if (num_meshlets == 0u || t >= w1) {
+    if (num_meshlets == 0u || t >= w1 || w1 > 0x1FFFFFFFu) {
         uint was;
         g_counts.InterlockedAdd(0, 1, was);
         g_dst.Store3(t * 12u, uint3(0, 0, 0));
         return;
     }
     uint packed_off = ((w0 << 4) & 0x1FFFF0u) | 12u;
+    uint packed_at = packed_off + (t << 2);
     uint vi_off = packed_off + (w1 << 2);
-    uint packed = g_src.Load(src_bias + packed_off + t * 4u);
-    uint i0_loc = packed & 0x7Fu;
-    uint i1_loc = (packed >> 7) & 0x7Fu;
-    uint i2_loc = (packed >> 14) & 0x7Fu;
-    uint mid = (packed >> 21) & 0x7FFu;
-    if (mid >= num_meshlets) {
+    if (packed_at < packed_off || packed_at + 4u > src_bytes || vi_off < packed_off || vi_off > src_bytes) {
         uint was;
         g_counts.InterlockedAdd(0, 1, was);
         g_dst.Store3(t * 12u, uint3(0, 0, 0));
         return;
     }
-    uint2 mh = g_src.Load2(src_bias + 12u + mid * 16u);
+    uint packed = g_src.Load(src_bias + packed_at);
+    uint i0_loc = packed & 0x7Fu;
+    uint i1_loc = (packed >> 7) & 0x7Fu;
+    uint i2_loc = (packed >> 14) & 0x7Fu;
+    uint mid = (packed >> 21) & 0x7FFu;
+    uint mh_at = 12u + (mid << 4);
+    if (mid >= num_meshlets || mh_at + 8u > src_bytes) {
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+        g_dst.Store3(t * 12u, uint3(0, 0, 0));
+        return;
+    }
+    uint2 mh = g_src.Load2(src_bias + mh_at);
     uint base_vi = ((mh.x << 2) & 0x10000u) | (mh.y & 0xFFFFu);
-    uint v0 = meshlet_vi(vi_off, base_vi, i0_loc);
-    uint v1 = meshlet_vi(vi_off, base_vi, i1_loc);
-    uint v2 = meshlet_vi(vi_off, base_vi, i2_loc);
-    uint3 tri = (mode != 0u) ? uint3(v2, v1, v0) : uint3(v0, v1, v2);
-    if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
+    bool ok = true;
+    uint v0 = meshlet_vi(vi_off, base_vi, i0_loc, src_bytes, ok);
+    uint v1 = meshlet_vi(vi_off, base_vi, i1_loc, src_bytes, ok);
+    uint v2 = meshlet_vi(vi_off, base_vi, i2_loc, src_bytes, ok);
+    uint3 tri = flip ? uint3(v2, v1, v0) : uint3(v0, v1, v2);
+    if (!ok || tri.x >= limit || tri.y >= limit || tri.z >= limit) {
         tri = uint3(0, 0, 0);
         uint was;
         g_counts.InterlockedAdd(0, 1, was);
@@ -10467,7 +10489,7 @@ impl HwRtManager {
             Decoded(u64, u32),
             /// Meshlet ones decoded directly on the card (`decode_meshlet_ib`):
             /// their 4-byte-aligned title card address and index count.
-            MeshletGpu(u64, u32),
+            MeshletGpu(u64, u32, u32),
             /// The title's, copied on the card: their card address, how
             /// many, the bytes of one.
             Title(u64, u32, u64),
@@ -10489,20 +10511,36 @@ impl HwRtManager {
             // in `decoded_ibs` with compact R16_UINT indices and zero per-frame
             // compute dispatch or lease overhead, so they stay on the cache.
             let gpu_mib = if gpu_decode && b.is_rehydrate && ib != 0 && tris > 0 {
-                crate::shadow::find(ib, 0).and_then(|sh| {
-                    let host_ib = sh.gpu(ib);
-                    if sh.in_place() && host_ib != 0 && host_ib.is_multiple_of(4) && sh.left(ib) >= u64::from(tris) * 4 + 12 {
-                        list.keep(&sh.buffer);
-                        Some(host_ib)
-                    } else {
-                        None
+                // Validate the 8-byte meshlet header before dispatching GPU decode
+                // so unreadable/corrupt headers fall back cleanly and every shader
+                // load is bounded to `src_bytes <= sh.left(ib)`.
+                read_title(ib, 8).and_then(|hdr| {
+                    let w0 = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
+                    let w1 = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
+                    let num_meshlets = w0 & 0x1FFFF;
+                    if num_meshlets == 0 || tris > w1 || w1 > 0x1FFF_FFFF {
+                        return None;
                     }
+                    let packed_off = u64::from(((w0 << 4) & 0x1FFFF0) | 12);
+                    let vi_off = packed_off.checked_add(u64::from(w1) * 4)?;
+                    let min_bytes = vi_off.checked_add(4)?;
+                    let sh = crate::shadow::find(ib, min_bytes)?;
+                    let host_ib = sh.gpu(ib);
+                    let left = sh.left(ib);
+                    if !sh.in_place() || host_ib == 0 || !host_ib.is_multiple_of(4) || left < min_bytes {
+                        return None;
+                    }
+                    let src_bytes = (left.min(0x7FFF_FFFC) as u32) & !3u32;
+                    let refresh_len = left.min(vi_off.saturating_add(u64::from(num_meshlets) * 256));
+                    sh.refresh(list, ib, refresh_len);
+                    list.keep(&sh.buffer);
+                    Some((host_ib, src_bytes))
                 })
             } else {
                 None
             };
-            if let Some(host_ib) = gpu_mib {
-                Indices::MeshletGpu(host_ib, tris * 3)
+            if let Some((host_ib, src_bytes)) = gpu_mib {
+                Indices::MeshletGpu(host_ib, tris * 3, src_bytes)
             } else {
                 // Decoded on the CPU, from the bytes the console reads.
                 let (ib, decoded_icount, max_index) = if !b.is_rehydrate {
@@ -10618,7 +10656,7 @@ impl HwRtManager {
                 let hdr_va = vertex_buffer - 0x20;
                 let sh = crate::shadow::find(hdr_va, total)?;
                 let hdr_gpu = sh.gpu(hdr_va);
-                if hdr_gpu == 0 || !hdr_gpu.is_multiple_of(4) {
+                if hdr_gpu == 0 || !hdr_gpu.is_multiple_of(4) || sh.left(hdr_va) < total {
                     return None;
                 }
                 Some((sh, hdr_gpu, total))
@@ -10734,12 +10772,13 @@ impl HwRtManager {
         let (host_ib, icount, ifmt_eff, vcount_eff) = match indices {
             // (All under `given_vc`: it reaches the largest of them.)
             Indices::Decoded(ib, decoded_icount) => (ib, decoded_icount, DXGI_FORMAT_R16_UINT, given_vc),
-            Indices::MeshletGpu(host_ib, decoded_icount) => {
+            Indices::MeshletGpu(host_ib, decoded_icount, src_bytes) => {
                 let tris = decoded_icount / 3;
                 let dst = self.work(list, work, u64::from(tris) * 12).ok_or("indices: no build memory")?;
                 #[cfg(feature = "diagnostics")]
                 list.note_op(|| format!("hardware RT: meshlet IB GPU decode, {tris} triangles, {given_vc} vertices"));
                 ensure_inputs_synced(list, synced_inputs);
+                let mode = (u32::from(flip_winding) << 31) | (src_bytes & 0x7FFF_FFFC);
                 self.sanitize(
                     list,
                     sanitize_bind,
@@ -10748,7 +10787,7 @@ impl HwRtManager {
                     dst,
                     tris,
                     given_vc,
-                    u32::from(flip_winding),
+                    mode,
                 );
                 *bound = true;
                 STATS[21].fetch_add(1, Ordering::Relaxed);
@@ -16767,7 +16806,9 @@ void skin(uint3 tid : SV_DispatchThreadID) {
             list.close();
             list.reset();
             let [gx, gy] = groups_of(NUM_TRIS);
-            let params: [u32; 5] = [NUM_TRIS, limit, src_bias as u32, u32::from(flip), gx];
+            let src_bytes = ((raw.len() as u32).next_multiple_of(4)) & 0x7FFF_FFFC;
+            let mode = (u32::from(flip) << 31) | src_bytes;
+            let params: [u32; 5] = [NUM_TRIS, limit, src_bias as u32, mode, gx];
             // SAFETY: valid open list and live resources.
             unsafe {
                 list.list.ResourceBarrier(&[crate::host::transition(
