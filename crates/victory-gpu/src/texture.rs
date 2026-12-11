@@ -2382,7 +2382,7 @@ impl Staging {
         };
         if !alone
             && let Some((now, written)) =
-                waited(1, || crate::watch::writes(start, start + size, false))
+                waited(1, || crate::watch::texture_writes(start, start + size, false, last.asked))
         {
             if !last.levels.is_empty() {
                 *last = Last::default();
@@ -2430,7 +2430,7 @@ impl Staging {
         let mut blind = false;
         if !alone
             && let Some((now, written)) =
-                waited(1, || crate::watch::writes(start, start + size, true))
+                waited(1, || crate::watch::texture_writes(start, start + size, true, last.asked))
         {
             match self.refresh_levels(last, &written, last.asked, coming_before) {
                 Levels::Done(0) if last.asked == 0 => return 0,
