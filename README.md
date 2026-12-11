@@ -641,6 +641,9 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_PRESENT_PACE=0` | On by default. Paces each non-framegen `Present` against the prior presented frame's GPU landing (after submitting the current frame's copy list) to prevent back-to-back 2x frame-time combs while keeping the GPU fed |
 | `VICTORY_SKIP_BINK=1` | Legacy alias for intro-only skipping (`all` also falls back to intro-only). Broad skipping can crash in-game videos (#358); prefer `VICTORY_SKIP_INTRO=1`. Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
+| `VICTORY_DLC_ULTIMATE=1` | Answer the title's licence query for the Ultimate Edition Upgrade (store id `9PN4LLBR8RCH`) as owned, so the content the dump carries is shown. Set it only for a dump whose edition carries the content. Off by default |
+| `VICTORY_DLC_VICE_CITY=1` | The same for the Vice City Pack (store id `9PLVSSH8849X`). Off by default |
+| `VICTORY_OWNED_DURABLES=<ids>` | Comma- or whitespace-separated Xbox Store durable ids answered as owned, for add-ons beyond the two switches above; `none`/`off`/`0` grants nothing. Empty by default |
 | `VICTORY_WARM=0\|all` | `0`: open the game without preparing pipelines first (made at first use). Unset: warms the early-use startup subset (`config/early-pipelines.seed.txt` + learned `early-pipelines.txt`) before play, leaving the tail for idle background warming. `all`: warm the entire catalog synchronously |
 | `VICTORY_WARM_ALL=1` | With `./run.sh warm`: warm the entire pipeline catalog instead of the default early-use subset (`--used`) |
 | `VICTORY_WARM_REST=0` | Disable the idle (`Nice=19`, `CPUSchedulingPolicy=idle`) background `um-warm-rest.service` tail-warming job launched after a clean non-benchmark play exit |

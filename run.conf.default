@@ -595,6 +595,17 @@ VICTORY_SKIP_BINK=
 # label: Skip intro movie
 VICTORY_SKIP_INTRO=
 
+# Ultimate Edition Upgrade: the title asks the store for this add-on's
+# licence and keeps its content in the dump; 1 answers that it is owned,
+# so the content is shown. Set it only for a dump whose edition carries
+# the content.
+# label: Ultimate Edition Upgrade
+VICTORY_DLC_ULTIMATE=
+
+# Vice City Pack, the same way: 1 answers that the add-on is owned.
+# label: Vice City Pack
+VICTORY_DLC_VICE_CITY=
+
 # How much the game logs (stderr and the run log). info: as now; warn: warnings
 # and errors only; error: errors only; off: nothing. Quieter means less work
 # formatting and writing text.

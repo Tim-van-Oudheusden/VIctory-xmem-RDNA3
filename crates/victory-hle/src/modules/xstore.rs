@@ -1,11 +1,14 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! local and active (a full, owned game); durable add-ons default to
+//! unowned unless the configuration grants them (`VICTORY_DLC_ULTIMATE`,
+//! `VICTORY_DLC_VICE_CITY`, `VICTORY_OWNED_DURABLES`); what needs the
+//! store service (catalog, consumables, purchase and update pages,
+//! collection ids, update checks) fails with the documented store network
+//! error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::{LazyLock, Mutex};
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL, E_INVALIDARG};
 use super::xgameruntime::{
@@ -141,18 +144,139 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+
+/// The store ids of the two add-ons the settings menu names: the title
+/// keeps their content in the dump and shows it only behind these licence
+/// queries.
+pub(crate) const ULTIMATE_EDITION_ID: &str = "9PN4LLBR8RCH";
+pub(crate) const VICE_CITY_PACK_ID: &str = "9PLVSSH8849X";
+
+/// Pushes `id`, uppercased, unless the list already holds it (case ignored).
+fn push_unique(ids: &mut Vec<String>, id: &str) {
+    if !ids.iter().any(|owned| owned.eq_ignore_ascii_case(id)) {
+        ids.push(id.to_ascii_uppercase());
+    }
+}
+
+/// Parses `VICTORY_OWNED_DURABLES`: a comma- or whitespace-separated list
+/// of Xbox Store durable ids. Empty values and `none`/`off`/`false`/`0`
+/// grant nothing; tokens that cannot be a store id are logged and skipped.
+fn parse_owned_durables(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        return Vec::new();
+    }
+    let mut ids = Vec::new();
+    for token in trimmed.split(|c: char| c == ',' || c.is_ascii_whitespace()) {
+        if token.is_empty() {
+            continue;
+        }
+        if !token.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            tracing::warn!(token, "store: ignoring invalid owned durable id");
+            continue;
+        }
+        push_unique(&mut ids, token);
+    }
+    ids
+}
+
+/// The durable ids the configuration grants: the two menu switches, then
+/// `VICTORY_OWNED_DURABLES`. Everything else stays unowned, as before.
+fn configured_durables(
+    ultimate: Option<&str>,
+    vice_city: Option<&str>,
+    owned: Option<&str>,
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    if ultimate.is_some_and(|v| v.trim() == "1") {
+        push_unique(&mut ids, ULTIMATE_EDITION_ID);
+    }
+    if vice_city.is_some_and(|v| v.trim() == "1") {
+        push_unique(&mut ids, VICE_CITY_PACK_ID);
+    }
+    for id in parse_owned_durables(owned.unwrap_or_default()) {
+        push_unique(&mut ids, &id);
+    }
+    ids
+}
+
+/// The durable store ids answered as owned, read once at the first query.
+static OWNED: LazyLock<Vec<String>> = LazyLock::new(|| {
+    let ids = configured_durables(
+        std::env::var("VICTORY_DLC_ULTIMATE").ok().as_deref(),
+        std::env::var("VICTORY_DLC_VICE_CITY").ok().as_deref(),
+        std::env::var("VICTORY_OWNED_DURABLES").ok().as_deref(),
+    );
+    if !ids.is_empty() {
+        tracing::info!(?ids, "store: configured owned durables");
+    }
+    ids
+});
+
+fn owned_durables() -> &'static [String] {
+    &OWNED
+}
+
+fn is_durable_owned(store_id: Option<&str>, owned_ids: &[String]) -> bool {
+    store_id.is_some_and(|id| owned_ids.iter().any(|owned| id.eq_ignore_ascii_case(owned)))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_OWNED_DURABLES: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Logs the first observation of each (store id, owned) pair at info
+/// level, bounded, so a session's log shows what the title asked for;
+/// repeats log at debug level.
+fn log_durable_query(store_id: Option<&str>, owned: bool) {
+    const MAX_LOGGED: usize = 64;
+    static SEEN: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
+
+    let display_id = store_id.unwrap_or("<null>");
+    let first = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() < MAX_LOGGED
+            && !seen
+                .iter()
+                .any(|(id, was_owned)| *was_owned == owned && id == display_id)
+        {
+            seen.push((display_id.to_owned(), owned));
+            true
+        } else {
+            false
+        }
+    };
+    if first {
+        tracing::info!(store_id = display_id, owned, "store: durable license query");
+    } else {
+        tracing::debug!(store_id = display_id, owned, "store: durable license query");
+    }
+}
+
+/// Durables are unowned unless the configuration grants their store id.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id);
+    #[cfg(test)]
+    let owned = TEST_OWNED_DURABLES.with(|cell| match cell.borrow().as_deref() {
+        Some(ids) => is_durable_owned(id.as_deref(), ids),
+        None => is_durable_owned(id.as_deref(), owned_durables()),
+    });
+    #[cfg(not(test))]
+    let owned = is_durable_owned(id.as_deref(), owned_durables());
+    log_durable_query(id.as_deref(), owned);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -430,6 +554,8 @@ static VTABLE: Methods<92> = Methods([
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::CStr;
+
     use super::*;
     use crate::modules::xgameruntime::method;
 
@@ -630,5 +756,114 @@ mod tests {
             query(&OBJECT, c"9NOTINSTALLED".as_ptr(), 33, id.as_mut_ptr()),
             E_INVALIDARG
         );
+    }
+
+    /// Pins the durable allowlist for the duration of a test, so tests do
+    /// not read the process environment.
+    struct TestDurablesGuard;
+
+    impl TestDurablesGuard {
+        fn set(ids: Vec<String>) -> Self {
+            TEST_OWNED_DURABLES.with(|cell| *cell.borrow_mut() = Some(ids));
+            Self
+        }
+    }
+
+    impl Drop for TestDurablesGuard {
+        fn drop(&mut self) {
+            TEST_OWNED_DURABLES.with(|cell| *cell.borrow_mut() = None);
+        }
+    }
+
+    /// The durable licence query through the vtable, as the title calls it.
+    fn durable_is_valid(ctx: Handle, id: *const c_char) -> bool {
+        let this: This = &OBJECT;
+        type Durable = extern "system" fn(This, Handle, *const c_char, *mut AsyncBlock) -> HRESULT;
+        type License = extern "system" fn(This, *mut AsyncBlock, *mut Handle) -> HRESULT;
+        type Valid = extern "system" fn(This, Handle) -> bool;
+        let mut b = block();
+        assert_eq!(
+            method::<Durable>(&OBJECT, 0x238)(this, ctx, id, &mut b),
+            S_OK
+        );
+        assert_eq!(xasync::XAsyncGetStatus(&mut b, true), S_OK);
+        let mut license = std::ptr::null();
+        assert_eq!(
+            method::<License>(&OBJECT, 0x240)(this, &mut b, &mut license),
+            S_OK
+        );
+        method::<Valid>(&OBJECT, 0xb0)(this, license)
+    }
+
+    #[test]
+    fn parse_owned_durables_handles_disabled_and_lists() {
+        assert!(parse_owned_durables("").is_empty());
+        assert!(parse_owned_durables("   ").is_empty());
+        assert!(parse_owned_durables("none").is_empty());
+        assert!(parse_owned_durables("NONE").is_empty());
+        assert!(parse_owned_durables("Off").is_empty());
+        assert!(parse_owned_durables("false").is_empty());
+        assert!(parse_owned_durables("0").is_empty());
+
+        assert_eq!(
+            parse_owned_durables("9PN4LLBR8RCH, 9PLVSSH8849X"),
+            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
+        );
+        assert_eq!(
+            parse_owned_durables("  9pn4llbr8rch   9PLVSSH8849X, 9PN4LLBR8RCH , "),
+            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
+        );
+        // Tokens that cannot be a store id are skipped.
+        assert_eq!(
+            parse_owned_durables("9PN4LLBR8RCH, bad;id, 9PLVSSH8849X"),
+            vec!["9PN4LLBR8RCH", "9PLVSSH8849X"]
+        );
+    }
+
+    #[test]
+    fn configured_durables_follow_the_switches_and_the_list() {
+        assert!(configured_durables(None, None, None).is_empty());
+        assert!(configured_durables(Some("0"), Some(""), Some("none")).is_empty());
+        assert_eq!(
+            configured_durables(Some("1"), None, None),
+            vec![ULTIMATE_EDITION_ID]
+        );
+        assert_eq!(
+            configured_durables(None, Some(" 1 "), None),
+            vec![VICE_CITY_PACK_ID]
+        );
+        assert_eq!(
+            configured_durables(Some("1"), Some("1"), Some("9OTHER00000, 9pn4llbr8rch")),
+            vec![ULTIMATE_EDITION_ID, VICE_CITY_PACK_ID, "9OTHER00000"]
+        );
+    }
+
+    #[test]
+    fn durables_are_unowned_without_configuration() {
+        let _guard = TestDurablesGuard::set(Vec::new());
+        let ctx = handle(&CONTEXT);
+        assert!(!durable_is_valid(ctx, c"9PN4LLBR8RCH".as_ptr()));
+        assert!(!durable_is_valid(ctx, c"9PLVSSH8849X".as_ptr()));
+        assert!(!durable_is_valid(ctx, c"9XYZ".as_ptr()));
+    }
+
+    #[test]
+    fn configured_durables_answer_the_licence_query() {
+        let _guard = TestDurablesGuard::set(configured_durables(
+            Some("1"),
+            Some("1"),
+            Some("9OTHER00000"),
+        ));
+        let ctx = handle(&CONTEXT);
+        assert!(durable_is_valid(ctx, c"9PN4LLBR8RCH".as_ptr()));
+        assert!(durable_is_valid(ctx, c"9pn4llbr8rch".as_ptr()));
+        assert!(durable_is_valid(ctx, c"9PLVSSH8849X".as_ptr()));
+        assert!(durable_is_valid(ctx, c"9OTHER00000".as_ptr()));
+        assert!(!durable_is_valid(ctx, c"9XYZ".as_ptr()));
+        // Null, empty and padded ids grant nothing.
+        assert!(!durable_is_valid(ctx, std::ptr::null()));
+        assert!(!durable_is_valid(ctx, c"".as_ptr()));
+        let padded = CStr::from_bytes_with_nul(b" 9PN4LLBR8RCH \0").unwrap();
+        assert!(!durable_is_valid(ctx, padded.as_ptr()));
     }
 }
