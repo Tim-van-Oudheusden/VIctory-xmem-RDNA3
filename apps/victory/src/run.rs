@@ -480,47 +480,93 @@ pub fn run(
     #[cfg(windows)]
     if execute {
         let size = image.info().size_of_image as usize;
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        let active_output = match fsr {
-            None => {
-                unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
-                victory_loader::resolution::asked_output()
+        let requested_output = match fsr {
+            None => victory_loader::resolution::asked_output(),
+            Some(_) => fsr_output,
+        };
+        let uw_applied = if victory_loader::ultrawide::enabled()
+            && let Some((rx, ry)) = requested_output
+        {
+            let native_render = fsr.is_none()
+                && victory_loader::resolution::asked_render_scale()
+                    .is_some_and(|scale| scale >= 0.99);
+            // SAFETY: the image stays mapped and nothing of it has run yet;
+            // mutually exclusive with `resolution::apply_asked`/`apply_output`
+            // and `pool_sizes::apply` below.
+            let ok = unsafe {
+                victory_loader::ultrawide::apply_boot_patches(
+                    image.base(),
+                    rx,
+                    ry,
+                    None,
+                    victory_loader::ultrawide::asked_hud_scale(),
+                    native_render,
+                    fsr.is_some(),
+                )
+            };
+            if ok {
+                println!(
+                    "ultrawide      {rx}x{ry} (aspect {:.4}, hud_scale {:.2})",
+                    f64::from(rx) / f64::from(ry),
+                    victory_loader::ultrawide::asked_hud_scale()
+                );
+            } else {
+                victory_core::menu::needs_attention(
+                    "VICTORY_ULTRAWIDE",
+                    "native ultrawide patches did not match this title build; falling back to standard resolution path",
+                );
             }
-            Some(_) => {
-                unsafe {
-                    victory_loader::resolution::apply_output(image.base(), size, fsr_output)
-                };
-                fsr_output
+            ok
+        } else {
+            false
+        };
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let active_output = if uw_applied {
+            requested_output
+        } else {
+            match fsr {
+                None => {
+                    unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+                    victory_loader::resolution::asked_output()
+                }
+                Some(_) => {
+                    unsafe {
+                        victory_loader::resolution::apply_output(image.base(), size, fsr_output)
+                    };
+                    fsr_output
+                }
             }
         };
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
             victory_loader::resolution::apply_even_render_size(image.base(), size, active_output);
         }
-        let render = configured_render_size(
-            console,
-            fsr.map(|preset| preset.render_scale()),
-            active_output,
-            victory_loader::resolution::asked_upscaler(),
-            victory_loader::resolution::asked_render_scale(),
-            victory_loader::resolution::asked_ffx_scale(),
-        );
-        // SAFETY: the image stays mapped and nothing of it has run yet.
-        let pools_ok =
-            unsafe { victory_loader::pool_sizes::apply(image.base(), size, Some(render)) };
-        let pixels = u64::from(render.0) * u64::from(render.1);
-        if pixels > victory_loader::pool_sizes::OWN_PIXELS {
-            if pools_ok {
-                tracing::info!(
-                    render_w = render.0,
-                    render_h = render.1,
-                    "expanded Pool 2 and transient page budgets for >1440p internal render (recommended: 16 GiB+ VRAM)"
-                );
-            } else {
-                victory_core::menu::needs_attention(
-                    "VICTORY_RENDER_SCALE",
-                    "Pool 2 / transient page expansion did not match this title build; internal sizes above 2560x1440 may run out of GPU pool memory",
-                );
+        if !uw_applied {
+            let render = configured_render_size(
+                console,
+                fsr.map(|preset| preset.render_scale()),
+                active_output,
+                victory_loader::resolution::asked_upscaler(),
+                victory_loader::resolution::asked_render_scale(),
+                victory_loader::resolution::asked_ffx_scale(),
+            );
+            // SAFETY: the image stays mapped and nothing of it has run yet.
+            let pools_ok =
+                unsafe { victory_loader::pool_sizes::apply(image.base(), size, Some(render)) };
+            let pixels = u64::from(render.0) * u64::from(render.1);
+            if pixels > victory_loader::pool_sizes::OWN_PIXELS {
+                if pools_ok {
+                    tracing::info!(
+                        render_w = render.0,
+                        render_h = render.1,
+                        "expanded Pool 2 and transient page budgets for >1440p internal render (recommended: 16 GiB+ VRAM)"
+                    );
+                } else {
+                    victory_core::menu::needs_attention(
+                        "VICTORY_RENDER_SCALE",
+                        "Pool 2 / transient page expansion did not match this title build; internal sizes above 2560x1440 may run out of GPU pool memory",
+                    );
+                }
             }
         }
     }

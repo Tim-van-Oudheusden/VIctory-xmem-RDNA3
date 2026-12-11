@@ -65,6 +65,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod ultrawide;
+#[cfg(windows)]
 mod ps5_rumble;
 #[cfg(windows)]
 mod vehicle_notch;
