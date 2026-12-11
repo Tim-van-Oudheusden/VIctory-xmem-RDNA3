@@ -786,13 +786,13 @@ impl Drop for Shadow {
         }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
-        if let Some(card) = self.card.as_ref().filter(|card| card.on_card) {
+        if let Some(card) = self.card.take().filter(|card| card.on_card) {
             CARD_SIDE_BYTES[usize::from(self.window)].fetch_sub(card.size, Ordering::Relaxed);
             CARD_RESERVED.fetch_sub(card.size, Ordering::Relaxed);
             // The final Arc has gone, including refreshes and card plans.
             // A separately retained COM resource must not be reused.
             if !self.window {
-                staging_pool::give(&card.staging, self.data, card.size);
+                staging_pool::give(card.staging, self.data, card.size);
             }
         }
     }

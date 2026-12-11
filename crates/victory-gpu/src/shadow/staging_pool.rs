@@ -66,18 +66,18 @@ pub(super) fn take(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     Some((spare.buffer, data))
 }
 
-pub(super) fn give(buffer: &ID3D12Resource, data: *mut u8, size: u64) {
+pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, size: u64) {
     if data.is_null() || !eligible(size) {
         return;
     }
     let Ok(mut pool) = POOL.try_lock() else {
         return;
     };
-    if pool.bytes + size > CAP || crate::host::references(buffer) != 1 {
+    if pool.bytes + size > CAP || crate::host::references(&buffer) != 1 {
         return;
     }
     pool.bins.entry(size).or_default().push(Spare {
-        buffer: buffer.clone(),
+        buffer,
         data: data as usize,
         size,
         since: Instant::now(),
