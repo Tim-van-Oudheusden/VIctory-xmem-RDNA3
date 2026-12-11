@@ -760,6 +760,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `RADV_QUEUE_BO_LOG=<file>` | Appends queue-owned preamble/scratch/ring BO lifecycle and last-fence busy/completion records to `<file>` for GPUVM fault forensics. Off by default |
 | `RADV_SHADER_VA_LOG=<file>` | Appends compiled RADV shader binary VA ranges (`[va_start, va_end)`) and stage/hash metadata to `<file>` for GPUVM instruction-page fault forensics. Off by default |
 | `VICTORY_RADV_BRIDGES=<mask>` | On by default (`15` on patched RADV; `0` disables): bitmask of direct DXIL → `dxil-spirv` → RADV hardware shader bridges (`1` = `RADV.alu` `fma_f32_to_f16_amd`, `2` = `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, `4` = `RADV.cube_raw` pre-projected cube coords + native `image_sample_d`, `8` = `RADV.alu` `pack_2xf16`/`f32_to_f16_lo` feeding RADV's native hardware `d16` pass). Included in the shader cache key |
+| `VICTORY_NO_FWPOOL_GUARD=1` | Disable the load-time re-entrant `CRITICAL_SECTION` guard on `title+0x5247960` (8-worker `fwPool` archetype race fix; active by default on build 1.0.2.1). Set to `1` only for A/B comparison or troubleshooting |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
 write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.

@@ -182,6 +182,9 @@ pub struct Hooks {
     /// leaf function choosing every streamed texture's mip band (0..=3).
     pub stream_band: Option<Function>,
     pub rt_tuning: Option<RtTuning>,
+    /// Re-entrant `CRITICAL_SECTION` detour on `title+0x5247960` serializing
+    /// the 8-worker `fwPool` archetype load phase (Win64 ABI `fn(u32)`).
+    pub fw_pool_guard: Option<Function>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -352,6 +355,17 @@ const HOOKS: &[Hooks] = &[Hooks {
             teardown_view_owner: 0x0876_E6A0,
         },
     }),
+    // push r15; push r14; push r13; push r12; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x48
+    // Verified in game_scarlett_master.exe (.pdata [0x5247960..0x5248167), prolog_size=16,
+    // 0 RIP-relative operands, 0 branch targets inside +1..+15, Win64 ABI fn(u32)).
+    fw_pool_guard: Some(Function {
+        rva: 0x524_7960,
+        entry: &[
+            0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+            0xEC, 0x48,
+        ],
+        rip_relative: &[],
+    }),
 }];
 
 /// Returns the verified hook table for an executable with this BLAKE3 hex hash.
@@ -376,6 +390,23 @@ mod tests {
         assert!(h.viewports.is_some());
         assert!(h.stream_band.is_some());
         assert!(h.rt_tuning.is_some());
+        assert!(h.fw_pool_guard.is_some());
         assert!(hooks("0000000000000000").is_none());
+    }
+
+    #[test]
+    fn fw_pool_guard_retail_prologue_is_verified_16_bytes() {
+        let f = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.fw_pool_guard)
+            .expect("fw_pool_guard entry");
+        assert_eq!(f.rva, 0x524_7960);
+        assert_eq!(
+            f.entry,
+            &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                0xEC, 0x48
+            ]
+        );
+        assert!(f.rip_relative.is_empty());
     }
 }
