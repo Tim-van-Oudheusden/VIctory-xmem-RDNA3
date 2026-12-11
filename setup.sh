@@ -13,7 +13,7 @@ MESA=(https://gitlab.freedesktop.org/mesa/mesa.git mesa-26.3.1)
 # the hash of the Mesa version and the patch's parts that reach a compiled
 # shader. step_mesa stops when the hash no longer matches: give a new id (any
 # 40 hex digits) with the hash it prints, and the pipelines are made again.
-RADV_BUILD_ID=(a19ed42147af4601279033db96860372bbd23e81 fcfd0d2d512d5819)
+RADV_BUILD_ID=(f48b5c0d2a13e9765f0b42d8c9e5137a02f6b9d4 01b6833579ba5891)
 VKD3D=(https://github.com/HansKristian-Work/vkd3d-proton 71cae091b06571e51446cf2a937f0b04c237c04d)
 WINE=(https://gitlab.winehq.org/wine/wine.git)
 XWIN=(https://github.com/Jake-Shadle/xwin/releases/download/0.10.0/xwin-0.10.0-x86_64-unknown-linux-musl.tar.gz d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88)
@@ -275,9 +275,10 @@ step_mesa() {
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
-      -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+      -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dvalgrind=disabled
   fi
-  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  # Release builds do not need optional Valgrind instrumentation; reset stale build caches too.
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}" -Dvalgrind=disabled
   echo "building mesa"
   logged mesa meson install -C "$b"
   if [ -f "$deps/mesa/.git/um-stamp" ]; then

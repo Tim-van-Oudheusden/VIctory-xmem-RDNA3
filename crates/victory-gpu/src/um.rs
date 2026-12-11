@@ -877,7 +877,6 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
-#[cfg(test)]
 pub(crate) fn active() -> bool {
     get().is_some()
 }
@@ -1312,6 +1311,11 @@ impl Um {
     }
 }
 
+/// Whether our patched RADV driver (unified-memory extension) is active.
+pub(crate) fn available() -> bool {
+    get().is_some()
+}
+
 /// Whether the driver says its card runs the console's ray-tracing node test
 /// and its shader compiler makes the instruction of the translator's
 /// operation for it (`victory_shader::emit::OP_BVH64_INTERSECT_RAY`). A
@@ -1707,17 +1711,27 @@ fn map(id: u32, offset: u64, len: usize, at: usize, protection: u32) -> bool {
 fn forget(state: &mut State, at: usize, len: usize) -> Vec<(usize, Pool)> {
     let mut closed = Vec::new();
     let end = at + len;
-    let first = state
-        .views
-        .range(..=at)
-        .next_back()
-        .filter(|(base, view)| *base + view.0 > at)
-        .map(|(base, _)| *base);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(state.views.range(at + 1..end).map(|(base, _)| *base))
-        .collect();
-    for base in hit {
+    let (single, hit) = {
+        let first = state
+            .views
+            .range(..=at)
+            .next_back()
+            .filter(|(base, view)| *base + view.0 > at)
+            .map(|(base, _)| *base);
+        let mut rest = state.views.range(at + 1..end).map(|(base, _)| *base);
+        let second = rest.next();
+        let third = rest.next();
+        match (first, second, third) {
+            (None, None, _) => return closed,
+            (Some(b), None, _) => (Some(b), Vec::new()),
+            (None, Some(b), None) => (Some(b), Vec::new()),
+            (f, s, t) => {
+                let v: Vec<usize> = f.into_iter().chain(s).chain(t).chain(rest).collect();
+                (None, v)
+            }
+        }
+    };
+    for base in single.into_iter().chain(hit) {
         let Some((bytes, id, offset)) = state.views.remove(&base) else {
             continue;
         };

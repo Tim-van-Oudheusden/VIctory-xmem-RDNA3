@@ -2782,6 +2782,33 @@ pub(crate) fn probe_view_limit() {
     });
 }
 
+/// Slot counts `(view_slots, sampler_slots)` backed by every shader-visible
+/// [`HostHeap`] on this device. Matches [`HostHeap::new`] so translated title
+/// root signatures can report exact descriptor-heap bounds for statically
+/// bounded SMEM descriptor speculation without ever affecting third-party
+/// shaders on smaller heaps.
+pub(crate) fn preclamped_heap_slots() -> (u32, u32) {
+    probe_view_limit();
+    let null = victory_shader::emit::view_heap_limit();
+    let raw = victory_shader::emit::record_twins();
+    let view_slots = if null == 0 {
+        0
+    } else {
+        let vsharp = raw != 0 && victory_shader::emit::records_vsharp();
+        let tsharp = vsharp && victory_shader::emit::records_tsharp();
+        if tsharp {
+            victory_shader::emit::TSHARP_TOTAL_SLOTS
+        } else if vsharp {
+            victory_shader::emit::VSHARP_TOTAL_SLOTS
+        } else if raw == 0 {
+            null + 1
+        } else {
+            2 * raw
+        }
+    };
+    (view_slots, 2048)
+}
+
 /// Slots past the title's in a view heap, for tables a draw needs made
 /// afresh (constant buffers copied per draw). A list holds the slots it
 /// took until it is reset (its submissions have run) or released.

@@ -619,9 +619,9 @@ class DashboardPage(Gtk.Box):
         if r.can_play:
             self._play_btn.set_sensitive(True)
             self._stale_btn.set_visible(False)
-            if r.hdr_enabled:
+            if r.hdr_missing_surface:
                 self._hero_subtitle.set_label(
-                    "Warning: HDR is enabled, which is currently broken and prevents the game from booting — disable HDR below."
+                    "HDR10 is enabled without Native Wayland or Gamescope HDR — enable Native Wayland below for HDR output."
                 )
             elif r.hwrt_enabled and (r.shaders_stale or r.warm_stale):
                 self._hero_subtitle.set_label(

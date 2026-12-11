@@ -60,17 +60,28 @@ pub(crate) const MODES: [(u32, u32); 5] = [
     (3840, 2160),
 ];
 
-/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`]. `None` if unset or not one
-/// (said why).
+/// `VICTORY_OUTPUT=<w>x<h>`: one of [`MODES`], or any custom even `<w>x<h>`
+/// when `VICTORY_ULTRAWIDE=1`. `None` if `native` or invalid (said why).
 pub fn asked_output() -> Option<(u32, u32)> {
     let spec = std::env::var("VICTORY_OUTPUT").unwrap_or_else(|_| "2560x1440".into());
     if spec.trim() == "native" {
         return None;
     }
-    let size = parse_output(&spec);
+    let size = parse_output(&spec).or_else(|| {
+        #[cfg(windows)]
+        {
+            crate::ultrawide::enabled()
+                .then(|| crate::ultrawide::parse_custom_output(&spec))
+                .flatten()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    });
     if size.is_none() {
         eprintln!(
-            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160"
+            "VIctory: VICTORY_OUTPUT={spec}: expected one of the title's modes: 1920x1080, 2560x1440, 1280x720, 1664x936, 3840x2160 (or custom <w>x<h> with VICTORY_ULTRAWIDE=1)"
         );
     }
     size

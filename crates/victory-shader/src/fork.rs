@@ -101,4 +101,14 @@
 //! and implied `i1` `and`/`or` guard checks inside predicated EXEC spans via
 //! monotone backward fixpoint analysis (preserving cross-lane, derivative,
 //! sampling, memory, and loop-carried phi boundaries exactly).
-pub const FORK_TRANSLATOR_REVISION: u32 = 17;
+//! 18: RADV hardware bridges (`RADV.alu` `fma_f32_to_f16_amd`,
+//! `pack_2xf16`/`f32_to_f16_lo` for native hardware `d16`,
+//! `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, and `RADV.cube_raw`
+//! for pre-projected cube coords + native `image_sample_d`), `v_dot2_f32_f16`
+//! / `v_dot2c_f32_f16` lowering, and `0x120` `PA_SC_CONSERVATIVE_RASTERIZATION_CNTL`
+//! / `PA_SC_MODE_CNTL_1.PS_ITER_SAMPLE` metadata parity.
+//! 19: Extra `RADV.alu` hardware bridges (`v_cvt_pkrtz_f16_f32`, `v_mul/mad_{u,i}32_{u,i}24`,
+//! `v_perm_b32`, `v_alignbit_b32`, `v_alignbyte_b32`), entry-hoisted `root_view`,
+//! 3-VALU RDNA `NanGuard::Color16` on `d16` `image_store`, `DOM_LOADS` enabled
+//! by default in `bitcode/opt`, and static upper-bound SGPR loop proof in `counted`.
+pub const FORK_TRANSLATOR_REVISION: u32 = 19;

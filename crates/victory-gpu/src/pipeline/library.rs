@@ -408,7 +408,10 @@ pub(crate) fn trim() {
     };
     if std::thread::Builder::new()
         .name("victory-library-trim".into())
-        .spawn(work)
+        .spawn(move || {
+            crate::cores::pin_background_worker("victory-library-trim");
+            work();
+        })
         .is_err()
     {
         TRIMMED.store(false, Ordering::Relaxed);
@@ -705,6 +708,7 @@ fn writer() -> Option<&'static SyncSender<Write>> {
             std::thread::Builder::new()
                 .name("victory-pipeline-cache".into())
                 .spawn(move || {
+                    crate::cores::pin_background_worker("victory-pipeline-cache");
                     let mut deadline = Instant::now() + Duration::from_secs(5);
                     loop {
                         let now = Instant::now();

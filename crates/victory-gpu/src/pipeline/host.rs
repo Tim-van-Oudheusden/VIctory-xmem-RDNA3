@@ -185,6 +185,11 @@ impl GraphicsState {
         }
         g.rasterizer.DepthClipEnable = (r.clip_cntl >> 26 & 1 == 0).into();
         g.rasterizer.MultisampleEnable = (bound.samples > 1).into();
+        g.rasterizer.ConservativeRaster = if r.overestimates() {
+            D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+        } else {
+            D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
+        };
         let dc = r.depth_control;
         if dc >> 3 & 1 == 1 {
             return Err("a depth bounds test");
@@ -559,6 +564,12 @@ pub(crate) struct HostPipeline {
     pub(crate) samples: u32,
     /// Pipeline sample mask (`u32::MAX` for compute).
     pub(crate) sample_mask: u32,
+    /// Mandatory `1x1 + [PASSTHROUGH, PASSTHROUGH]` VRS PSO-level blacklist.
+    pub(crate) vrs_pso_unsafe: bool,
+    /// Eligible blended draw (`BlendEnable && !DepthWrite && DepthEnable && !screen_pass()`).
+    pub(crate) vrs_blended: bool,
+    /// Eligible opaque draw (`!BlendEnable && DepthWrite && !screen_pass()`).
+    pub(crate) vrs_opaque: bool,
     /// Its shaders, for reports of slow submissions.
     pub(crate) name: String,
     /// Its depth, stencil, cull and blend state in short, for the frame
@@ -602,6 +613,38 @@ impl HostPipeline {
             }
         }
         (run, dirty)
+    }
+
+    fn vrs_flags(g: &GraphicsState, bound: &[Stage], quad_or_mask: bool) -> (bool, bool, bool) {
+        let n = g.targets.NumRenderTargets.min(8) as usize;
+        let has_integer_rtv = (0..n).any(|i| integer_format(g.targets.RTFormats[i]));
+        let ps_unsafe = bound
+            .iter()
+            .find(|s| s.shader.stage == "pixel")
+            .map_or(true, |s| {
+                let t = s.translated();
+                t.ps_vrs_unsafe || t.writes_uav || t.stores
+            });
+        let pso_unsafe = quad_or_mask
+            || n == 0
+            || g.screen_pass()
+            || has_integer_rtv
+            || g.samples.Count > 1
+            || ps_unsafe;
+        if pso_unsafe {
+            return (true, false, false);
+        }
+        let depth_enable = g.depth.DepthEnable.as_bool();
+        let depth_write = depth_enable && g.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+        let blend0 = g.blend.RenderTarget[0].BlendEnable.as_bool();
+        let any_blend = if g.blend.IndependentBlendEnable.as_bool() {
+            (0..n).any(|i| g.blend.RenderTarget[i].BlendEnable.as_bool())
+        } else {
+            blend0
+        };
+        let blended = blend0 && depth_enable && !depth_write;
+        let opaque = !any_blend && depth_write;
+        (false, blended, opaque)
     }
 
     /// A host pipeline for vertex and pixel shaders with the graphics
@@ -856,14 +899,15 @@ impl HostPipeline {
             };
         let preclamped = preclamped_heap_enabled();
         if preclamped {
-            let one: u32 = 1;
+            let (res_slots, smp_slots) = crate::descriptor::host::preclamped_heap_slots();
+            let payload: [u32; 3] = [1, res_slots, smp_slots];
             // SAFETY: standard COM ID3D12Object::SetPrivateData on a live root
             // signature; ignored by drivers that do not recognize this GUID.
             let _ = unsafe {
                 root.SetPrivateData(
                     &GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP,
-                    std::mem::size_of::<u32>() as u32,
-                    Some((&raw const one).cast()),
+                    std::mem::size_of::<[u32; 3]>() as u32,
+                    Some(payload.as_ptr().cast()),
                 )
             };
         }
@@ -929,6 +973,9 @@ impl HostPipeline {
                 rects: false,
                 samples: 1,
                 sample_mask: u32::MAX,
+                vrs_pso_unsafe: true,
+                vrs_blended: false,
+                vrs_opaque: false,
                 state: String::new(),
             });
         }
@@ -998,6 +1045,8 @@ impl HostPipeline {
             #[cfg(feature = "diagnostics")]
             crate::host::tiles::named(windows::core::Interface::as_raw(&pso) as usize, false, &format!("{shaders:?}"));
             let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
+            let (vrs_pso_unsafe, vrs_blended, vrs_opaque) =
+                Self::vrs_flags(g, &bound, quad || static_mask.is_some());
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1012,6 +1061,9 @@ impl HostPipeline {
                 rects: false,
                 samples: g.samples.Count.max(1),
                 sample_mask: static_mask.unwrap_or(g.sample_mask),
+                vrs_pso_unsafe,
+                vrs_blended,
+                vrs_opaque,
                 state: String::new(),
             });
         }
@@ -1144,6 +1196,8 @@ impl HostPipeline {
             "host graphics state"
         );
         let (run_stages, uav_stages) = Self::stage_masks(&bound, false);
+        let (vrs_pso_unsafe, vrs_blended, vrs_opaque) =
+            Self::vrs_flags(g, &bound, quad || static_mask.is_some());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1158,6 +1212,9 @@ impl HostPipeline {
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: static_mask.unwrap_or(g.sample_mask),
+            vrs_pso_unsafe,
+            vrs_blended,
+            vrs_opaque,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -2065,7 +2122,7 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
             },
             ray_queries: Default::default(),
             threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]),
-            stores: false, writes_uav: false, stores_by_address: false,
+            stores: false, writes_uav: false, stores_by_address: false, ps_vrs_unsafe: true,
         };
         let stage = |name, normal, quad| Arc::new(Shader {
             stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
@@ -2240,7 +2297,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             },
             ray_queries: Default::default(),
             threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]),
-            stores: false, writes_uav: false, stores_by_address: false,
+            stores: false, writes_uav: false, stores_by_address: false, ps_vrs_unsafe: true,
         };
         let stage = |name, normal, quad| Arc::new(Shader {
             stage: name, hash: format!("b9-nonuniform-{name}"), material_fields: None,

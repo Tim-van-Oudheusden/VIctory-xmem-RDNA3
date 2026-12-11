@@ -53,9 +53,26 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(ui_plane.short_label_for("3840x2160"), "On (3840×2160)")
 
         hdr = next(item for item in display if item.key == "VICTORY_HDR")
-        self.assertIn("broken", hdr.warning.lower())
-        self.assertIn("broken", hdr.summary.lower())
-        self.assertEqual(hdr.short_label_for("1"), "On (Broken)")
+        self.assertEqual(hdr.warning, "")
+        self.assertIn("hdr10", hdr.summary.lower())
+        self.assertEqual(hdr.short_label_for("1"), "On")
+
+        wayland = next(item for item in display if item.key == "VICTORY_WAYLAND")
+        self.assertEqual(wayland.group, "Upscaling & Display")
+        self.assertEqual(wayland.choices, ("0", "1"))
+        self.assertEqual(wayland.short_label_for("1"), "On")
+
+        monitor = next(item for item in display if item.key == "VICTORY_WAYLAND_MONITOR")
+        self.assertEqual(monitor.group, "Upscaling & Display")
+        self.assertIn("DP-1", monitor.choices)
+        self.assertEqual(monitor.short_label_for("DP-1"), "DP-1")
+
+        present_mode = next(item for item in display if item.key == "VICTORY_PRESENT_MODE")
+        self.assertEqual(present_mode.group, "Upscaling & Display")
+        self.assertIn("mailbox", present_mode.choices)
+        self.assertIn("fifo", present_mode.choices)
+        self.assertEqual(present_mode.short_label_for("mailbox"), "Mailbox")
+        self.assertEqual(present_mode.short_label_for("fifo"), "FIFO")
 
         hwrt = next(item for item in display if item.key == "VICTORY_HW_RT")
         self.assertTrue(hwrt.rewarms_pipelines)

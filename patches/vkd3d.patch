@@ -1,3 +1,40 @@
+diff --git a/include/vkd3d_shader.h b/include/vkd3d_shader.h
+index 902fa96..fcc0085 100644
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -646,6 +646,9 @@ struct vkd3d_shader_compile_arguments
+ 
+     bool last_pre_rasterization;
+ 
++    uint32_t preclamped_res_heap_bytes;
++    uint32_t preclamped_smp_heap_bytes;
++
+     struct
+     {
+         bool enable;
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index b22d860..a2f839d 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -1434,6 +1434,18 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
+             dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
+                     DXIL_SPV_META_DESCRIPTOR_KIND_UBO_CONTAINING_CONSTANT, 0, 0);
+         }
++        if (compiler_args->preclamped_res_heap_bytes || compiler_args->preclamped_smp_heap_bytes)
++        {
++            const dxil_spv_option_preclamped_heap_bounds helper = {
++                { DXIL_SPV_OPTION_PRECLAMPED_HEAP_BOUNDS },
++                compiler_args->preclamped_res_heap_bytes,
++                compiler_args->preclamped_smp_heap_bytes,
++            };
++            if (dxil_spv_converter_add_option(converter, &helper.base) != DXIL_SPV_SUCCESS)
++            {
++                WARN("dxil-spirv does not support PRECLAMPED_HEAP_BOUNDS.\n");
++            }
++        }
+     }
+ 
+     /* For legacy reasons, COMPUTE_SHADER_DERIVATIVES_NV is default true in dxil-spirv,
 diff --git a/libs/vkd3d/acceleration_structure.c b/libs/vkd3d/acceleration_structure.c
 index 8894a6e..27f4aa3 100644
 --- a/libs/vkd3d/acceleration_structure.c
@@ -98,7 +135,7 @@ index 8894a6e..27f4aa3 100644
  
  static bool convert_copy_mode(
 diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
-index 2fa163c..90ba748 100644
+index 2fa163c..151b621 100644
 --- a/libs/vkd3d/command.c
 +++ b/libs/vkd3d/command.c
 @@ -44,11 +44,14 @@ static HRESULT d3d12_fence_signal_cpu_timeline_semaphore(struct d3d12_fence *fen
@@ -129,7 +166,122 @@ index 2fa163c..90ba748 100644
  static void d3d12_command_list_barrier_batch_add_global_transition(
          struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch,
-@@ -3736,27 +3745,51 @@ static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *l
+@@ -159,55 +168,69 @@ HRESULT vkd3d_queue_create(struct d3d12_device *device, uint32_t family_index, u
+ 
+     TRACE("Created queue %p for queue family index %u.\n", object, family_index);
+ 
+-    /* Having a simultaneous use command buffer seems to cause problems. */
+-    if (!vkd3d_driver_implicitly_syncs_host_readback(device->device_info.vulkan_1_2_properties.driverID))
+-    {
+-        /* Create a reusable full barrier command buffer. This is used in submissions
+-         * to guarantee serialized behavior of Vulkan queues. */
+-        pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+-        pool_create_info.pNext = NULL;
+-        pool_create_info.flags = 0;
+-        pool_create_info.queueFamilyIndex = family_index;
+-        if ((vr = VK_CALL(vkCreateCommandPool(device->vk_device, &pool_create_info, NULL, &object->barrier_pool))))
+-        {
+-            hr = hresult_from_vk_result(vr);
+-            goto fail_destroy_mutex;
+-        }
+-
+-        allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+-        allocate_info.pNext = NULL;
+-        allocate_info.commandPool = object->barrier_pool;
+-        allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+-        allocate_info.commandBufferCount = 1;
+-        if ((vr = VK_CALL(
+-                vkAllocateCommandBuffers(device->vk_device, &allocate_info, &object->barrier_command_buffer))))
+-        {
+-            hr = hresult_from_vk_result(vr);
+-            goto fail_free_command_pool;
+-        }
++    /* Having a simultaneous use command buffer seems to cause problems on some drivers,
++     * but on RADV graphics queues an in-ring GPU barrier avoids per-submit binary drm_syncobj
++     * EOP-IRQ kernel round-trips and full-flush preambles while keeping full D3D12
++     * inter-ExecuteCommandLists serialization inside the CP ring. */
++    {
++        const VkDriverId driver_id = device->device_info.vulkan_1_2_properties.driverID;
++        const bool implicit_host_sync = vkd3d_driver_implicitly_syncs_host_readback(driver_id);
++        const char *inring_env = getenv("VICTORY_VKD3D_INRING_BARRIER");
++        const bool radv_inring_barrier = driver_id == VK_DRIVER_ID_MESA_RADV &&
++                (properties->queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
++                (!inring_env || strcmp(inring_env, "0") != 0);
++
++        if (!implicit_host_sync || radv_inring_barrier)
++        {
++            /* Create a reusable full barrier command buffer. This is used in submissions
++             * to guarantee serialized behavior of Vulkan queues. */
++            pool_create_info.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
++            pool_create_info.pNext = NULL;
++            pool_create_info.flags = 0;
++            pool_create_info.queueFamilyIndex = family_index;
++            if ((vr = VK_CALL(vkCreateCommandPool(device->vk_device, &pool_create_info, NULL, &object->barrier_pool))))
++            {
++                hr = hresult_from_vk_result(vr);
++                goto fail_destroy_mutex;
++            }
+ 
+-        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+-        begin_info.pNext = NULL;
+-        /* It's not very meaningful to rebuild this command buffer over and over. */
+-        begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+-        begin_info.pInheritanceInfo = NULL;
+-        VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info));
++            allocate_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++            allocate_info.pNext = NULL;
++            allocate_info.commandPool = object->barrier_pool;
++            allocate_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++            allocate_info.commandBufferCount = 1;
++            if ((vr = VK_CALL(
++                    vkAllocateCommandBuffers(device->vk_device, &allocate_info, &object->barrier_command_buffer))))
++            {
++                hr = hresult_from_vk_result(vr);
++                goto fail_free_command_pool;
++            }
+ 
+-        /* To avoid unnecessary tracking, just emit a host barrier on every submit. */
+-        memset(&memory_barrier, 0, sizeof(memory_barrier));
+-        memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+-        memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+-        memory_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+-        memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT;
+-        memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
++            begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++            begin_info.pNext = NULL;
++            /* It's not very meaningful to rebuild this command buffer over and over. */
++            begin_info.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
++            begin_info.pInheritanceInfo = NULL;
++            VK_CALL(vkBeginCommandBuffer(object->barrier_command_buffer, &begin_info));
++
++            /* To avoid unnecessary tracking, emit a full GPU barrier (plus host barrier when needed). */
++            memset(&memory_barrier, 0, sizeof(memory_barrier));
++            memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++            memory_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++            memory_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++            memory_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
++                    (implicit_host_sync ? 0 : VK_PIPELINE_STAGE_2_HOST_BIT);
++            memory_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT |
++                    (implicit_host_sync ? 0 : VK_ACCESS_2_HOST_READ_BIT);
+ 
+-        memset(&dep_info, 0, sizeof(dep_info));
+-        dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+-        dep_info.memoryBarrierCount = 1;
+-        dep_info.pMemoryBarriers = &memory_barrier;
++            memset(&dep_info, 0, sizeof(dep_info));
++            dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++            dep_info.memoryBarrierCount = 1;
++            dep_info.pMemoryBarriers = &memory_barrier;
+ 
+-        VK_CALL(vkCmdPipelineBarrier2(object->barrier_command_buffer, &dep_info));
+-        VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer));
++            VK_CALL(vkCmdPipelineBarrier2(object->barrier_command_buffer, &dep_info));
++            VK_CALL(vkEndCommandBuffer(object->barrier_command_buffer));
++        }
+     }
+ 
+     if (FAILED(hr = vkd3d_create_timeline_semaphore(device, 0, false, &object->submission_timeline)))
+@@ -3736,27 +3759,51 @@ static void d3d12_command_list_resolve_transfer_waw(struct d3d12_command_list *l
  
          d3d12_command_list_check_end_of_command_list_cleanup(list);
  
@@ -199,7 +351,7 @@ index 2fa163c..90ba748 100644
  
          d3d12_command_list_debug_mark_label(list, "Transfer WAW (resolve)", 0.8f, 1.0f, 0.8f, 1.0f);
          VK_CALL(vkCmdPipelineBarrier2(list->cmd.vk_command_buffer, &dep_info));
-@@ -5455,19 +5488,37 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list
+@@ -5455,19 +5502,37 @@ static bool d3d12_command_list_gather_pending_queries(struct d3d12_command_list
                  sizeof(struct query_entry) * count, &query_list[i]));
      }
  
@@ -248,7 +400,7 @@ index 2fa163c..90ba748 100644
  
      /* Gather virtual query results and store
       * them in the query heap's buffer */
-@@ -6278,8 +6329,45 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6278,8 +6343,45 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
  
      if (state_mask == D3D12_RESOURCE_STATE_COMMON)
      {
@@ -296,7 +448,7 @@ index 2fa163c..90ba748 100644
      }
  
      while (state_mask)
-@@ -6315,7 +6403,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6315,7 +6417,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
              case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
                  *stages |= queue_shader_stages;
                  *access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT;
@@ -306,7 +458,7 @@ index 2fa163c..90ba748 100644
                          d3d12_device_supports_ray_tracing_tier_1_0(device))
                  {
                      /* UNORDERED_ACCESS state is also used for scratch buffers.
-@@ -6355,7 +6444,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6355,7 +6458,8 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
              case D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
                  *stages |= queue_shader_stages & ~VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
                  *access |= VK_ACCESS_2_SHADER_READ_BIT;
@@ -316,7 +468,7 @@ index 2fa163c..90ba748 100644
                          d3d12_device_supports_ray_tracing_tier_1_0(device))
                  {
                      /* Vertex / index / transform buffer inputs are NON_PIXEL_SHADER_RESOURCES in DXR.
-@@ -6379,18 +6469,21 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
+@@ -6379,18 +6483,21 @@ static void vk_access_and_stage_flags_from_d3d12_resource_state(const struct d3d
                  *stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
                  *access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
  
@@ -345,7 +497,7 @@ index 2fa163c..90ba748 100644
                  break;
  
              case D3D12_RESOURCE_STATE_COPY_DEST:
-@@ -9047,6 +9140,20 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
+@@ -9047,6 +9154,20 @@ static bool d3d12_command_list_emit_multi_dispatch_indirect_count(struct d3d12_c
      args.stride_words = stride / sizeof(uint32_t);
      args.max_commands = max_commands;
  
@@ -366,7 +518,7 @@ index 2fa163c..90ba748 100644
      VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
              pipeline_info.vk_pipeline));
      d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
-@@ -9107,6 +9214,20 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
+@@ -9107,6 +9228,20 @@ static bool d3d12_command_list_emit_predicated_command(struct d3d12_command_list
      args.src_arg_va = indirect_args;
      args.args = *direct_args;
  
@@ -387,7 +539,7 @@ index 2fa163c..90ba748 100644
      VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
              pipeline_info.vk_pipeline));
      d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
-@@ -13525,6 +13646,7 @@ static void vk_image_memory_barrier_for_transition(
+@@ -13525,6 +13660,7 @@ static void vk_image_memory_barrier_for_transition(
  static void d3d12_command_list_barrier_batch_init(struct d3d12_command_list_barrier_batch *batch)
  {
      batch->image_barrier_count = 0;
@@ -395,7 +547,7 @@ index 2fa163c..90ba748 100644
  
      memset(&batch->vk_memory_barrier, 0, sizeof(batch->vk_memory_barrier));
      batch->vk_memory_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-@@ -13540,6 +13662,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13540,6 +13676,8 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
      dep_info.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
      dep_info.imageMemoryBarrierCount = batch->image_barrier_count;
      dep_info.pImageMemoryBarriers = batch->vk_image_barriers;
@@ -404,7 +556,7 @@ index 2fa163c..90ba748 100644
  
      if (batch->vk_memory_barrier.srcStageMask || batch->vk_memory_barrier.dstStageMask)
      {
-@@ -13561,7 +13685,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13561,7 +13699,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
  #endif
      }
  
@@ -413,7 +565,7 @@ index 2fa163c..90ba748 100644
      {
          d3d12_command_list_check_end_of_command_list_cleanup(list);
  
-@@ -13573,6 +13697,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
+@@ -13573,6 +13711,7 @@ static void d3d12_command_list_barrier_batch_end(struct d3d12_command_list *list
          batch->vk_memory_barrier.dstAccessMask = 0;
  
          batch->image_barrier_count = 0;
@@ -421,7 +573,7 @@ index 2fa163c..90ba748 100644
      }
  }
  
-@@ -13694,6 +13819,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
+@@ -13694,6 +13833,54 @@ static void d3d12_command_list_barrier_batch_add_layout_transition(
      batch->vk_image_barriers[batch->image_barrier_count++] = *image_barrier;
  }
  
@@ -476,7 +628,7 @@ index 2fa163c..90ba748 100644
  static void d3d12_command_list_barrier_batch_add_global_transition(
          struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch,
-@@ -13712,27 +13885,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
+@@ -13712,27 +13899,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      /* If we're going to do transfer barriers and we have
       * pending copies in flight which need to be synchronized,
       * we should just resolve that while we're at it. */
@@ -547,7 +699,7 @@ index 2fa163c..90ba748 100644
              list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
              list->transfer_batch.write_after_read_hazard_stages = 0;
          }
-@@ -14016,6 +14223,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
+@@ -14016,6 +14237,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
              return false;
          if (barrier->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
              return false;
@@ -561,7 +713,7 @@ index 2fa163c..90ba748 100644
  
          if (barrier->Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
              (barrier->Transition.StateAfter & states) == barrier->Transition.StateAfter)
-@@ -14239,7 +14453,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14239,7 +14467,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                      if (transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                          d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, NULL);
  
@@ -571,7 +723,7 @@ index 2fa163c..90ba748 100644
                              transition_src_stage_mask, transition_src_access,
                              transition_dst_stage_mask, transition_dst_access);
                  }
-@@ -14283,15 +14498,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14283,15 +14512,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
  
                  assert(state_mask);
  
@@ -613,7 +765,7 @@ index 2fa163c..90ba748 100644
  
                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
-@@ -17976,6 +18208,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
+@@ -17976,6 +18222,19 @@ static void STDMETHODCALLTYPE d3d12_command_list_SetPredication(d3d12_command_li
          resolve_args.dst_va = scratch.va;
          resolve_args.invert = operation != D3D12_PREDICATION_OP_EQUAL_ZERO;
  
@@ -633,7 +785,7 @@ index 2fa163c..90ba748 100644
          VK_CALL(vkCmdBindPipeline(vk_patch_cmd_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                  predicate_ops->vk_resolve_pipeline));
          d3d12_command_list_meta_push_data(list, vk_patch_cmd_buffer,
-@@ -22508,10 +22753,14 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
+@@ -22508,10 +22767,14 @@ static VkPipelineStageFlags2 vk_stage_flags_from_d3d12_barrier(struct d3d12_comm
  
      if (sync & D3D12_BARRIER_SYNC_EXECUTE_INDIRECT) /* PREDICATION is alias for EXECUTE_INDIRECT */
      {
@@ -651,7 +803,7 @@ index 2fa163c..90ba748 100644
      }
  
      if (sync & D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE)
-@@ -22564,13 +22813,15 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
+@@ -22564,13 +22827,15 @@ static VkAccessFlags2 vk_access_flags_from_d3d12_barrier(struct d3d12_command_li
      }
      if (access & D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT)
      {
@@ -672,7 +824,7 @@ index 2fa163c..90ba748 100644
      }
  
      if (access & D3D12_BARRIER_ACCESS_COPY_DEST)
-@@ -22792,13 +23043,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
+@@ -22792,13 +23057,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
  {
@@ -741,6 +893,146 @@ index 2fa163c..90ba748 100644
  
      if (VKD3D_CONFIG_FLAG_IS_SET(DEBUG_UTILS))
      {
+@@ -25513,10 +25826,41 @@ static void d3d12_command_queue_transition_pool_build(struct d3d12_command_queue
+     }
+ 
+     if (pool->barriers_count)
++    {
++        if (!fallback)
++        {
++            /* When folded into the same VkSubmitInfo2 as the execution command buffers
++             * (no inter-submit semaphore), populate explicit stage/access masks so the
++             * layout transitions synchronize directly with subsequent commands on the queue. */
++            for (i = 0; i < pool->barriers_count; i++)
++            {
++                pool->barriers[i].srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++                pool->barriers[i].srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++                pool->barriers[i].dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++                pool->barriers[i].dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++            }
++        }
+         VK_CALL(vkCmdPipelineBarrier2(cmd, &dep_info));
++    }
+ 
+     for (i = 0; i < pool->query_heaps_count; i++)
+         d3d12_command_queue_init_query_heap(device, cmd, pool->query_heaps[i]);
++    if (!fallback && pool->query_heaps_count)
++    {
++        VkMemoryBarrier2 query_barrier;
++        VkDependencyInfo query_dep;
++        memset(&query_barrier, 0, sizeof(query_barrier));
++        query_barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
++        query_barrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        query_barrier.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
++        query_barrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
++        query_barrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
++        memset(&query_dep, 0, sizeof(query_dep));
++        query_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
++        query_dep.memoryBarrierCount = 1;
++        query_dep.pMemoryBarriers = &query_barrier;
++        VK_CALL(vkCmdPipelineBarrier2(cmd, &query_dep));
++    }
+     VK_CALL(vkEndCommandBuffer(cmd));
+ 
+     *vk_cmd_buffer = cmd;
+@@ -25668,7 +26012,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+     VkLatencySubmissionPresentIdNV latency_submit_present_info;
+     VkSemaphoreSubmitInfo transition_wait_semaphore_info;
+     struct dxgi_vk_swap_chain *low_latency_swapchain;
+-    VkSemaphoreSubmitInfo signal_semaphore_infos[2];
++    VkSemaphoreSubmitInfo signal_semaphore_infos[3];
+     VkSemaphoreSubmitInfo *binary_semaphore_info;
+     bool stagger_submissions, is_first, is_last;
+     VkSemaphoreSubmitInfo wait_semaphore_info;
+@@ -25678,6 +26022,7 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+     bool need_fallback_wait_semaphore;
+     VKD3D_UNUSED bool debug_capture;
+     bool serialize_transition;
++    bool fold_transition;
+     uint32_t num_submits;
+     VkQueue vk_queue;
+     unsigned int i;
+@@ -25723,8 +26068,11 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+     memset(submit_desc, 0, sizeof(submit_desc));
+     num_submits = 0;
+     serialize_transition = false;
++    fold_transition = transition_cmd->commandBuffer &&
++            !(transition_cmd->deviceMask & VKD3D_COMMAND_BUFFER_SUBMIT_INFO_DEVICE_MASK_FALLBACK_QUEUE) &&
++            exec->cmd_count > 0;
+ 
+-    if (transition_cmd->commandBuffer)
++    if (transition_cmd->commandBuffer && !fold_transition)
+     {
+         /* The transition cmd must happen in-order, since with the advanced aliasing model in D3D12,
+          * it is enough to separate aliases with an ExecuteCommandLists.
+@@ -25822,18 +26170,53 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+                     break;
+         }
+ 
++        VkCommandBufferSubmitInfo folded_stack[512];
++        VkCommandBufferSubmitInfo *folded_heap = NULL;
++
+         submit = &submit_desc[num_submits++];
+         submit->sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+-        submit->commandBufferInfoCount = cmd_count;
+-        submit->pCommandBufferInfos = &exec->cmd[cmd_index];
+-        submit->signalSemaphoreInfoCount = 1;
+-        submit->pSignalSemaphoreInfos = signal_semaphore_infos;
++        if (fold_transition && is_first)
++        {
++            VkCommandBufferSubmitInfo *folded_cmds = folded_stack;
++            if (cmd_count + 1 > ARRAY_SIZE(folded_stack))
++            {
++                folded_heap = vkd3d_malloc((cmd_count + 1) * sizeof(*folded_heap));
++                folded_cmds = folded_heap;
++            }
++            if (folded_cmds)
++            {
++                folded_cmds[0] = *transition_cmd;
++                folded_cmds[0].deviceMask = 0;
++                memcpy(&folded_cmds[1], &exec->cmd[cmd_index], cmd_count * sizeof(*folded_cmds));
++                for (i = 0; i < cmd_count; i++)
++                    folded_cmds[1 + i].deviceMask = 0;
++                submit->commandBufferInfoCount = cmd_count + 1;
++                submit->pCommandBufferInfos = folded_cmds;
++                signal_semaphore_infos[1] = *transition_semaphore;
++                submit->signalSemaphoreInfoCount = 2;
++                submit->pSignalSemaphoreInfos = signal_semaphore_infos;
++            }
++            else
++            {
++                submit->commandBufferInfoCount = cmd_count;
++                submit->pCommandBufferInfos = &exec->cmd[cmd_index];
++                submit->signalSemaphoreInfoCount = 1;
++                submit->pSignalSemaphoreInfos = signal_semaphore_infos;
++            }
++        }
++        else
++        {
++            submit->commandBufferInfoCount = cmd_count;
++            submit->pCommandBufferInfos = &exec->cmd[cmd_index];
++            submit->signalSemaphoreInfoCount = 1;
++            submit->pSignalSemaphoreInfos = signal_semaphore_infos;
++        }
+ 
+         /* Clear out any shenanigans we added due to fallback submit. */
+         for (i = 0; i < cmd_count; i++)
+             exec->cmd[cmd_index + i].deviceMask = 0;
+ 
+-        if (transition_cmd->commandBuffer && is_first)
++        if (transition_cmd->commandBuffer && !fold_transition && is_first)
+         {
+             submit->waitSemaphoreInfoCount = 1;
+             submit->pWaitSemaphoreInfos = transition_semaphore;
+@@ -25911,6 +26294,8 @@ static void d3d12_command_queue_execute(struct d3d12_command_queue *command_queu
+             ERR("Failed to submit queue(s), vr %d.\n", vr);
+         }
+ 
++        vkd3d_free(folded_heap);
++
+         if (is_first)
+             d3d12_command_queue_finalize_waits(command_queue, vr);
+ 
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
 index 08b9e26..df4de6f 100644
 --- a/libs/vkd3d/device.c
@@ -1007,7 +1299,7 @@ index 4530073..dc0c7e5 100644
      else
          vkd3d_memory_allocation_free(allocation, device, allocator);
 diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
-index 8a552e2..419c1a1 100644
+index 8a552e2..fad9684 100644
 --- a/libs/vkd3d/state.c
 +++ b/libs/vkd3d/state.c
 @@ -146,6 +146,17 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_GetPrivateData(ID3D12RootS
@@ -1028,24 +1320,50 @@ index 8a552e2..419c1a1 100644
  static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootSignature *iface,
          REFGUID guid, UINT data_size, const void *data)
  {
-@@ -153,6 +164,16 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootS
+@@ -153,6 +164,42 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootS
  
      TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
  
 +    if (guid && IsEqualGUID(guid, &GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP))
 +    {
-+        bool preclamped = data_size >= sizeof(uint32_t) && data && *(const uint32_t *)data != 0;
-+        if (root_signature->preclamped_heap != preclamped)
++        const uint32_t *words = data;
++        bool preclamped = data_size >= sizeof(uint32_t) && words && words[0] != 0;
++        uint32_t res_heap_bytes = 0;
++        uint32_t smp_heap_bytes = 0;
++
++        if (preclamped && data_size >= 3 * sizeof(uint32_t))
 +        {
++            uint64_t rb = (uint64_t)words[1] *
++                    d3d12_device_get_descriptor_handle_increment_size(
++                            root_signature->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++            uint64_t sb = (uint64_t)words[2] *
++                    d3d12_device_get_descriptor_handle_increment_size(
++                            root_signature->device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++            res_heap_bytes = rb <= UINT32_MAX ? (uint32_t)rb : UINT32_MAX;
++            smp_heap_bytes = sb <= UINT32_MAX ? (uint32_t)sb : UINT32_MAX;
++        }
++
++        if (root_signature->preclamped_heap != preclamped ||
++                root_signature->preclamped_res_heap_bytes != res_heap_bytes ||
++                root_signature->preclamped_smp_heap_bytes != smp_heap_bytes)
++        {
++            uint64_t old_mix = (root_signature->preclamped_heap ? 0x505245434c414d50ull : 0ull) ^
++                    ((uint64_t)root_signature->preclamped_res_heap_bytes << 32) ^
++                    root_signature->preclamped_smp_heap_bytes;
++            uint64_t new_mix = (preclamped ? 0x505245434c414d50ull : 0ull) ^
++                    ((uint64_t)res_heap_bytes << 32) ^
++                    smp_heap_bytes;
 +            root_signature->preclamped_heap = preclamped;
-+            root_signature->pso_compatibility_hash ^= 0x505245434c414d50ull;
++            root_signature->preclamped_res_heap_bytes = res_heap_bytes;
++            root_signature->preclamped_smp_heap_bytes = smp_heap_bytes;
++            root_signature->pso_compatibility_hash ^= old_mix ^ new_mix;
 +        }
 +    }
 +
      return vkd3d_set_private_data(&root_signature->private_store, guid, data_size, data,
              NULL, NULL);
  }
-@@ -3299,6 +3320,7 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
+@@ -3299,6 +3346,7 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
      struct vkd3d_shader_code dxbc = {code->pShaderBytecode, code->BytecodeLength};
      struct vkd3d_shader_interface_info shader_interface;
      struct vkd3d_shader_compile_arguments compile_args;
@@ -1053,7 +1371,7 @@ index 8a552e2..419c1a1 100644
      vkd3d_shader_hash_t recovered_hash = 0;
      vkd3d_shader_hash_t compiled_hash = 0;
      int ret;
-@@ -3319,6 +3341,15 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
+@@ -3319,6 +3367,17 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
                  device->descriptor_qa_global_info, dxbc.code, dxbc.size);
          d3d12_pipeline_state_init_compile_arguments(state, device, stage, &compile_args);
  
@@ -1064,12 +1382,14 @@ index 8a552e2..419c1a1 100644
 +            local_quirks.global_quirks &= ~VKD3D_SHADER_QUIRK_DESCRIPTOR_HEAP_ROBUSTNESS;
 +            local_quirks.default_quirks &= ~VKD3D_SHADER_QUIRK_DESCRIPTOR_HEAP_ROBUSTNESS;
 +            compile_args.quirks = &local_quirks;
++            compile_args.preclamped_res_heap_bytes = state->root_signature->preclamped_res_heap_bytes;
++            compile_args.preclamped_smp_heap_bytes = state->root_signature->preclamped_smp_heap_bytes;
 +        }
 +
          if ((ret = vkd3d_shader_compile_dxbc(&dxbc, spirv_code, spirv_code_debug,
                  0, &shader_interface, &compile_args)) < 0)
          {
-@@ -3483,6 +3514,16 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
+@@ -3483,6 +3542,16 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
      }
  }
  
@@ -1086,7 +1406,7 @@ index 8a552e2..419c1a1 100644
  static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
          struct d3d12_device *device,
          const D3D12_SHADER_BYTECODE *code)
-@@ -3490,6 +3531,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+@@ -3490,6 +3559,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
      VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info;
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
      VkPipelineCreationFeedbackCreateInfo feedback_info;
@@ -1094,7 +1414,7 @@ index 8a552e2..419c1a1 100644
      struct vkd3d_shader_code_debug *spirv_code_debug;
      struct vkd3d_queue_timeline_trace_cookie cookie;
      VkPipelineCreationFeedbackEXT feedbacks[1];
-@@ -3578,6 +3620,12 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+@@ -3578,6 +3648,12 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
      if (flags2.flags)
          vk_prepend_struct(&pipeline_info, &flags2);
  
@@ -1107,7 +1427,7 @@ index 8a552e2..419c1a1 100644
      vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
              vk_cache, 1, &pipeline_info, NULL, &state->compute.vk_pipeline));
  
-@@ -4503,6 +4551,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+@@ -4503,6 +4579,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
      VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
      struct vkd3d_vertex_input_pipeline_desc desc_copy = *desc;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1115,7 +1435,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_pipeline;
      VkResult vr;
-@@ -4532,6 +4581,12 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+@@ -4532,6 +4609,12 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
      else if (d3d12_device_uses_descriptor_buffers(device))
          flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
  
@@ -1128,7 +1448,7 @@ index 8a552e2..419c1a1 100644
      if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
              VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
      {
-@@ -4661,6 +4716,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+@@ -4661,6 +4744,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
      struct vkd3d_fragment_output_pipeline_desc desc_copy = *desc;
      VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1136,7 +1456,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_pipeline;
      VkResult vr;
-@@ -4691,6 +4747,12 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+@@ -4691,6 +4775,12 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
      else if (d3d12_device_uses_descriptor_buffers(device))
          flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
  
@@ -1149,7 +1469,7 @@ index 8a552e2..419c1a1 100644
      if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
              VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
      {
-@@ -6697,6 +6759,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+@@ -6697,6 +6787,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
      struct vkd3d_queue_timeline_trace_cookie cookie;
      VkPipelineLibraryCreateInfoKHR library_info;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1157,7 +1477,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_libraries[3];
      uint32_t library_count = 0;
-@@ -6753,6 +6816,12 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+@@ -6753,6 +6844,12 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
      if (flags2.flags)
          vk_prepend_struct(&create_info, &flags2);
  
@@ -1170,7 +1490,7 @@ index 8a552e2..419c1a1 100644
      vr = VK_CALL(vkCreateGraphicsPipelines(state->device->vk_device,
              vk_cache, 1, &create_info, NULL, vk_pipeline));
  
-@@ -6792,6 +6861,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+@@ -6792,6 +6889,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
      struct vkd3d_queue_timeline_trace_cookie cookie;
      struct d3d12_device *device = state->device;
      VkGraphicsPipelineCreateInfo pipeline_desc;
@@ -1178,7 +1498,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineViewportStateCreateInfo vp_desc;
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipelineCreationFeedbackEXT feedback;
-@@ -6964,6 +7034,12 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+@@ -6964,6 +7062,12 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
      if (flags2.flags)
          vk_prepend_struct(&pipeline_desc, &flags2);
  
@@ -1192,7 +1512,7 @@ index 8a552e2..419c1a1 100644
  
      if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
 diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
-index 26b09c1..fdf3b03 100644
+index 26b09c1..0ef08ee 100644
 --- a/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/vkd3d_private.h
 @@ -173,6 +173,7 @@ struct vkd3d_vulkan_info
@@ -1212,7 +1532,7 @@ index 26b09c1..fdf3b03 100644
  
  enum vkd3d_memory_transfer_op
  {
-@@ -2087,6 +2088,14 @@ struct d3d12_root_signature
+@@ -2087,6 +2088,17 @@ struct d3d12_root_signature
  
      struct vkd3d_descriptor_hoist_info hoist_info;
  
@@ -1220,14 +1540,17 @@ index 26b09c1..fdf3b03 100644
 +     * indicating that shaders bound to this root signature already clamp all resource
 +     * and sampler heap indices in DXIL against the bound descriptor heap bounds,
 +     * allowing per-pipeline elision of redundant descriptor-heap robustness clamps
-+     * without affecting third-party shaders (e.g. FSR 4 / FrameGen) on small heaps.
++     * and strictly bounded SMEM descriptor speculation without affecting third-party
++     * shaders (e.g. FSR 4 / FrameGen) on small heaps.
 +     */
 +    bool preclamped_heap;
++    uint32_t preclamped_res_heap_bytes;
++    uint32_t preclamped_smp_heap_bytes;
 +
      struct d3d12_device *device;
  
      struct vkd3d_private_store private_store;
-@@ -5396,6 +5405,7 @@ struct vkd3d_physical_device_info
+@@ -5396,6 +5408,7 @@ struct vkd3d_physical_device_info
      VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
      VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features;
      VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
@@ -1235,7 +1558,7 @@ index 26b09c1..fdf3b03 100644
      VkPhysicalDeviceExtendedDynamicState2FeaturesEXT extended_dynamic_state2_features;
      VkPhysicalDeviceExtendedDynamicState3FeaturesEXT extended_dynamic_state3_features;
      VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_features;
-@@ -5969,6 +5979,7 @@ struct d3d12_device
+@@ -5969,6 +5982,7 @@ struct d3d12_device
      struct vkd3d_timestamp_profiler *timestamp_profiler;
  #endif
      uint64_t shader_interface_key;

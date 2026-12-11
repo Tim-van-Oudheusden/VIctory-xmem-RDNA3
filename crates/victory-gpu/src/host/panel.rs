@@ -111,8 +111,8 @@ const BG_G: u8 = 0;
 const BG_B: u8 = 0;
 
 const SHADER_SRC: &str = r#"
-#define RS "RootConstants(num32BitConstants=3, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
-cbuffer Size : register(b0) { float2 panel_size; float scale; };
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_PIXEL), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_POINT, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Size : register(b0) { float2 panel_size; float scale; float hdr_mode; };
 Texture2D<float4> hud : register(t0);
 SamplerState samp : register(s0);
 
@@ -124,6 +124,26 @@ V vs(uint id : SV_VertexID) {
     v.uv = float2((id << 1) & 2, id & 2);
     v.pos = float4(v.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
     return v;
+}
+
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return (c <= 0.04045) ? lo : hi;
+}
+
+float3 bt709_to_bt2020(float3 c) {
+    return float3(
+        0.6274040 * c.r + 0.3292820 * c.g + 0.0433136 * c.b,
+        0.0690970 * c.r + 0.9195400 * c.g + 0.0113612 * c.b,
+        0.0163916 * c.r + 0.0880132 * c.g + 0.8955950 * c.b
+    );
+}
+
+float3 nits_to_pq(float3 nits) {
+    float3 y = pow(saturate(nits / 10000.0), 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * y) / (1.0 + 18.6875 * y), 78.84375);
 }
 
 float rounded_box_sdf(float2 p, float2 half_size, float radius) {
@@ -170,6 +190,15 @@ float4 ps(V v) : SV_Target {
     float3 border_col = lerp(float3(0.28, 0.24, 0.25), brand, top_glow * 0.65);
     col = lerp(col, border_col, border * 0.68);
     alpha = max(alpha, border * 0.72 * mask);
+
+    if (hdr_mode > 0.5) {
+        float3 lin = srgb_to_linear(col);
+        if (hdr_mode < 1.5) {
+            col = nits_to_pq(bt709_to_bt2020(lin) * 203.0);
+        } else {
+            col = lin * (203.0 / 80.0);
+        }
+    }
 
     return float4(col, alpha);
 }
@@ -2566,12 +2595,22 @@ fn blit(
         cmd.SetDescriptorHeaps(&[Some(gpu.srv_heap.clone())]);
         cmd.SetGraphicsRootSignature(&gpu.root);
         cmd.SetPipelineState(&gpu.pso);
+        let hdr_mode: f32 = if crate::host::hdr() {
+            match gpu.format {
+                DXGI_FORMAT_R10G10B10A2_UNORM => 1.0,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => 2.0,
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
         let dims = [
             draw_w as f32,
             draw_h as f32,
             gpu.gdi.ten_chars as f32 / 60.0,
+            hdr_mode,
         ];
-        cmd.SetGraphicsRoot32BitConstants(0, 3, dims.as_ptr().cast(), 0);
+        cmd.SetGraphicsRoot32BitConstants(0, 4, dims.as_ptr().cast(), 0);
         cmd.SetGraphicsRootDescriptorTable(1, gpu.srv_heap.GetGPUDescriptorHandleForHeapStart());
         cmd.RSSetViewports(&[D3D12_VIEWPORT {
             TopLeftX: x as f32,

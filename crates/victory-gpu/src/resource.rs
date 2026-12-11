@@ -160,39 +160,28 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
-    use texture::{Dimension, Swizzle, TextureDesc};
+    use texture::{Dimension, Resource, Texture};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         TEXTURE_2D => Dimension::Tex2d,
         TEXTURE_3D => Dimension::Tex3d,
         _ => return None,
     };
-    let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
-        1 => Swizzle::LINEAR,
-        l if l & !0xff == 0x100 => Swizzle(l & 0xff),
-        _ => return None,
-    };
-    texture::Texture::for_gpu(
-        &TextureDesc {
+    Texture::of(
+        &Resource {
             dimension,
             width: u32::try_from(desc.width).ok()?,
             height: desc.height,
             depth_or_array: u32::from(desc.depth_or_array_size),
             mips: u32::from(desc.mip_levels),
             format: desc.format,
-            samples: desc.sample_count.max(1),
-            swizzle,
+            samples: desc.sample_count,
+            layout: desc.layout,
+            flags: desc.flags,
         },
         crate::console::current().pipes(),
-        0,
     )
     .ok()
 }
@@ -323,6 +312,16 @@ pub(crate) fn target_format(format: u32) -> u32 {
         }
     }
     format
+}
+
+/// Returns `(width, height, sample_count)` of a title resource for live VRS safety checks.
+#[cfg(windows)]
+pub(crate) fn target_info(this: This) -> Option<(u64, u32, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let d = &resource(this).desc;
+    Some((d.width, d.height, d.sample_count.max(1)))
 }
 
 /// Whether the host copy of the title texture `this` is in a stand-in
@@ -1472,7 +1471,7 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     {
         return 0;
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
         return 0;
     };
     let layout = &t.planes[0].layout;
@@ -1518,7 +1517,7 @@ fn mapped_mip_inner(desc: &ResourceDesc, address: u64, first: u32) -> Option<(u3
     {
         return None;
     }
-    let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let t = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
     if !layout.addressable() {
         return None;
@@ -1603,7 +1602,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-            let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+            let Some(t) = texture_layout(&d).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
                 return Some(whole);
             };
             let layout = &t.planes[0].layout;
@@ -2724,7 +2723,10 @@ pub(crate) fn card_accounting(
         for &(memory, desc, bytes) in &copies {
             c[0] += 1;
             c[1] += bytes;
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            let Some(layout) = texture_layout(&desc)
+                .filter(|t| t.empty.is_none())
+                .map(|t| t.planes[0].layout.clone())
+            else {
                 c[6] += 1;
                 continue;
             };
@@ -2862,6 +2864,7 @@ pub(crate) fn card_accounting(
     if std::thread::Builder::new()
         .name("card accounting".into())
         .spawn(move || {
+            crate::cores::pin_background_worker("card accounting");
             crate::cores::set_background_priority(true);
             walk();
         })
@@ -3111,7 +3114,7 @@ fn desc_bytes_from(desc: &ResourceDesc, first: u32) -> Option<u64> {
     if first == 0 {
         return Some(whole);
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1) else {
         return Some(whole);
     };
     let layout = &t.planes[0].layout;
@@ -3278,7 +3281,7 @@ fn title_excess_plan(
     {
         return None;
     }
-    let t = texture_layout(desc).filter(|t| t.planes.len() == 1)?;
+    let t = texture_layout(desc).filter(|t| t.empty.is_none() && t.planes.len() == 1)?;
     let layout = &t.planes[0].layout;
     if !layout.addressable() {
         return None;
@@ -3980,11 +3983,15 @@ pub(crate) fn let_go_idle() {
                 .and_then(|p| fate.get(p.block()).copied())
                 .unwrap_or(Fate::Kept)
         };
-        // Evict idle textures from BOTH `Fate::Emptied` and `Fate::WaitedOut`
-        // blocks so draining blocks do not stay pinned by idle textures.
+        // Evict idle textures from `Fate::Emptied` blocks always, and from
+        // `Fate::WaitedOut` blocks only when admission is closed (`!open`),
+        // avoiding premature eviction/re-upload churn on 8 GiB VRAM systems.
         let to_empty: Vec<usize> = idle
             .iter()
-            .filter(|i| fate_of(i) != Fate::Kept)
+            .filter(|i| {
+                let f = fate_of(i);
+                f == Fate::Emptied || (!open && f == Fate::WaitedOut)
+            })
             .map(|i| i.at)
             .collect();
         for chunk in to_empty.chunks(EVICT_CHUNK) {
@@ -4749,7 +4756,7 @@ fn host_texture_in(
         && casts.is_empty()
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| t.planes[0].layout.addressable())
+        && texture_layout(desc).is_some_and(|t| t.empty.is_none() && t.planes[0].layout.addressable())
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             crate::pool::texture_with_growth(
@@ -5558,6 +5565,9 @@ pub(crate) fn title_texture(
         return None;
     }
     let t = texture_layout(&r.desc)?;
+    if t.empty.is_some() {
+        return None;
+    }
     let [plane] = &t.planes[..] else {
         return None;
     };

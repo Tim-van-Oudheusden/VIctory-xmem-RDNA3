@@ -372,6 +372,20 @@ fn find_provider(query: CallFn, effect: u64, device: *mut c_void, version: &[u8]
     })
 }
 
+/// Selects a 4.x provider for `effect` on `device` (which enables ML providers
+/// hidden from a null-device query), falling back to the built-in `fallback`.
+fn select_provider(
+    query: CallFn,
+    effect: u64,
+    device: *mut c_void,
+    fallback: u64,
+) -> (u64, bool) {
+    match find_provider(query, effect, device, b"4.") {
+        Some(id) => (id, id != fallback),
+        None => (fallback, false),
+    }
+}
+
 /// Loads AMD's frame generation from `dir`, which turns it on: the DLL's
 /// path, or why not.
 pub(crate) fn load(dir: &Path) -> Result<String, String> {
@@ -409,10 +423,12 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxConfigure")?),
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
+            generator: find_provider(query, CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 provider")?,
+            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 swap chain provider")?,
             query,
         }
     };
@@ -520,16 +536,31 @@ pub(crate) fn idle() -> bool {
     DEFERRED.load(Ordering::Relaxed)
 }
 
+/// Maximum sleep duration before [`idle`] could trigger a deferred real
+/// present (`None` when nothing is deferred).
+pub(crate) fn idle_wait() -> Option<std::time::Duration> {
+    if !DEFERRED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (started, finished) = crate::host::submissions();
+    slotting().idle_wait(Instant::now(), finished >= started)
+}
+
 /// Submissions up to `number` landed at `at`; called after `FINISHED` holds it.
 pub(crate) fn landed(number: u64, at: Instant) {
     // Pairs with the fence in `watch`: either we see its WATCH or it sees our FINISHED.
     std::sync::atomic::fence(Ordering::SeqCst);
-    if number < WATCH.load(Ordering::Relaxed) {
-        return;
+    if number >= WATCH.load(Ordering::Relaxed) {
+        let mut slot = slotting();
+        slot.landed(number, at);
+        WATCH.store(slot.watching(), Ordering::Relaxed);
     }
-    let mut slot = slotting();
-    slot.landed(number, at);
-    WATCH.store(slot.watching(), Ordering::Relaxed);
+    if DEFERRED.load(Ordering::Relaxed) {
+        let (started, finished) = crate::host::submissions();
+        if finished >= started {
+            crate::queue::wake_idle();
+        }
+    }
 }
 
 fn watch(slot: &mut slot::Slot, now: Instant) {
@@ -843,6 +874,7 @@ impl Presentation {
     /// off, for another format, or if the SDK refuses it.
     pub(crate) fn create(
         factory: &IDXGIFactory2,
+        device: &ID3D12Device,
         queue: &ID3D12CommandQueue,
         hwnd: HWND,
         desc: &DXGI_SWAP_CHAIN_DESC1,
@@ -858,38 +890,61 @@ impl Presentation {
             );
             return None;
         }
-        let mut version = Version {
-            header: header(SWAPCHAIN_VERSION),
-            version: 4 << 22,
+        let (swapchain_id, with_device) =
+            select_provider(api.query, SWAPCHAIN_CREATE, device.as_raw(), api.swapchain);
+        let create_with = |id: u64| -> Result<(Context, *mut c_void), u32> {
+            let mut version = Version {
+                header: header(SWAPCHAIN_VERSION),
+                version: 4 << 22,
+            };
+            let mut provider = ProviderOverride {
+                header: Header {
+                    kind: OVERRIDE_VERSION,
+                    next: &mut version.header,
+                },
+                id,
+            };
+            let mut output = null_mut();
+            let mut args = SwapchainDesc {
+                header: Header {
+                    kind: SWAPCHAIN_CREATE,
+                    next: &mut provider.header,
+                },
+                output: &mut output,
+                hwnd,
+                desc,
+                fullscreen_desc: null(),
+                factory: factory.as_raw(),
+                queue: queue.as_raw(),
+            };
+            let proxy = Context::create(api, &mut args.header)?;
+            Ok((proxy, output))
         };
-        let mut provider = ProviderOverride {
-            header: Header {
-                kind: OVERRIDE_VERSION,
-                next: &mut version.header,
-            },
-            id: api.swapchain,
-        };
-        let mut output = null_mut();
-        let mut args = SwapchainDesc {
-            header: Header {
-                kind: SWAPCHAIN_CREATE,
-                next: &mut provider.header,
-            },
-            output: &mut output,
-            hwnd,
-            desc,
-            fullscreen_desc: null(),
-            factory: factory.as_raw(),
-            queue: queue.as_raw(),
-        };
-        let proxy = Context::create(api, &mut args.header)
-            .inspect_err(|code| {
+        let (proxy, output, with_device) = match create_with(swapchain_id) {
+            Ok((proxy, output)) => (proxy, output, with_device),
+            Err(code) if with_device => {
+                tracing::warn!(
+                    code,
+                    "FidelityFX frame generation: device 4.x proxy swap chain failed; falling back to built-in provider"
+                );
+                let (proxy, output) = create_with(api.swapchain)
+                    .inspect_err(|code| {
+                        tracing::warn!(
+                            code,
+                            "FidelityFX frame generation: no proxy swap chain; presenting without it"
+                        )
+                    })
+                    .ok()?;
+                (proxy, output, false)
+            }
+            Err(code) => {
                 tracing::warn!(
                     code,
                     "FidelityFX frame generation: no proxy swap chain; presenting without it"
-                )
-            })
-            .ok()?;
+                );
+                return None;
+            }
+        };
         if output.is_null() {
             return None;
         }
@@ -897,6 +952,7 @@ impl Presentation {
         let swap_chain = unsafe { IDXGISwapChain4::from_raw(output) }.cast().ok()?;
         tracing::info!(
             provider = proxy.provider(),
+            with_device,
             "FidelityFX frame generation: proxy swap chain"
         );
         Some((
@@ -1278,38 +1334,57 @@ impl Presentation {
         // SAFETY: a live proxy swap chain; the presenter serializes us.
         self.base_presents = unsafe { chain.GetLastPresentCount() }.unwrap_or(0);
         let (screen, render, flags) = key;
-        let mut backend = BackendDx12 {
-            header: header(BACKEND_DX12),
-            device: device.as_raw(),
+        let (generator_id, with_device) =
+            select_provider(self.api.query, CREATE, device.as_raw(), self.api.generator);
+        let create_with = |id: u64| {
+            let mut backend = BackendDx12 {
+                header: header(BACKEND_DX12),
+                device: device.as_raw(),
+            };
+            let mut version = Version {
+                header: Header {
+                    kind: VERSION,
+                    next: &mut backend.header,
+                },
+                version: (4 << 22) | 2,
+            };
+            let mut provider = ProviderOverride {
+                header: Header {
+                    kind: OVERRIDE_VERSION,
+                    next: &mut version.header,
+                },
+                id,
+            };
+            let mut args = Create {
+                header: Header {
+                    kind: CREATE,
+                    next: &mut provider.header,
+                },
+                flags: flags | if is_hdr(self.format) { HIGH_DYNAMIC_RANGE } else { 0 },
+                display: screen,
+                max_render: render,
+                format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
+            };
+            Context::create(self.api, &mut args.header)
         };
-        let mut version = Version {
-            header: Header {
-                kind: VERSION,
-                next: &mut backend.header,
-            },
-            version: (4 << 22) | 2,
+        let (created, with_device) = match create_with(generator_id) {
+            Ok(context) => (Ok(context), with_device),
+            Err(code) if with_device => {
+                tracing::warn!(
+                    code,
+                    ?screen,
+                    ?render,
+                    "FidelityFX frame generation: device 4.x generator failed; falling back to built-in provider"
+                );
+                (create_with(self.api.generator), false)
+            }
+            Err(code) => (Err(code), false),
         };
-        let mut provider = ProviderOverride {
-            header: Header {
-                kind: OVERRIDE_VERSION,
-                next: &mut version.header,
-            },
-            id: self.api.generator,
-        };
-        let mut args = Create {
-            header: Header {
-                kind: CREATE,
-                next: &mut provider.header,
-            },
-            flags: flags | if is_hdr(self.format) { HIGH_DYNAMIC_RANGE } else { 0 },
-            display: screen,
-            max_render: render,
-            format: ffx_surface_format(self.format).unwrap_or(RGBA8_UNORM),
-        };
-        match Context::create(self.api, &mut args.header) {
+        match created {
             Ok(context) => {
                 tracing::info!(
                     provider = context.provider(),
+                    with_device,
                     ?screen,
                     ?render,
                     format = self.format.0,
@@ -1952,6 +2027,9 @@ impl Presentation {
             }
             // SAFETY: an open list; both textures live through it.
             unsafe { list.list.ResourceBarrier(&before) };
+            let sdr_to_pq = self.format == DXGI_FORMAT_R10G10B10A2_UNORM
+                && crate::host::hdr()
+                && !is_hdr(view);
             let drawn = composer.resample(
                 host,
                 slot,
@@ -1960,6 +2038,7 @@ impl Presentation {
                 &own,
                 (display[0], display[1]),
                 (rect[0], rect[1], rect[2], rect[3]),
+                sdr_to_pq,
             );
             // SAFETY: as above; the states return whether or not it was drawn.
             unsafe { list.list.ResourceBarrier(&after) };
@@ -2187,6 +2266,57 @@ mod tests {
         assert_eq!(
             find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."),
             Some(32)
+        );
+    }
+
+    #[test]
+    fn device_query_prefers_ml_four_provider_and_falls_back_when_absent() {
+        unsafe extern "C" fn query(ctx: *mut *mut c_void, desc: *mut Header) -> u32 {
+            // SAFETY: find_provider passes its live Versions description.
+            let versions = unsafe { &mut *desc.cast::<Versions>() };
+            if !ctx.is_null() || versions.header.kind != GET_VERSIONS {
+                return 1;
+            }
+            let with_ml = versions.device == 0x1000 as *mut c_void;
+            // SAFETY: count is live; ids/names hold `count` entries on the second call.
+            unsafe {
+                if versions.ids.is_null() {
+                    *versions.count = if with_ml { 2 } else { 1 };
+                } else if with_ml {
+                    *versions.ids = match versions.effect {
+                        CREATE => 402,
+                        SWAPCHAIN_CREATE => 400,
+                        _ => return 1,
+                    };
+                    *versions.ids.add(1) = 316;
+                    *versions.names = c"4.0.2".as_ptr();
+                    *versions.names.add(1) = c"3.1.6".as_ptr();
+                } else {
+                    *versions.ids = 316;
+                    *versions.names = c"3.1.6".as_ptr();
+                }
+            }
+            OK
+        }
+
+        // Null device only sees built-in 3.1.6.
+        assert_eq!(find_provider(query, CREATE, null_mut(), b"4."), None);
+        assert_eq!(find_provider(query, CREATE, null_mut(), b"3."), Some(316));
+
+        // ML-capable device selects 4.x and marks `with_device = true`.
+        let ml_dev = 0x1000 as *mut c_void;
+        assert_eq!(select_provider(query, CREATE, ml_dev, 316), (402, true));
+        assert_eq!(
+            select_provider(query, SWAPCHAIN_CREATE, ml_dev, 316),
+            (400, true)
+        );
+
+        // Non-ML device cleanly falls back to the built-in 3.1.6 id.
+        let non_ml_dev = 0x2000 as *mut c_void;
+        assert_eq!(select_provider(query, CREATE, non_ml_dev, 316), (316, false));
+        assert_eq!(
+            select_provider(query, SWAPCHAIN_CREATE, non_ml_dev, 316),
+            (316, false)
         );
     }
 

@@ -648,6 +648,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 /// Work of ours (`super::external`), boxed.
 const EXTERNAL: u64 = after(17);
+const SHADING_RATE: u64 = after(18);
 
 /// Writes down work of ours at this place of a title list's stream
 /// ([`super::external`]); gives it back if the list is not written down.
@@ -961,6 +962,14 @@ extern "system" fn copy_texture_region_x(
 ) {
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
+extern "system" fn shading_rate(this: This, base: u32, combiners: *const [u32; 2]) {
+    if crate::vrs::mode() == crate::vrs::VrsMode::Off {
+        return;
+    }
+    // SAFETY: copy both u32 combiners BY VALUE at record time; title passes stack `[rsp+0x110]`.
+    let comb = (!combiners.is_null()).then(|| unsafe { *combiners });
+    front(this).put(SHADING_RATE, &[crate::vrs::pack_shading_rate(base, comb)]);
+}
 
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
@@ -1125,6 +1134,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 2 + 2 * step, boxed),
                 );
             }
+            SHADING_RATE => {
+                let (base, comb) = crate::vrs::unpack_shading_rate(w.first().copied().unwrap_or(0));
+                match comb {
+                    Some(c) => state::shading_rate(list, base, &c),
+                    None => state::shading_rate(list, base, std::ptr::null()),
+                }
+            }
             _ => {}
         }
     }
@@ -1149,7 +1165,7 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 52] = [
+const MINE: [(usize, *const ()); 53] = [
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),
@@ -1198,6 +1214,7 @@ const MINE: [(usize, *const ()); 52] = [
     (83, copy_texture_region_x as *const ()),
     (84, copy_resource_x as *const ()),
     (98, dispatch_mesh_x as *const ()),
+    (124, shading_rate as *const ()),
     (127, dispatch_mesh as *const ()),
     (129, sync_cache as *const ()),
     (130, sync_wait as *const ()),
@@ -1212,7 +1229,7 @@ mod tests {
     /// left in both tables alike records nothing.
     #[test]
     fn every_recording_method_is_written_down() {
-        const NOTHING: [usize; 14] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99, 124];
+        const NOTHING: [usize; 13] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 33, 34, 73, 99];
         let mine: Vec<usize> = MINE.iter().map(|m| m.0).collect();
         for (slot, _) in METHODS.iter().chain(MORE_METHODS.iter()) {
             assert!(mine.contains(slot) != NOTHING.contains(slot), "slot {slot}");

@@ -30,7 +30,7 @@ GROUP_ORDER: tuple[str, ...] = (
 
 GROUP_DESCRIPTIONS: dict[str, str] = {
     "Essential": "The core settings most players adjust first: resolution, quality preset, frame pacing, and ray tracing.",
-    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR output, and fullscreen display options.",
+    "Upscaling & Display": "FSR 4 upscaling, frame generation, HDR10 output, native Wayland, VRR present mode, and fullscreen display options.",
     "Graphics & Detail": "Draw distance, shadows, foliage, and volumetric lighting controls to tune FPS vs. visual detail.",
     "Visual Fixes": "Optional shader and lighting workarounds for specific visual glitches (some trigger a shader re-warm).",
     "Performance & Memory": "CPU thread scheduling, VRAM/RAM management, texture streaming, and pipeline preparation tuning.",
@@ -415,24 +415,23 @@ _CURATED: dict[str, SettingMeta] = {
         title="HDR10 Output",
         group="Upscaling & Display",
         summary=(
-            "Warning: HDR is currently broken — it does not work and prevents the game from booting. "
-            "Leave this Off (SDR)."
+            "Enables HDR10 (ST.2084 PQ, BT.2020) presentation including 4K SDR HUD compositing at 203-nit "
+            "reference white. Requires an HDR-enabled display with Native Wayland (VICTORY_WAYLAND=1) or "
+            "Gamescope (--hdr-enabled); without an HDR surface it falls back to SDR."
         ),
         default_label="Default (Off — SDR)",
         choice_labels={
             "0": "Off — Standard SDR",
-            "1": "On (Broken) — HDR10 (game will not boot)",
+            "1": "On — HDR10 (Wayland HDR or Gamescope HDR)",
         },
-        impacts=("Currently broken",),
-        warning="Broken: does not work and prevents the game from booting.",
+        impacts=("Requires HDR display",),
     ),
     "VICTORY_HDR_NITS": SettingMeta(
         key="VICTORY_HDR_NITS",
         title="HDR Peak Brightness",
         group="Upscaling & Display",
         summary=(
-            "Peak brightness (in nits) reported to the game's HDR tone mapper. "
-            "Note: HDR output is currently broken and prevents the game from booting."
+            "Peak brightness (in nits) reported to the game's HDR tone mapper when HDR10 Output is enabled."
         ),
         default_label="Default (1000 nits)",
         choice_labels={
@@ -443,6 +442,62 @@ _CURATED: dict[str, SettingMeta] = {
             "1500": "1500 nits (High-brightness HDR)",
             "2000": "2000 nits (Peak HDR)",
         },
+    ),
+    "VICTORY_WAYLAND": SettingMeta(
+        key="VICTORY_WAYLAND",
+        title="Native Wayland Driver",
+        group="Upscaling & Display",
+        summary=(
+            "Uses Wine's native Wayland driver (winewayland.drv) instead of XWayland for direct Wayland VRR "
+            "and desktop HDR10 without Gamescope. Requires a Wayland session and Proton with Wayland support "
+            "(e.g. GE-Proton). Skipped automatically inside Gamescope unless --expose-wayland is active."
+        ),
+        default_label="Default (Off — X11 / XWayland)",
+        choice_labels={
+            "0": "Off — Standard X11 / XWayland",
+            "1": "On — Native Wayland (VRR & HDR)",
+        },
+        impacts=("Direct VRR & HDR",),
+    ),
+    "VICTORY_WAYLAND_MONITOR": SettingMeta(
+        key="VICTORY_WAYLAND_MONITOR",
+        title="Wayland Primary Monitor",
+        group="Upscaling & Display",
+        summary=(
+            "Optional display connector pinned as the primary monitor when Native Wayland is enabled "
+            "(e.g. DP-1 or HDMI-1). Leave at Default / Auto for automatic selection."
+        ),
+        default_label="Default (Auto)",
+        choice_labels={
+            "auto": "Auto — Compositor / driver default",
+            "DP-1": "DP-1 — DisplayPort 1",
+            "DP-2": "DP-2 — DisplayPort 2",
+            "DP-3": "DP-3 — DisplayPort 3",
+            "HDMI-1": "HDMI-1 — GNOME / Wayland HDMI 1",
+            "HDMI-A-1": "HDMI-A-1 — DRM / wlroots HDMI 1",
+            "HDMI-2": "HDMI-2 — HDMI 2",
+            "eDP-1": "eDP-1 — Built-in laptop display",
+        },
+    ),
+    "VICTORY_PRESENT_MODE": SettingMeta(
+        key="VICTORY_PRESENT_MODE",
+        title="VRR & Swapchain Present Mode",
+        group="Upscaling & Display",
+        summary=(
+            "Controls vkd3d-proton's Vulkan swapchain present mode. Auto / Mailbox is recommended for VRR "
+            "(avoids compositor present-wait stalls); FIFO enforces strict 1:1 VSync capped at refresh rate; "
+            "Immediate allows tearing where supported."
+        ),
+        default_label="Default (Auto — MAILBOX for VRR)",
+        choice_labels={
+            "auto": "Auto — Driver default (MAILBOX for VRR)",
+            "mailbox": "Mailbox — Low latency, tear-free, VRR friendly",
+            "fifo": "FIFO — Strict VSync / refresh-rate cap",
+            "immediate": "Immediate — Lowest latency, allows tearing",
+            "fifo_relaxed": "FIFO Relaxed — VSync, tears below refresh",
+            "fifo_latest_ready": "FIFO Latest Ready — Latest frame at scanout",
+        },
+        impacts=("VRR / frame pacing",),
     ),
     # --- Graphics & Detail ---
     "VICTORY_LOD_SCALE": SettingMeta(
@@ -771,7 +826,44 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("Re-warms pipelines",),
         rewarms_pipelines=True,
     ),
+    "VICTORY_VRS": SettingMeta(
+        key="VICTORY_VRS",
+        title="Hardware Variable Rate Shading",
+        group="Performance & Memory",
+        summary=(
+            "Opt-in hardware Variable Rate Shading (D3D12 Tier 1/2 RSSetShadingRate) for fragment-bound GPUs. "
+            "UI, MSAA, quad-mask, screen passes, and unsafe pixel shaders always remain at 1×1."
+        ),
+        default_label="Default (Off — 1×1)",
+        choice_labels={
+            "off": "Off — 1×1 shading (default)",
+            "native": "Native — Honor title VRS calls only",
+            "opaque_1x2": "Opaque 1×2 — Safe opaque draws at 1×2",
+            "opaque_2x1": "Opaque 2×1 — Safe opaque draws at 2×1",
+            "blended": "Blended 2×2 — Safe blended draws at 2×2",
+            "opaque_1x2_blended_1x2": "Opaque 1×2 + Blend 1×2 — Both at 1×2",
+            "opaque_1x2_blended_2x2": "Opaque 1×2 + Blend 2×2 — Opaque 1×2, blended 2×2",
+            "force_opaque_2x2": "Opaque 2×2 — Safe opaque draws at 2×2",
+            "force_opaque_2x2_blended_2x2": "Opaque 2×2 + Blend 2×2 — Both at 2×2",
+        },
+        impacts=("FPS: Higher when pixel-bound",),
+    ),
     # --- Performance & Memory ---
+    "VICTORY_DETILE_AVX2": SettingMeta(
+        key="VICTORY_DETILE_AVX2",
+        title="AVX2 BCn Texture Detiling",
+        group="Performance & Memory",
+        summary=(
+            "Uses the opt-in zero-allocation AVX2 64 KiB BCn texture detiler instead of the legacy detile path. "
+            "Off by default to avoid regressions on high-end HWRT rigs; useful on low-power or CPU-limited systems."
+        ),
+        default_label="Default (Off — Legacy detile)",
+        choice_labels={
+            "0": "Off — Legacy texture detiler (default)",
+            "1": "On — Zero-alloc AVX2 64 KiB BCn detiler",
+        },
+        impacts=("CPU texture streaming",),
+    ),
     "VICTORY_CROSS_QUEUE_JOIN": SettingMeta(
         key="VICTORY_CROSS_QUEUE_JOIN",
         title="Cross-Queue Submission Joining",

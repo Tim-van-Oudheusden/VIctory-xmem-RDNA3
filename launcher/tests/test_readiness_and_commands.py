@@ -633,7 +633,7 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertFalse(fallback_rep.hwrt_enabled)
             self.assertEqual(fallback_rep.missing_prepare_steps, [])
 
-    def test_hdr_enabled_adds_broken_warning_without_adding_prepare_step(self) -> None:
+    def test_hdr_surface_warning_clears_with_wayland_or_gamescope_hdr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             repo = root / "repo"
@@ -641,24 +641,35 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             repo.mkdir()
             game.mkdir()
             (game / "game_scarlett_master.exe").write_bytes(b"game")
-            (repo / "run.conf.default").write_text("VICTORY_HDR=\n", encoding="utf-8")
+            (repo / "run.conf.default").write_text("VICTORY_HDR=\nVICTORY_WAYLAND=\n", encoding="utf-8")
             (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
 
+            # Without Native Wayland or Gamescope HDR, readiness advises enabling an HDR surface.
             doc = RunConfDocument.load(repo)
             rep = inspect_readiness(repo, doc)
             self.assertTrue(rep.hdr_enabled)
-            hdr_items = [item for item in rep.items if item.step_id == "disable_hdr"]
+            self.assertTrue(rep.hdr_missing_surface)
+            hdr_items = [item for item in rep.items if item.step_id == "enable_wayland_for_hdr"]
             self.assertEqual(len(hdr_items), 1)
             self.assertEqual(hdr_items[0].status, StepStatus.WARNING)
-            self.assertIn("broken", hdr_items[0].summary.lower())
-            self.assertNotIn("disable_hdr", rep.missing_prepare_steps)
+            self.assertNotIn("enable_wayland_for_hdr", rep.missing_prepare_steps)
 
-            # Gamescope HDR alone also surfaces the broken HDR warning.
-            (repo / "run.conf").write_text(f"GAME={game}\n", encoding="utf-8")
-            doc_off = RunConfDocument.load(repo)
-            rep_gs = inspect_readiness(repo, doc_off, gamescope_hdr=True)
+            # Enabling VICTORY_WAYLAND=1 clears the missing-surface warning.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\nVICTORY_WAYLAND=1\n", encoding="utf-8")
+            doc_wl = RunConfDocument.load(repo)
+            rep_wl = inspect_readiness(repo, doc_wl)
+            self.assertTrue(rep_wl.hdr_enabled)
+            self.assertTrue(rep_wl.wayland_enabled)
+            self.assertFalse(rep_wl.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_wl.items))
+
+            # Gamescope --hdr-enabled also satisfies the HDR surface requirement.
+            (repo / "run.conf").write_text(f"GAME={game}\nVICTORY_HDR=1\n", encoding="utf-8")
+            doc_gs = RunConfDocument.load(repo)
+            rep_gs = inspect_readiness(repo, doc_gs, gamescope_hdr=True)
             self.assertTrue(rep_gs.hdr_enabled)
-            self.assertTrue(any(item.step_id == "disable_hdr" for item in rep_gs.items))
+            self.assertFalse(rep_gs.hdr_missing_surface)
+            self.assertFalse(any(item.step_id == "enable_wayland_for_hdr" for item in rep_gs.items))
 
     def test_portal_game_dir_rejected_and_mesa_inst_stamp_avoids_mtime_false_stale(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

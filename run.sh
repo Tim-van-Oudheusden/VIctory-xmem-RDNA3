@@ -238,6 +238,7 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
     unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_XESS VICTORY_XESS_HOST VICTORY_XESS_MV \
       VICTORY_XESS_JITTER VICTORY_XESS_LOG VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
+      VICTORY_ULTRAWIDE VICTORY_HUD_SCALE \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
       VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
     if [ "$bench_profile" = buildwatch ]; then
@@ -268,6 +269,8 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
 fi
 source "$root/tools/ui-plane-default.sh"
 ui_plane_default "$mode" "$bench"
+source "$root/tools/display-env.sh"
+display_env_apply "$mode"
 if [ "${VICTORY_FIDELITYFX_FRAMEGEN:-}" = 1 ] && [ "$mode" = play ] && [ ! -f "$root/deps/fsr4/amd_fidelityfx_framegeneration_dx12.dll" ]; then
   stop "frame generation is not installed" "Run ./setup.sh fsr4 in $root, then start again. (Or take VICTORY_FIDELITYFX_FRAMEGEN out of run.conf.)"
 fi
