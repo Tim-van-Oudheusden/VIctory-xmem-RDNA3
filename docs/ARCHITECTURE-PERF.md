@@ -6073,3 +6073,50 @@ Branch `fix/tree-lod-popping` off `unstable` (`4c130877`), measured on RX 7900 X
 | `play-20261211-002909.log` (Round 3 user playtest, `samples-20261211-002910.csv`, 42 × 5 s windows, 6,119 mean draws) | Manual play (Shoeless Keys / Catalan Key) | **49.4** | worst-10% 42.4 | **20.2** (49.5 fps) | 0 dropped | — | 410,630 / **0** | 147 (flat final 30 s) |
 
 - **What the expectation got wrong:** Expected the `fn_de1d20` + ctor `0x0f0f` fix to close the distant 1-frame tree handoff blank and the HWRT Template B per-lane callback + 30-shader `R32_UINT` fixes to eliminate the `16×8` foliage shadow tile flickering. Neither visual artifact was eliminated in live playtest despite fixing proven bugs in both code paths; performance improved slightly (`45.6 → 46.4 fps`, `0.1%` low `16.4 → 23.0 fps`, `>50 ms` `7 → 2`).
+
+
+## 2026-12-11 — Wave 1 Quick Wins & Bugfixes (`feat/wave1-quick-wins`, Plan 01)
+
+Branch `feat/wave1-quick-wins` off `unstable` (`9971227d`), **zero `RADV_BUILD_ID` bump, zero `VICTORY_SHADER_SOURCE_HASH` bump, zero pipeline rewarm** (`a8991d716c084a93` preserved across all 99,929 pipelines).
+
+### Changes
+
+1. **Early Pipeline Warm, `.pso` RAM Preloader, Crash-Poison Tracking & RSS-Gated Heavy Compiles (`config/early-pipelines.seed.txt`, `apps/victory/src/{main,warm,run}.rs`, `crates/victory-gpu/src/{host.rs,pipeline/{prepared,make,library,known}.rs}`, `run.sh`, `launcher/`):**
+   - Shipped `config/early-pipelines.seed.txt` (`6,139` verified 32-hex pipeline keys ordered by `first-use-x.txt` → `first-use-s.txt` → `early-pipelines.txt`) merged with learned `early-pipelines.txt` (protected by `early-pipelines.lock`).
+   - Fixed `warm.rs` `--used` / `--again` selection (`select_pipelines`), added `--all` (`VICTORY_WARM_ALL=1` / `VICTORY_WARM=all`), scoped end-of-run missing check to the active set, restricted `prune_sets` to full runs, and added persistent 3-strike crash-poison tracking via `warm-state.txt`.
+   - Defaulted `./run.sh warm` and startup prewarm to `--used` (`6,139` early pipelines instead of `99,929` synchronously), launching an idle background `um-warm-rest.service` (`Nice=19`, `CPUSchedulingPolicy=idle`, opt-out `VICTORY_WARM_REST=0`) after clean non-benchmark exits to warm the remaining tail; Xmemlauncher readiness reports `"Ready (fast start)"` + background tail status.
+   - Added background `.pso` RAM preloader (`victory-pso-preload`, up to `256 MiB` scaled down on low-RAM hosts, off-thread blake3 verification, evict-on-first-use + 60 s idle / memory-pressure trim, opt-out `VICTORY_PSO_PRELOAD=0`).
+   - Added RSS + container-size gated `HeavyGate` (`HEAVY_CONTAINER_BYTES = 48 KiB`, RAM tiers `<=24G: 2`, `<=40G: 4`, `>40G: 8`, 2 GiB reserve + 75% working-set ceiling, 30 s starvation guard) on cold pipeline compiles.
+2. **FrameGen HDR Swapchain Format Mismatch on `ResizeBuffers` (`crates/victory-gpu/src/{framegen,host}.rs`, PengVIn `#1957`):**
+   - Added `Presentation::on_format_or_size_changed` + `reset_for_format_or_size` dropping cached `Direct`/UI surfaces on resize and invalidating FFX generator state on format change; recreated presenter when AMD FFX proxy swapchain format changes (`p.framegen.is_some() && p.format != format`) and reset `direct_composer` alongside `composer`.
+3. **FSR 4 Pre-Exposure Scale Guard (`crates/victory-hle/src/modules/fidelityfx.rs`, PengVIn `#1378`):**
+   - Added `effective_pre_exposure` scaling `dispatch.settings[3]` by `9.6 / 1024.0` whenever the title binds its `-10 EV` 1×1 exposure texture (`resources[3] != null`), while passing `pre_exposure` unchanged when `exposure` is unbound.
+4. **Pool 2 + Transient Page Expansion (>1440p) + Even Render-Size Clamp (`crates/victory-loader/src/{near,pool_sizes,resolution}.rs`, `apps/victory/src/{fsr,run}.rs`, `crates/victory-gpu/src/host/panel.rs`, `run.conf.default`, `launcher/`, PengVIn `#1802`/`#1772`/`#1374`):**
+   - Added Windows ±1.5 GiB near-image allocator (`near.rs`), automatic Pool 2 (`0x6186268`/`0x61862b8`, up to `4095 MiB`, `3223 MiB` at native 4K) and transient page expansion (`0x1d488ac`, up to `4095 MiB`, relocating the `>16,384`-page pointer array across all 4 `lea` sites in `ARRAY_USES`), and even render-size clamping (`OWN_SIZE` `0x7e947b` + `FSR_SIZE` `0x28ef6c8`, applied after `apply_asked`/`apply_output`).
+   - Lifted `7ea84bb1`'s `0.67` 4K `VICTORY_RENDER_SCALE` cap (unlocking native 4K, fixing `#1017` properly) and updated launcher/F1 advisories (`16 GiB+ VRAM recommended at 4K`).
+5. **Remove Obsolete Indirect Batch Limits (`crates/victory-gpu/src/{indirect.rs,indirect/batch.rs}`, PengVIn `#1976`):**
+   - Removed the obsolete `GROUPS = 1u << 20` total-group dispatch cap and `MOST_DRAW = 1u << 23` single-draw vertex cap from both `SOURCE` and `RECORD` (kept byte-identical), rejecting invalid `y/z > 65535` dispatches cleanly to `(0, 0, 0)` with 0 budget cost and saturating `cost` overflow-safely against `BUDGET`.
+6. **RDNA 4 `radv_gfx12_hiz_wa=partial` Default & `#2087` `DISCARD` Audit (`run.sh`, `README.md`, PengVIn `f0370ca6d`):**
+   - Exported `radv_gfx12_hiz_wa=partial` by default (opt-out `VICTORY_GFX12_HIZ_WA=0`, respects user env var; no-op on RDNA 2/3).
+   - Audited `crates/victory-gpu/src/{list,waits}.rs`: `VIctory-xmem` runs over D3D12/`vkd3d-proton` with zero `D3D12_TEXTURE_BARRIER_FLAG_DISCARD` / `VK_IMAGE_LAYOUT_UNDEFINED` transitions, and live 4K + 1440p shoreline screenshots showed zero `#1578` water-fringe corruption; `#2087` discard-zero hook confirmed N/A.
+7. **In-Place 3-Bug Weather Schedule Fix (`crates/victory-loader/src/weather.rs`, `apps/victory/src/run.rs`, `run.conf.default`, `launcher/`, PengVIn `#1209`):**
+   - Added `VICTORY_WEATHER=fix` (`WeatherMode::Fix`) fixing shifted `hold_until` + `time_offset` (`+0x2371de8`, `+0x2371c83`, `+0x2371ce8`, `+0x2370e5a`), day-0 unsigned underflow (`+0x2370f28`), and `CLEAR_WEATHER_TYPE_PERSIST` (`+0x3eb8516`) with Windows `RtlAddFunctionTable` unwind metadata, while preserving stock default `game` and backwards-compatible `varied` (Darner / VI-Patch).
+
+### Offline Verification (`0` failures across all suites)
+
+- `bash -n run.sh`, all 7 `tools/test-*.sh`, `launcher/tests` (`110/110`), portable Rust (`victory-core` 45 + `victory-formats` + `victory-shader` 322), Windows Wine suites: `victory-loader` (`129/129`), `victory-hle` (`265/265`), `victory` (`33/33`), `victory-gpu` (`633/633`, including real-GPU execution on RX 7900 XT of `warp_allows_large_draws_and_multi_axis_dispatches_within_budget`, `host_batch_passes_pass_their_check`, `card_runs_wide_indirect_dispatches`), UM card test (`pages_move_between_ram_and_card_with_their_bytes` passed), and 15/15 retail PE byte-for-byte site checks against `game_scarlett_master.exe`.
+- `./run.sh warm` (`--used` default, `local/run/warm-wave1-used.log`): completed in **7 s**, `6139/6139` early pipelines ready (`99929/99929` total preserved, `0` failed, `0` poisoned, cache key `a8991d716c084a93` unchanged).
+
+### Measured Runs (RX 7900 XT 20 GB, HWRT on, `BENCH_NO_RESTART=1`, `./tools/sample.sh` armed)
+
+| Run | Mode / Scope | Avg FPS | 1% / 0.1% low | Median / p99 ms | >50 / >100 ms | Peak VRAM | Mean Draws | HWRT losses |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `20261211-001957-rt-buildwatch` (Baseline `9971227d`) | 2-min BuildWatch 1440p FSR 4 Q `downtown` (90 s, 4,178 f) | 46.4 | 30.8 / 23.0 | 20.9 / 32.5 | 2 / 0 | 14.6 GB | 6,395 | 0 |
+| `20261211-012422-rt-buildwatch` (Wave 1, `play-wave1-buildwatch.log`, `samples-20261211-012423.csv`) | 2-min BuildWatch 1440p FSR 4 Q `downtown` (90 s, 4,059 f) | 45.1 (`46.3` over 25×5 s) | **32.3 / 25.8** | 21.9 / **30.9** | **1 / 0** (max 53.7 ms) | 14.7 GB | 7,139 (+744) | **0** (29.22M) |
+| `20261211-012105-rt-conf` (Wave 1 `#1017` Native 4K, `play-wave1-native4k.log`, `samples-20261211-012106.csv`) | 2-min Native 4K (`3840×2160`, `VICTORY_RENDER_SCALE=1.0`, FSR off) `downtown` (90 s, 2,406 f) | **26.7** | **21.2 / 16.3** | 37.3 / 47.1 | 12 / **0** (max 62.0 ms) | 16.7 GB | ~6,789 | **0** (17.65M) |
+
+- **Expected vs measured:**
+  - **Native 4K (`#1017`):** Passed cleanly past frame 64 (`0` `int3` crashes, `0` `>100 ms` spikes, `16.7 GB` steady peak VRAM): patched Pool 2 to `3223 MiB`, transient pages to `1498 MiB` (23,968-page array relocated to `0x6fffecc90000`), and both upscalers' even render size.
+  - **`.pso` preloader:** Preloaded `1,822–1,894` early `.pso` blobs (`256 MiB`) into RAM in `1.97–2.08 s` during startup; BuildWatch 1440p lows improved (`1%` `30.8 → 32.3 fps`, `0.1%` `23.0 → 25.8 fps`, `p99` `32.5 → 30.9 ms`, `>50 ms` `2 → 1`). The `-1.0 ms` raw median difference (`20.9 → 21.9 ms`) tracks `+744` mean draws/frame (`~0.89 ms` at `1.2 ms / 1k` draws).
+  - **What the expectation got wrong:** Expected FSR 4 pre-exposure scaling (`9.6 / 1024.0`) to engage on BuildWatch FSR 4 Quality runs; the live `first_dispatch` log showed `exposure=false` (`backing_extents[3]=None`, `title_pre_exposure=1.0`, `pre_exposure=1.0`) because `VIctory-xmem` leaves the retail FidelityFX constructor's `AUTO_EXPOSURE` flag (`+0x56d9cdc`) untouched (`flags=0x29`). `effective_pre_exposure` therefore passed `1.0` unchanged (preserving clean exposure) and stands ready to scale by `9.6 / 1024.0` whenever `resources[3]` is bound.
+

@@ -585,14 +585,15 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
 | `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
-| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native at `2560x1440` and below; at `3840x2160`, scales above `0.67` exceed the title's 2,199 MiB render-target heap and fall back to `2/3`) |
+| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native; internal render sizes above `2560x1440` automatically expand Pool 2 and transient page budgets — 16 GiB+ VRAM recommended at 4K) |
+| `VICTORY_POOL2_MB=<MB>`, `VICTORY_TRANSIENT_MB=<MB>` | Manual overrides for the title's Pool 2 (`2199`–`4095` MiB) and transient page pool (`710`–`4095` MiB, auto-relocating the transient page pointer array above `1024` MiB); normally sized automatically when internal render resolution exceeds `2560x1440` |
 | `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_HW_RT=0` | Force software ray tracing fallback (default `1`: DXR 1.1 hardware ray tracing on RDNA 2/3/4, with automatic software fallback if the GPU lacks DXR 1.1; see [docs/HWRT.md](docs/HWRT.md)) |
 | `VICTORY_BVH_HARDWARE=0` | Software ray tracing without the card's own node test |
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
-| `VICTORY_WEATHER=game\|varied` | Optional Darner / VI-Patch weather cycle for build 1.0.2.1. Game (default) follows stock story and seasons; varied cycles all weather types. Restart required; ignored for benchmark runs/routes. |
+| `VICTORY_WEATHER=game\|fix\|varied` | Optional weather fixes for build 1.0.2.1. `game` (default) leaves stock weather untouched; `fix` repairs the title's 3 schedule bugs in place while preserving story and seasons (PengVIn `#1209`); `varied` cycles all weather types on the game clock (Darner / VI-Patch). Restart required; ignored for benchmark runs/routes. |
 | `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=1` | Enable dynamic 64 KiB page residency migration between RAM and VRAM (off by default: static 2 MiB VRAM pools `1w`/`5w` stay on VRAM via `VICTORY_STATIC_VRAM`, while disabling dynamic 64 KiB moves removes `anchor_va` GPU stalls and CPU touch waits) |
 | `VICTORY_STATIC_VRAM=0` | Keep static write-combined pools (`1w`/`5w`) as 64 KiB paged pools instead of contiguous 2 MiB-aligned VRAM allocations when card room has at least 2 GiB headroom |
@@ -611,7 +612,11 @@ VICTORY_FRAME_INTERVAL_MS=10
 | `VICTORY_PRESENT_PACE=0` | On by default. Paces each non-framegen `Present` against the prior presented frame's GPU landing (after submitting the current frame's copy list) to prevent back-to-back 2x frame-time combs while keeping the GPU fed |
 | `VICTORY_SKIP_BINK=1` | Legacy alias for intro-only skipping (`all` also falls back to intro-only). Broad skipping can crash in-game videos (#358); prefer `VICTORY_SKIP_INTRO=1`. Off by default |
 | `VICTORY_SKIP_INTRO=1` | Skip only the intro movie, straight to the menu (the other movies play) |
-| `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
+| `VICTORY_WARM=0\|all` | `0`: open the game without preparing pipelines first (made at first use). Unset: warms the early-use startup subset (`config/early-pipelines.seed.txt` + learned `early-pipelines.txt`) before play, leaving the tail for idle background warming. `all`: warm the entire catalog synchronously |
+| `VICTORY_WARM_ALL=1` | With `./run.sh warm`: warm the entire pipeline catalog instead of the default early-use subset (`--used`) |
+| `VICTORY_WARM_REST=0` | Disable the idle (`Nice=19`, `CPUSchedulingPolicy=idle`) background `um-warm-rest.service` tail-warming job launched after a clean non-benchmark play exit |
+| `VICTORY_PSO_PRELOAD=0` | Disable background RAM preloading of early `.pso` blobs (up to 256 MiB, scaled down on low-RAM hosts) during game startup |
+| `VICTORY_GFX12_HIZ_WA=0` | Opt out of the default `radv_gfx12_hiz_wa=partial` RDNA 4 (GFX12) HiZ workaround exported by `run.sh` (no-op on RDNA 2/3; any explicit `radv_gfx12_hiz_wa` env var always wins) |
 | `VICTORY_MESH_ONE_DIM=0` | Indirect mesh records with a zero second or third count run no group, as before (beaches shaded black). By default they run as their first count alone |
 | `VICTORY_THIN_URGENT=0` | Lists the title submitted wait behind lists still being recorded, as before. By default they are translated first |
 | `VICTORY_DSTORAGE_ORDER=fair`, `VICTORY_DSTORAGE_WAKE=all` | DirectStorage shares its workers between queues and wakes them all for a read, as before. By default the oldest batch goes first and one worker wakes for each read |
@@ -748,6 +753,7 @@ taken from there. Those carry work from [Vertex](https://github.com/proneonn/Ver
 [victory-linux-perf](https://github.com/zocram4cc/victory-linux-perf) by zocram4cc and AscilCH.
 
 Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
+The optional weather schedule fix (`VICTORY_WEATHER=fix`), Pool 2 / transient page expansion, even render-size clamp, FSR 4 pre-exposure scaling, FrameGen HDR resize handling, indirect batch limit cleanup, early pipeline warming / `.pso` preloading / RSS compile gating, and RDNA 4 `radv_gfx12_hiz_wa=partial` default incorporate fixes and designs ported from [PengVIn](https://github.com/lobomfz/PengVIn) (GPL-3.0-or-later, including leads from [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)).
 The optional varied weather cycle (`VICTORY_WEATHER=varied`) is adapted from [Darner](https://github.com/tyr0nsur/Darner) (GPL-3.0, building on CNF-Larp and [ZiZc3's VI-Patch](https://github.com/ZiZc3/VI-Patch)).
 [THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
 
