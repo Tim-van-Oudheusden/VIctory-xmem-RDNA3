@@ -148,3 +148,36 @@ From `VictoryArch/shaders/replace/a1b20bc47e3c9597.compute.hlsl`:
 ## Provenance & Attribution Notes
 
 If any code from `VictoryArch` (`https://git.gtahub.st/VictoryArch/VictoryArch`, GPL-3.0-or-later) or upstream `larp` (`v1.2.2`, GPL-3.0-or-later) is ported in follow-up commits, keep commit attribution and `-x`/provenance notes matching the original authors (`VictoryArch`, `Arno`, `Kal0s-design`, `owsware`, `Sanjeev Kumar`, `unluckiestly`, `aptenstudio`, `c4k3ss`, `gamingwithhomie`, and upstream `larp` PR numbers).
+
+---
+
+## Implemented on this branch (`investigate/trees-shadows-victoryarch`)
+
+The following offline-verifiable fixes from this audit have been implemented on `investigate/trees-shadows-victoryarch` (translator cache key bumped: `FORK_TRANSLATOR_REVISION` `17 -> 18`):
+
+1. **HWRT ray-query, callback, heap-TLAS, and instance-flag safety (`crates/victory-shader`, `crates/victory-gpu`):**
+   - `ray_valid` + `safe_tmin` guard before `dx.op.rayQuery_TraceRayInline` in `crates/victory-shader/src/emit/rayquery.rs`: skips traversal and returns a clean miss (`CommittedHitSentinel = 0`, `CommittedRayT = tmax`, unchanged accumulators) when `safe_tmin >= tmax`, `tmin`/`tmax` or any `origin`/`dir` component is NaN, or a dynamic heap TLAS slot fails validation; clamps ordered negative `tmin` to `0.0` while preserving separate inactive-lane `active_mask` pre-loop state.
+   - `65,535` (`0xFFFF`) candidate-callback pass cap calling `ray_query_abort` in `emit_ray_query` when `q.callback.is_some()`.
+   - De-widened `st.wide` / `st.helped` branches inside `self.rq.callback_blocks` (`crates/victory-shader/src/emit/lower.rs::exit_with_sample_coverage`) so lifted candidate callbacks never force wave-wide or quad-wide branch decisions across lanes with independent candidates `[inference: direct candidate for #1038 Issue 1 16×8 foliage shadow tile flickering]`.
+   - Heap-TLAS structure validation (after `VictoryArch` `d6fd4bf` / Arno): reserves `VIEW_STRUCTURE` (`1 << 28`) in the heap strides/flags table (`VIEW_STRIDE_BITS = (1 << 28) - 1`), tracks it continuously via `HostHeap::note_tlas_slot` / `set_structure_flag` / `keep_inner`, and reads it via a dedicated lightweight root SRV `SLOT_VIEW_FLAGS` (`t251`, `draw.rs::heap_view_flags`) without triggering `heap_buffer_pass` or `tiles::BY_INDEX`.
+   - Masks non-D3D12 instance flag bits (`d3.y &= 0x0FFFFFFFu;`) in `REMAP_HLSL` (`crates/victory-gpu/src/hwrt.rs`, after `VictoryArch` `rt_instances.hlsl`).
+2. **Software BVH grazing-ray fix (`crates/victory-shader`, ported from `VictoryArch` `138445d`):**
+   - Adds `FAR_SLACK = 3.576_279_5e-7` (`2 * gamma_3`, Ize JCGT 2013) to `emit/intersect.rs::bvh_boxes` and its CPU model `bvh.rs::boxes`, plus grazing-ray unit tests.
+3. **Dense `CB_SHADER_MASK` pixel color-output routing (`crates/victory-shader`, ported from `VictoryArch` `d2334f6` / `larp#3260 + #3261`):**
+   - Parses `PS_CB_SHADER_MASK` (`0x13c` in FSSM, `r(9)` in FSPX) into `StageIo::Ps.cb_shader_mask` and routes `Target::Color(n)` through `color_outputs()` when exports are densely packed `mrt0..mrt<N-1>` across enabled targets, plus `color_output_tests`.
+4. **Null UAV channel-class & raw-buffer matching (`crates/victory-gpu`, ported from `VictoryArch` `eab4d21` / Kal0s-design + `dfd23d1` / Sanjeev Kumar):**
+   - Matches null UAV buffer mode (`R32_TYPELESS` + `D3D12_BUFFER_UAV_FLAG_RAW` for raw/structured/undescribed views) and channel class (`R32_FLOAT` for float/UNORM/SNORM/depth/typeless views, `R32_UINT` for integer/unknown/BC views) in `crates/victory-gpu/src/descriptor/host.rs`, plus unit tests.
+
+### Offline verification completed on headless server
+- Native Linux portable Rust test suites: `victory-core` (45/45), `victory-formats` (85/85), `victory-game` (4/4), `victory-pe` (32/32), `victory-pipeline` (7/7), `victory-shader` (328/328) — **0 failures**.
+- Shell syntax (`bash -n`) and `launcher/tests` (109/109) — **0 failures**.
+- Windows MSVC release cross-builds (`x86_64-pc-windows-msvc`): `victory` binary + `victory-gpu`, `victory-hle`, `victory-loader`, and `victory` bin test executables all compiled and linked with **0 new warnings**.
+
+### Next steps for the GPU / display machine
+1. Check out `investigate/trees-shadows-victoryarch`, rebuild (`PKG=victory ./build.sh build`), and run Wine unit tests (`victory_gpu`, `victory_hle`, `victory_loader` — including the new null-UAV and `REMAP_HLSL` tests).
+2. Because `FORK_TRANSLATOR_REVISION` bumped `17 -> 18`, re-translate and re-warm shaders before playtesting:
+   ```sh
+   ./run.sh shaders && ./run.sh warm
+   ```
+3. Visually verify `#1038` Issue 1 (Shoeless Keys foliage shadow `16×8` tile flickering) with `VICTORY_HW_RT=1` and A/B test `VICTORY_HW_RT=0` (software BVH with `FAR_SLACK`). Also check whether `PS_DecorationBlend_*` (mirror makeup) renders cleanly.
+4. For `#1038` Issue 2 (1-frame distant tree impostor -> 3D vanish), continue the title-binary / GPU visibility investigation in Step 3 above.
