@@ -10513,7 +10513,8 @@ impl HwRtManager {
             let gpu_mib = if gpu_decode && b.is_rehydrate && ib != 0 && tris > 0 {
                 // Validate the 8-byte meshlet header before dispatching GPU decode
                 // so unreadable/corrupt headers fall back cleanly and every shader
-                // load is bounded to `src_bytes <= sh.left(ib)`.
+                // load is bounded to `src_bytes <= sh.reach(ib)` (contiguous mapped
+                // UM reach across loose 4 MiB windows).
                 read_title(ib, 8).and_then(|hdr| {
                     let w0 = u32::from_le_bytes(hdr[0..4].try_into().ok()?);
                     let w1 = u32::from_le_bytes(hdr[4..8].try_into().ok()?);
@@ -10526,12 +10527,12 @@ impl HwRtManager {
                     let min_bytes = vi_off.checked_add(4)?;
                     let sh = crate::shadow::find(ib, min_bytes)?;
                     let host_ib = sh.gpu(ib);
-                    let left = sh.left(ib);
-                    if !sh.in_place() || host_ib == 0 || !host_ib.is_multiple_of(4) || left < min_bytes {
+                    let reach = sh.reach(ib);
+                    if !sh.in_place() || host_ib == 0 || !host_ib.is_multiple_of(4) || reach < min_bytes {
                         return None;
                     }
-                    let src_bytes = (left.min(0x7FFF_FFFC) as u32) & !3u32;
-                    let refresh_len = left.min(vi_off.saturating_add(u64::from(num_meshlets) * 256));
+                    let src_bytes = (reach.min(0x7FFF_FFFC) as u32) & !3u32;
+                    let refresh_len = reach.min(vi_off.saturating_add(u64::from(num_meshlets) * 256));
                     sh.refresh(list, ib, refresh_len);
                     list.keep(&sh.buffer);
                     Some((host_ib, src_bytes))
@@ -10656,7 +10657,7 @@ impl HwRtManager {
                 let hdr_va = vertex_buffer - 0x20;
                 let sh = crate::shadow::find(hdr_va, total)?;
                 let hdr_gpu = sh.gpu(hdr_va);
-                if hdr_gpu == 0 || !hdr_gpu.is_multiple_of(4) || sh.left(hdr_va) < total {
+                if hdr_gpu == 0 || !hdr_gpu.is_multiple_of(4) || sh.reach(hdr_va) < total {
                     return None;
                 }
                 Some((sh, hdr_gpu, total))
