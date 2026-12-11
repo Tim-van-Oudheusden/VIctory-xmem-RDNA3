@@ -274,9 +274,10 @@ step_mesa() {
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
       -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
-      -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+      -Dvideo-codecs= -Dvulkan-layers= -Dtools= -Dvalgrind=disabled
   fi
-  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}"
+  # Release builds do not need optional Valgrind instrumentation; reset stale build caches too.
+  logged mesa meson configure "$b" --prefix "$deps/mesa-inst" -Dradv-build-id="${RADV_BUILD_ID[0]}" -Dvalgrind=disabled
   echo "building mesa"
   logged mesa meson install -C "$b"
   if [ -f "$deps/mesa/.git/um-stamp" ]; then
