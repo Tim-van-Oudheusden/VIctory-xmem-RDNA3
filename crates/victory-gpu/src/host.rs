@@ -2319,11 +2319,30 @@ impl JointBefore {
     }
 }
 
+/// Wine's D3D12 backend supports RADV-specific barrier optimizations.
+pub(crate) fn is_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: look up an export in the already-loaded ntdll.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null()
+                && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
+}
+
 /// Whether the host runtime accepts `RENDER_TARGET` / `DEPTH_STENCIL_*`
 /// access flags inside a `D3D12_GLOBAL_BARRIER` (vkd3d-proton/RADV: yes,
 /// keeping narrow CB/DB flush scoping; native Windows `D3D12Core.dll`: no,
 /// rejects with `E_INVALIDARG`, requiring `D3D12_BARRIER_ACCESS_COMMON`).
 fn global_rt_ds_access_supported(host: &Host) -> bool {
+    // Native D3D12 rejects this access combination. Do not record an
+    // invalid probe that also leaves errors in the debug message queue.
+    if !is_wine() {
+        return false;
+    }
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         let probe = (|| -> windows::core::Result<()> {
