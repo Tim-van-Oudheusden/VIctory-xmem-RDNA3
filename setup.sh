@@ -23,6 +23,7 @@ D3DCOMPILER=(https://raw.githubusercontent.com/mozilla/fxc2/9aba9b11079303d5577e
 FSR4=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll aad4fccccb29084a655f9a4f9f613bd22c8c03fb4a0f8840148cc6543b4ccace)
 FSR4_FG=(https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/v2.4.0/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll e6843252f58b0341a0d80f6a20bc0d840643ee95bc48c22cac08745344577bb6)
 FSR4_DRIVER=(https://loathingKernel.github.io/proton-upscalers/amdxcffx64_v4.1.1_398EA93C15D554EFB7ECE1F4CD057554.xz 4e7dc37aebea3a90e3d3cc43e24cb2b54176b2535315f20dbe63b3b7cfc56b1e)
+XESS=(https://raw.githubusercontent.com/intel/xess/v3.0.2/bin/libxess.dll 251659dd84a3e84de67c886a4186e01f3eca49b00641906fe38bb6b807e5d5b7)
 
 logged() {
   local log=$deps/$1.log
@@ -387,13 +388,17 @@ step_fsr4() {
   if [ -d "$sys" ]; then install -m 644 "$deps/fsr4/system32"/*.dll "$sys/"; fi
 }
 
+step_xess() {
+  fetch "${XESS[@]}" "$deps/xess/libxess.dll"
+}
+
 mkdir -p "$deps"
 export PATH=$deps/venv/bin:$PATH
 if (( $# == 0 )); then set -- sdk dlls mesa vkd3d wine prefix victory; fi
 step_tools "$@"
 for step in "$@"; do
   case "$step" in
-    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4) "step_$step";;
-    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4]..."; exit 1;;
+    sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess) "step_$step";;
+    *) echo "usage: setup.sh [sdk|dlls|mesa|vkd3d|wine|prefix|victory|fsr4|xess]..."; exit 1;;
   esac
 done

@@ -292,6 +292,37 @@ _CURATED: dict[str, SettingMeta] = {
         default_label="Default (Off)",
         choice_labels={"0": "Off", "1": "On — Route game's upscaler to FSR 4"},
     ),
+    "VICTORY_XESS": SettingMeta(
+        key="VICTORY_XESS",
+        title="Intel XeSS Upscaling",
+        group="Upscaling & Display",
+        summary=(
+            "Renders the 3D scene at a scaled resolution and upscales it with Intel XeSS Super Resolution "
+            "(DP4a kernels on AMD RDNA 2/3/4, Intel Arc, and NVIDIA). Requires './setup.sh xess' once; "
+            "overrides FSR 4 when enabled."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "aa": "Native AA — Full resolution anti-aliasing (1.0×)",
+            "ultra-quality": "Ultra Quality — Highest detail upscaling (1.3×)",
+            "quality": "Quality — Sharp image with solid FPS boost (1.5×)",
+            "balanced": "Balanced — Good balance of sharpness and FPS (1.7×)",
+            "performance": "Performance — Higher FPS, softer fine detail (2.0×)",
+        },
+        impacts=("FPS: High", "Requires ./setup.sh xess"),
+    ),
+    "VICTORY_XESS_HOST": SettingMeta(
+        key="VICTORY_XESS_HOST",
+        title="Use Intel XeSS for Built-in Upscaler",
+        group="Upscaling & Display",
+        summary=(
+            "Replaces the game's built-in console upscaler with Intel XeSS at the game's own internal sizes "
+            "(works on Series S 720p -> 1080p too; requires './setup.sh xess')."
+        ),
+        default_label="Default (Off)",
+        choice_labels={"0": "Off", "1": "On — Route game's upscaler to XeSS"},
+        impacts=("Requires ./setup.sh xess",),
+    ),
     "VICTORY_RENDER_SCALE": SettingMeta(
         key="VICTORY_RENDER_SCALE",
         title="Built-in Render Scale (Native Resolution)",

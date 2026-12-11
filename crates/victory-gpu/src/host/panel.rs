@@ -881,25 +881,35 @@ impl Upscaler {
     }
 }
 
-/// From the switches the loader applies: `VICTORY_FSR` (FSR 4 to the output at its
-/// preset's scale), else the title's own upscaler at `VICTORY_RENDER_SCALE`
-/// (0.5 to 1.0; 2/3 without it, the title's Series X default), served by
-/// FSR 4 with `VICTORY_FSR_HOST=1`.
+/// From the switches the loader applies: `VICTORY_XESS` / `VICTORY_FSR`
+/// (XeSS or FSR to the output at its preset's scale), else the title's own
+/// upscaler at `VICTORY_RENDER_SCALE` (0.5 to 1.0; 2/3 without it, the title's
+/// Series X default), served on the host with `VICTORY_XESS_HOST=1` or
+/// `VICTORY_FSR_HOST=1`.
 fn upscaler() -> &'static Upscaler {
     static IT: OnceLock<Upscaler> = OnceLock::new();
     IT.get_or_init(|| {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let (_label, short_label) = crate::external::upscaler_label();
-        let fsr = |scale, short_tier| Upscaler {
+        let preset = |scale, short_tier| Upscaler {
             scale,
             short: Box::leak(format!("{short_label} {short_tier}").into_boxed_str()),
         };
+        match var("VICTORY_XESS").as_deref() {
+            Some("aa") => return preset(1.0, "AA"),
+            Some("ultra-quality") => return preset(1.0 / 1.3, "UQ"),
+            Some("quality") => return preset(2.0 / 3.0, "Q"),
+            Some("balanced") => return preset(1.0 / 1.7, "B"),
+            Some("performance") => return preset(0.5, "P"),
+            _ => {}
+        }
         match var("VICTORY_FSR").as_deref() {
-            Some("quality") => fsr(2.0 / 3.0, "Q"),
-            Some("balanced") => fsr(1.0 / 1.7, "B"),
-            Some("performance") => fsr(0.5, "P"),
+            Some("quality") => preset(2.0 / 3.0, "Q"),
+            Some("balanced") => preset(1.0 / 1.7, "B"),
+            Some("performance") => preset(0.5, "P"),
             _ => {
-                let host = var("VICTORY_FSR_HOST").as_deref() == Some("1");
+                let host = var("VICTORY_XESS_HOST").as_deref() == Some("1")
+                    || var("VICTORY_FSR_HOST").as_deref() == Some("1");
                 Upscaler {
                     scale: var("VICTORY_RENDER_SCALE")
                         .and_then(|v| v.parse::<f32>().ok())

@@ -605,7 +605,12 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Its size, if not the screen's |
 | `VICTORY_FSR=quality` | FSR 4 (`quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh fsr4` |
 | `VICTORY_FSR_SHARPNESS=0.0` | FSR RCAS sharpening strength (`0.0` to `1.0`, off at `0.0`) |
-| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` is off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native; internal render sizes above `2560x1440` automatically expand Pool 2 and transient page budgets — 16 GiB+ VRAM recommended at 4K) |
+| `VICTORY_XESS=quality` | Intel XeSS Super Resolution (`aa`, `ultra-quality`, `quality`, `balanced`, `performance`) to the `VICTORY_OUTPUT` size, after `./setup.sh xess`. Overrides `VICTORY_FSR` when set and runs via DP4a compute kernels on AMD RDNA 2/3/4, Intel Arc, and NVIDIA GPUs |
+| `VICTORY_XESS_HOST=1` | Without `VICTORY_XESS`: Intel XeSS serves the title's own upscaling at its own sizes on any profile (works on Series S 720p to 1080p too, after `./setup.sh xess`) |
+| `VICTORY_XESS_DIR=<dir>` | Folder containing `libxess.dll` (set automatically by `run.sh` from `deps/xess/` after `./setup.sh xess`) |
+| `VICTORY_XESS_MV=<x,y>`, `VICTORY_XESS_JITTER=<x,y>` | Optional velocity and jitter scale multipliers for Intel XeSS (default `1,1`), useful if testing motion-vector or jitter sign orientation |
+| `VICTORY_XESS_LOG=<level>` | Forward Intel XeSS internal messages to the log (`debug`, `info`, `warn`, `error`, or `1` for `info`; off by default) |
+| `VICTORY_RENDER_SCALE=1.0` | Internal render scale for the title's built-in upscaler on Series X when `VICTORY_FSR` and `VICTORY_XESS` are off (`0.5` to `1.0`; unset is `2/3`, `1.0` renders true native; internal render sizes above `2560x1440` automatically expand Pool 2 and transient page budgets, 16 GiB+ VRAM recommended at 4K) |
 | `VICTORY_POOL2_MB=<MB>`, `VICTORY_TRANSIENT_MB=<MB>` | Manual overrides for the title's Pool 2 (`2199`–`4095` MiB) and transient page pool (`710`–`4095` MiB, auto-relocating the transient page pointer array above `1024` MiB); normally sized automatically when internal render resolution exceeds `2560x1440` |
 | `VICTORY_VRS=<mode>` | Opt-in hardware Variable Rate Shading (`off`, `native`, `opaque_1x2`, `opaque_2x1`, `blended`, `opaque_1x2_blended_1x2`, `opaque_1x2_blended_2x2`, `force_opaque_2x2`, `force_opaque_2x2_blended_2x2`; default `off`). Blacklisted draws (UI, MSAA, quad-mask, screen passes, UAV/discard/oMask/sample-rate shaders) always stay at `1x1` |
 | `VICTORY_MIP_DROP=0` | Drop the finest `0`, `1` or `2` streamed mip bands across all streamed textures (`0`: default full detail) |
@@ -795,6 +800,7 @@ taken from there. Those carry work from [Vertex](https://github.com/proneonn/Ver
 Parts of the benchmark route follow [ViceHook](https://github.com/0x000NULL/vicehook) (MIT).
 The optional weather schedule fix (`VICTORY_WEATHER=fix`), Pool 2 / transient page expansion, even render-size clamp, FSR 4 pre-exposure scaling, FrameGen HDR resize handling, indirect batch limit cleanup, early pipeline warming / `.pso` preloading / RSS compile gating, and RDNA 4 `radv_gfx12_hiz_wa=partial` default incorporate fixes and designs ported from [PengVIn](https://github.com/lobomfz/PengVIn) (GPL-3.0-or-later, including leads from [sov87/larp-weather-fix](https://github.com/sov87/larp-weather-fix)).
 The optional varied weather cycle (`VICTORY_WEATHER=varied`) is adapted from [Darner](https://github.com/tyr0nsur/Darner) (GPL-3.0, building on CNF-Larp and [ZiZc3's VI-Patch](https://github.com/ZiZc3/VI-Patch)).
+Intel XeSS Super Resolution support (`VICTORY_XESS`, `VICTORY_XESS_HOST`) uses reference work from [VIctory-INTEL](https://github.com/djesseazy/VIctory-INTEL) for XeSS dispatch and flag mapping and [larpcity/larp](https://github.com/larpcity/larp) for FidelityFX query handling.
 [THIRD-PARTY.md](THIRD-PARTY.md) has its notice and the other attributions.
 
 ## Licence

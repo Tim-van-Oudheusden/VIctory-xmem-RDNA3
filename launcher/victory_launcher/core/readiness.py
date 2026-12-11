@@ -95,6 +95,7 @@ class SetupPins:
     fsr4_sha256: str = ""
     fsr4_fg_sha256: str = ""
     fsr4_driver_sha256: str = ""
+    xess_sha256: str = ""
 
 
 @dataclass(frozen=True)
@@ -487,6 +488,7 @@ def parse_setup_pins(repo: Path) -> SetupPins:
         fsr4_sha256=_tok("FSR4", 1),
         fsr4_fg_sha256=_tok("FSR4_FG", 1),
         fsr4_driver_sha256=_tok("FSR4_DRIVER", 1),
+        xess_sha256=_tok("XESS", 1),
     )
 
 
@@ -857,6 +859,10 @@ class ReadinessReport:
     prefix_reason: str = ""
     fsr4_stale: bool = False
     fsr4_reason: str = ""
+    xess_exists: bool = False
+    xess_requested: bool = False
+    xess_stale: bool = False
+    xess_reason: str = ""
     shaders_stale: bool = False
     shaders_reason: str = ""
     warm_stale: bool = False
@@ -911,6 +917,9 @@ class ReadinessReport:
         )
         if fsr4_missing or self.fsr4_stale:
             steps.append("fsr4")
+
+        if (self.xess_requested and not self.xess_exists) or self.xess_stale:
+            steps.append("xess")
 
         if (not self.binary.exists or self.binary.is_stale) and "setup" not in steps:
             steps.append("build")
@@ -1075,10 +1084,19 @@ def inspect_readiness(
     fsr4_upscaler_exists = fsr4_upscaler.is_file()
     fsr4_framegen_exists = fsr4_framegen.is_file()
 
+    xess_dll = deps / "xess" / "libxess.dll"
+    xess_exists = xess_dll.is_file()
+
     fsr_eff, _ = doc.effective_value("VICTORY_FSR")
     fsr_host_eff, _ = doc.effective_value("VICTORY_FSR_HOST")
+    xess_eff, _ = doc.effective_value("VICTORY_XESS")
+    xess_host_eff, _ = doc.effective_value("VICTORY_XESS_HOST")
     fg_eff, _ = doc.effective_value("VICTORY_FIDELITYFX_FRAMEGEN")
-    fsr4_requested = bool(fsr_eff) or fsr_host_eff == "1"
+    xess_requested = (
+        bool(xess_eff and xess_eff.strip().lower() not in ("0", "off"))
+        or xess_host_eff == "1"
+    )
+    fsr4_requested = (not xess_requested) and (bool(fsr_eff) or fsr_host_eff == "1")
     framegen_requested = fg_eff == "1"
 
     binary = locate_victory_binary(repo, expected_source_id=expected_source_id)
@@ -1224,6 +1242,14 @@ def inspect_readiness(
         if bad_fsr4:
             fsr4_stale = True
             fsr4_reason = f"Pinned FSR 4 file(s) changed in setup.sh ({', '.join(bad_fsr4)}) — run ./setup.sh fsr4."
+
+    # --- 6b. Intel XeSS DLL freshness ---
+    xess_stale = False
+    xess_reason = ""
+    if pins.has_setup_sh and xess_exists and pins.xess_sha256:
+        if _file_sha256(xess_dll) != pins.xess_sha256:
+            xess_stale = True
+            xess_reason = "Pinned Intel XeSS library (libxess.dll) changed in setup.sh — run ./setup.sh xess."
 
     # --- 7. Translated shaders staleness ---
     shaders_stale = False
@@ -1600,6 +1626,47 @@ def inspect_readiness(
             )
         )
 
+    # 3b. Intel XeSS DLL
+    if xess_stale:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary=xess_reason,
+                action_label="Update XeSS",
+            )
+        )
+    elif xess_exists:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OK,
+                summary="libxess.dll matches setup.sh in deps/xess/.",
+            )
+        )
+    elif xess_requested:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.NEEDS_ACTION,
+                summary="Your run.conf enables Intel XeSS, but deps/xess/libxess.dll is missing.",
+                action_label="Install XeSS",
+            )
+        )
+    else:
+        items.append(
+            ReadinessItem(
+                step_id="xess",
+                title="Intel XeSS Super Resolution DLL",
+                status=StepStatus.OPTIONAL,
+                summary="Optional — install if you want Intel XeSS upscaling (works on AMD RDNA 2/3/4 via DP4a).",
+                action_label="Install XeSS",
+            )
+        )
+
     # 4. VIctory binary & victory.source freshness
     if not binary.exists:
         items.append(
@@ -1763,6 +1830,10 @@ def inspect_readiness(
         prefix_reason=prefix_reason,
         fsr4_stale=fsr4_stale,
         fsr4_reason=fsr4_reason,
+        xess_exists=xess_exists,
+        xess_requested=xess_requested,
+        xess_stale=xess_stale,
+        xess_reason=xess_reason,
         shaders_stale=shaders_stale,
         shaders_reason=shaders_reason,
         warm_stale=warm_stale,

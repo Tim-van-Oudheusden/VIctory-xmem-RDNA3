@@ -72,6 +72,17 @@ VICTORY_FSR_HOST=
 # label: FSR sharpening
 VICTORY_FSR_SHARPNESS=0.0
 
+# Intel XeSS Super Resolution to the output size (needs ./setup.sh xess; overrides
+# VICTORY_FSR when set; runs on AMD RDNA 2/3/4 via DP4a shaders).
+# choices: aa|ultra-quality|quality|balanced|performance
+# label: Intel XeSS upscaling
+VICTORY_XESS=
+
+# Intel XeSS for the title's own upscaling at its own sizes, any profile
+# (needs ./setup.sh xess; works on Series S 720p -> 1080p too).
+# label: Intel XeSS for the game's upscaler
+VICTORY_XESS_HOST=
+
 # Internal render scale for the game's built-in upscaler when VICTORY_FSR is off
 # (0.5 to 1.0; unset is 2/3, 1.0 renders true native; at 3840x2160 scales above
 # 0.67 automatically expand Pool 2 and transient page budgets — 16 GiB+ VRAM recommended).
