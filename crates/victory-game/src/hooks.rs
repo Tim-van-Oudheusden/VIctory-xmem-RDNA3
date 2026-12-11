@@ -49,6 +49,23 @@ pub struct GlobalTables {
     pub blocks: usize,
 }
 
+/// Global constant buffer 3 upload (`0x144e310f0`): during early boot, task
+/// `0x36cc186c` enables the loading screen's `desc_global_table_bind_gfx_q(0x10)`
+/// path before task `0x3e459916` (`0x140cc8170`) initializes ring buffer pool 1.
+/// If dirty bit `0x8` is set in that window, the `table != 0 && buf == 0` path
+/// allocates `0x7fc` bytes from uninitialized pool 1 and traps with `int3` at
+/// `+0x31f50` (#1086).
+#[derive(Debug, Clone, Copy)]
+pub struct GlobalCbufUpload {
+    /// `global_cbuf_upload(ctx, table, buf)` (`0x144e310f0`).
+    pub upload: Function,
+    /// Backing base pointer for ring buffer pool 1 (`0x1477ae318`, stored by
+    /// `0x140cc8170` after `ring1_state`).
+    pub ring1_base: usize,
+    /// Packed `(head, tail)` state for ring buffer pool 1 (`0x1477ae348`).
+    pub ring1_state: usize,
+}
+
 /// The title's viewport records (`g_frame_viewports_q`), holding the active
 /// frame camera matrix and perspective parameters for frame generation.
 #[derive(Debug, Clone, Copy)]
@@ -159,6 +176,7 @@ pub struct Hooks {
     pub watchdog_heartbeat: Option<usize>,
     pub rain_height_range: Option<RainHeightRange>,
     pub global_tables: Option<GlobalTables>,
+    pub global_cbuf_upload: Option<GlobalCbufUpload>,
     pub viewports: Option<Viewports>,
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`:
     /// leaf function choosing every streamed texture's mip band (0..=3).
@@ -204,6 +222,16 @@ const HOOKS: &[Hooks] = &[Hooks {
         ],
         written: 0x765_1190,
         blocks: 62,
+    }),
+    global_cbuf_upload: Some(GlobalCbufUpload {
+        // push r14; push rsi; push rdi; push rbp; push rbx; sub rsp, 0x70.
+        upload: Function {
+            rva: 0x4E3_10F0,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x70],
+            rip_relative: &[],
+        },
+        ring1_base: 0x77A_E318,
+        ring1_state: 0x77A_E348,
     }),
     viewports: Some(Viewports {
         table: 0xA94_BBB0,
@@ -344,6 +372,7 @@ mod tests {
         assert_eq!(h.watchdog_heartbeat, Some(0x71B_6338));
         assert!(h.rain_height_range.is_some());
         assert!(h.global_tables.is_some());
+        assert!(h.global_cbuf_upload.is_some());
         assert!(h.viewports.is_some());
         assert!(h.stream_band.is_some());
         assert!(h.rt_tuning.is_some());

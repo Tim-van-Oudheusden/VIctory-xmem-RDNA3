@@ -5,7 +5,7 @@
 //! before patching.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Installs all applicable hooks for the executable identified by `blake3_hex`,
 /// mapped at `base` with `image_size`. Must be called before title code executes.
@@ -19,6 +19,7 @@ pub fn install(
     watchdog_heartbeat(blake3_hex, base);
     rain_height_range(blake3_hex, base);
     global_tables(blake3_hex, base);
+    global_cbuf_upload(blake3_hex, base);
     camera_source(blake3_hex, base);
     stream_band(blake3_hex, base);
     rt_tuning(blake3_hex, base, image_size, rt_enabled, is_series_s);
@@ -206,6 +207,92 @@ fn global_tables(blake3_hex: &str, base: usize) {
     }
 }
 
+static GLOBAL_CBUF_UPLOAD: AtomicUsize = AtomicUsize::new(0);
+static GLOBAL_CBUF_RING1: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static GLOBAL_CBUF_RING1_READY: AtomicBool = AtomicBool::new(false);
+static GLOBAL_CBUF_RING1_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` when `global_cbuf_upload(ctx, table, buf)` (`0x144e310f0`)
+/// would allocate `0x7fc` bytes from ring buffer pool 1 (`table != 0 && buf == 0`)
+/// before startup task `0x3e459916` (`0x140cc8170`) has finished initializing
+/// pool 1's backing base (`0x1477ae318`) and packed `(head, tail)` state
+/// (`0x1477ae348`).
+#[inline]
+fn should_skip_global_cbuf_upload(
+    table: u64,
+    buf: u64,
+    ring1_base: u64,
+    ring1_state: u64,
+) -> bool {
+    table != 0 && buf == 0 && (ring1_base == 0 || ring1_state == 0)
+}
+
+extern "system" fn global_cbuf_upload_guarded(ctx: u64, table: u64, buf: u64) -> u64 {
+    // SAFETY: relocated original `global_cbuf_upload` (`0x144e310f0`).
+    let original: extern "system" fn(u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(GLOBAL_CBUF_UPLOAD.load(Ordering::Acquire)) };
+    // Fast path: inline (`table == 0`) and dedicated-buffer (`buf != 0`) paths
+    // never touch ring buffer pool 1; once pool 1 is initialized, it stays live
+    // for the rest of the process (`0x1426784d0` only rotates non-null buffers).
+    if table == 0 || buf != 0 || GLOBAL_CBUF_RING1_READY.load(Ordering::Acquire) {
+        return original(ctx, table, buf);
+    }
+    let base_addr = GLOBAL_CBUF_RING1[0].load(Ordering::Relaxed);
+    let state_addr = GLOBAL_CBUF_RING1[1].load(Ordering::Relaxed);
+    // SAFETY: verified retail 1.0.2.1 8-byte-aligned globals in mapped image.
+    // `0x140cc8170` writes `ring1_state` (`0x140cc8570`) before `ring1_base`
+    // (`0x140cc8616`), so reading `ring1_base` before an Acquire fence ensures
+    // pool 1 is completely initialized before latching `GLOBAL_CBUF_RING1_READY`.
+    let ring1_base = unsafe { (base_addr as *const u64).read_volatile() };
+    std::sync::atomic::fence(Ordering::Acquire);
+    let ring1_state = unsafe { (state_addr as *const u64).read_volatile() };
+    if should_skip_global_cbuf_upload(table, buf, ring1_base, ring1_state) {
+        let skipped = GLOBAL_CBUF_RING1_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped == 1 || skipped.is_power_of_two() {
+            tracing::info!(
+                skipped,
+                ring1_base = format_args!("{ring1_base:#x}"),
+                ring1_state = format_args!("{ring1_state:#x}"),
+                "hook: skipped early global constant buffer upload before ring pool 1 init"
+            );
+        }
+        return 0;
+    }
+    GLOBAL_CBUF_RING1_READY.store(true, Ordering::Release);
+    original(ctx, table, buf)
+}
+
+fn global_cbuf_upload(blake3_hex: &str, base: usize) {
+    let Some(cbuf) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.global_cbuf_upload)
+    else {
+        return;
+    };
+    GLOBAL_CBUF_RING1[0].store(base + cbuf.ring1_base, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1[1].store(base + cbuf.ring1_state, Ordering::Relaxed);
+    GLOBAL_CBUF_RING1_READY.store(false, Ordering::Relaxed);
+    let f = &cbuf.upload;
+    // SAFETY: verified build hash, image mapped at `base`, title not running yet.
+    match unsafe {
+        victory_loader::detour::detour(
+            base + f.rva,
+            f.entry,
+            f.rip_relative,
+            global_cbuf_upload_guarded as *const () as usize,
+            &GLOBAL_CBUF_UPLOAD,
+        )
+    } {
+        Ok(()) => tracing::debug!(
+            rva = format_args!("{:#x}", f.rva),
+            "hook: global_cbuf_upload guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", f.rva),
+            error = %e,
+            "hook: global_cbuf_upload guard not placed"
+        ),
+    }
+}
+
 static VIEWPORTS: OnceLock<(victory_game::hooks::Viewports, usize, u32)> = OnceLock::new();
 
 fn camera() -> Option<victory_hle::modules::fidelityfx::Camera> {
@@ -304,5 +391,36 @@ fn stream_band(blake3_hex: &str, base: usize) {
             error = %e,
             "hook: tex_stream_band_from_thresholds not replaced"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_skip_global_cbuf_upload;
+
+    #[test]
+    fn global_cbuf_upload_skips_only_uninitialized_ring1_table_uploads() {
+        // Inline upload (table == 0) never touches ring pool 1.
+        assert!(!should_skip_global_cbuf_upload(0, 0, 0, 0));
+        // Dedicated buffer upload (buf != 0, e.g. 0x140123950) never touches ring pool 1.
+        assert!(!should_skip_global_cbuf_upload(0x14f2_808a0, 0x15d6_00000, 0, 0));
+        // Uninitialized pool 1 (both zero) during early desc_global_table_bind_gfx_q(0x10).
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0, 0));
+        // Half-initialized pool 1 between 0x140cc8570 (ring1_state) and 0x140cc8616 (ring1_base).
+        assert!(should_skip_global_cbuf_upload(
+            0x14f2_808a0,
+            0,
+            0,
+            0x0120_0000u64 << 32
+        ));
+        // Degenerate zero state with non-zero base also skips safely.
+        assert!(should_skip_global_cbuf_upload(0x14f2_808a0, 0, 0x2000_0000, 0));
+        // Once pool 1 has both backing base and non-zero state, pass through normally.
+        assert!(!should_skip_global_cbuf_upload(
+            0x14f2_808a0,
+            0,
+            0x2000_0000,
+            0x0120_0000u64 << 32
+        ));
     }
 }
