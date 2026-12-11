@@ -17,23 +17,32 @@ All reference figures below are measured on one reference machine:
 | Wine / Proton | `GE-Proton11-16-x86_64` |
 | Vulkan Driver | Mesa `26.3.1` with [`patches/mesa.patch`](../patches/mesa.patch) (`RADV_LAZY_L2_WRITEBACK=3`, `radv_disable_dcc_stores=true`) |
 | D3D12 Layer | `vkd3d-proton` (`71cae091`) with [`patches/vkd3d.patch`](../patches/vkd3d.patch) |
-| Upscaler / Shaders | FidelityFX SDK `v2.4.0` + `amdxcffx64` `v4.1.1` (FSR 4), DXC `v1.9.2609`, pipeline cache `3b7ee3e07b4550ad` |
+| Upscaler / Shaders | FidelityFX SDK `v2.4.0` + `amdxcffx64` `v4.1.1` (FSR 4), DXC `v1.9.2609`, pipeline cache `b4563215859f0126` (`main`) / `a8991d716c084a93` (`unstable`) |
 | Toolchain | Rust `1.98.1` (`x86_64-pc-windows-msvc`), built in Fedora `development` distrobox |
 
 ## Latest Reference Results
 
-Full breakdown and raw `bench_stats.txt` blocks live in [`results/2026-12-07-rx7900xt-reference.md`](results/2026-12-07-rx7900xt-reference.md).
+Full per-stage logs and telemetry live in [`docs/ARCHITECTURE-PERF.md`](../docs/ARCHITECTURE-PERF.md), and the earlier
+Dec 7 software-RT archive lives in
+[`results/2026-12-07-rx7900xt-reference.md`](results/2026-12-07-rx7900xt-reference.md).
 
-| Profile | Route & Window | Commit | Avg FPS | **1% Low** | Lowest / Highest | Draws/f | `gpu_wait` | Peak VRAM / RAM | Notes |
-|---|---|---|---:|---:|---|---:|---:|---|---|
-| **1440p FSR 4 Balanced, RT ON** (`BENCH_USE_CONF=1`) | `downtown` (330 s) | `cd7ed51` | **34.2** | **21.9** | 20.9 / 71.2 | 6,748 | 15.95 ms | 14.2 / 5.0 GB | Latest full 6-min RT baseline (`0` errors, `0` gaps `>1.4 s`) |
-| 1440p FSR 4 Balanced, RT ON (`BENCH_USE_CONF=1`) | `downtown` (330 s) | `d50eae9` | 34.3 | 21.9 | 24.2 / 55.7 | 6,664 | 16.08 ms | 15.5 / 4.9 GB | Blank-texture guard (`picked_blank 6,205 → 429`) |
-| 1440p FSR 4 Balanced, RT ON (`BENCH_USE_CONF=1`) | `downtown` (330 s) | `b2676d6` | 30.1 | 13.3 | — | — | — | 12.7 GB | Pre-stability baseline (`+4.1` avg / `+8.6` 1% low since) |
-| **1440p FSR 4 Balanced, RT OFF** (`BENCH_USE_CONF=1`) | `downtown` (90 s) | `d50eae9` | **40.1** | **28.9** | 34.0 / 48.8 | — | — | 13.7 / 4.6 GB | Quick 2-min check (30 s skip + 90 s) |
-| 4K FSR 4 Quality, RT ON (PortWatch standard) | `downtown` (330 s) | `69a1575` | 22.8 | 10.5 | 4.2 / 36.8 | — | — | 14.6 / 5.0 GB | Pre-stability 4K baseline (post-`732f275` refresh pending) |
-| 4K FSR 4 Quality, RT OFF (PortWatch standard) | `downtown` (330 s) | `2560504` | 30.4 | 15.5 | 18.0 / 49.8 | — | — | 13.1 / 4.5 GB | Pre-stability 4K baseline (post-`732f275` refresh pending) |
+| Profile | Route & Window | Branch / Commit | Avg FPS | **1% Low** | 0.1% Low | Median / Max ms | Draws/f | Peak VRAM / RAM | Notes |
+|---|---|---|---:|---:|---:|---|---:|---|---|
+| **1440p FSR 4 Quality, HWRT ON** (`BENCH_PROFILE=buildwatch`) | `downtown` (330 s) | `main` (`0540cc2`) | **44.4** | **24.8** | 13.9 | 22.0 / 82.8 | 6,392 | 15.7 / 4.4 GB | Latest 6-min `main` HWRT run (`981 MB` HWRT, `0` `>100 ms`, `0` losses) |
+| **1440p FSR 4 Quality, RT OFF** (`BENCH_PROFILE=buildwatch`) | `downtown` (330 s) | `main` (`a8ec875`) | **50.0** | **32.0** | 20.0 | 20.2 / 87.0 | 6,634 | 15.3 / 4.5 GB | Latest 6-min `main` `nort` run (`0` `>100 ms`; `a609056` 2-min parity `49.4 / 33.7`) |
+| **1440p FSR 4 Quality, HWRT ON** (`BENCH_PROFILE=buildwatch`) | `downtown` (330 s) | `unstable` (`2f657ad`) | **49.0** | **31.2** | 20.0 | 20.5 / 71.7 | 6,596 | 15.0 GB | Wave 2 RADV/UM (`47.97 fps` norm@6.5k, `34.3` lowest 1 s, `0` `>100 ms`) |
+| 1440p FSR 4 Quality, HWRT ON (`BENCH_PROFILE=buildwatch`) | `downtown` (330 s) | `unstable` (`e5a3eba`) | 49.3 | 31.9 | 19.6 | 20.0 / 78.0 | 6,474 | 15.6 GB | HWRT +5 FPS stack Stage 6–7 (`47.69 fps` norm@6.5k, `0` `>100 ms`) |
+| 1440p FSR 4 Quality, RT OFF (`BENCH_PROFILE=buildwatch`) | `downtown` (90 s) | `unstable` (`e5a3eba`) | 50.6 | 35.7 | 24.6 | 19.6 / 59.3 | — | 15.8 GB | Quick 2-min `nort` check on shared HWRT cache (`0` `>100 ms`) |
+| **Native 4K (`RENDER_SCALE=1.0`, FSR off), HWRT ON** (`BENCH_USE_CONF=1`) | `downtown` (90 s) | `unstable` (`3f0dff5`) | **26.7** | **21.2** | 16.3 | 37.3 / 62.0 | ~6,789 | 16.7 GB | Wave 1 Pool 2 / transient expansion (`0` `>100 ms`, `0` HWRT losses) |
+| 1440p FSR 4 Quality, sw-RT ON (`BENCH_PROFILE=buildwatch`) | `downtown` (330 s) | `main` (`cad7816`) | 36.7 | 22.6 | 16.1 | 27.0 / 74.6 | — | 15.8 / 4.7 GB | Pre-HWRT software RT comparison (`20261208-213348`) |
+| 1440p FSR 4 Balanced, sw-RT ON (`BENCH_USE_CONF=1`) | `downtown` (330 s) | `main` (`cd7ed51`) | 34.2 | 21.9 | — | — | 6,748 | 14.2 / 5.0 GB | Earlier Dec 7 software RT baseline (`+4.1` avg / `+8.6` 1% low over Dec 6 `b2676d6`) |
+| 4K FSR 4 Quality, RT ON (PortWatch standard) | `downtown` (330 s) | `main` (`69a1575`) | 22.8 | 10.5 | — | — | — | 14.6 / 5.0 GB | Earlier Dec 6 pre-stability 4K baseline (post-HWRT refresh pending) |
+| 4K FSR 4 Quality, RT OFF (PortWatch standard) | `downtown` (330 s) | `main` (`2560504`) | 30.4 | 15.5 | — | — | — | 13.1 / 4.5 GB | Earlier Dec 6 pre-stability 4K baseline (post-Stage 19 refresh pending) |
 
-Subsequent live driving on `443cac0` (VA-reuse invalidation + queued physical upload guard) eliminated the final 1-frame road texture flashes and cut `written_uploaded_again` from `34.99` to `3.25/frame` (`picked_textures pass_ms` `6.55 → 5.07 ms`); a fresh 6-min `downtown` run on `main` will update the table above.
+All Dec 8–11 runs above ran with `VICTORY_PAGES=0` (default) and `0` kernel GPU errors. On `main`, `a609056` enabled
+HWRT + `REUSE` + `DEMOTE` by default and verified both `rt` (`20261210-005003-rt-buildwatch`: `38.4` avg / `24.8` 1%
+low, `14.9 GB` VRAM on a 90 s check) and `nort` (`20261210-005311-nort-buildwatch`: `49.4` avg / `33.7` 1% low,
+`15.1 GB` VRAM) on the unified `b4563215859f0126` pipeline cache.
 
 ## How to Run a Standardized Benchmark
 

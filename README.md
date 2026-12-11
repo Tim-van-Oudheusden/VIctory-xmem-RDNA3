@@ -43,11 +43,14 @@ Options go after `bash -s --`: `--dir <path>` picks the folder without asking, `
 
 ## Status
 
-Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440 (FSR 4 Balanced), the
-standardized `downtown` route runs at **34.2 fps average / 21.9 fps 1% low** with ray tracing on (and **40.1 fps /
-28.9 1% low** with ray tracing off), with textures arriving cleanly. Full results, hardware stack and PR benchmark
-instructions live in [`benchmarks/`](benchmarks/README.md) and under
-[How it runs here](#how-it-runs-here-2026-12-07). An RX 6900 XT (RDNA 2) runs it well too.
+Playable, and not finished. On the machine it is measured on, an RX 7900 XT at 2560x1440 (FSR 4 Quality, Series X
+profile, frame generation off), the standardized 6-minute `downtown` route on `main` runs at **44.4 fps average /
+24.8 fps 1% low** with hardware ray tracing on and **50.0 fps average / 32.0 fps 1% low** with ray tracing off, with
+`0` frames over 100 ms and textures arriving cleanly. On the bleeding-edge `unstable` branch, the newer HWRT and RADV
+optimizations bring that same 6-minute ray-traced route to **49.0–49.3 fps average / 31.2–31.9 fps 1% low** (and native
+4K without FSR to **26.7 fps average / 21.2 fps 1% low** on a 2-minute check). Full results, hardware stack and PR
+benchmark instructions live in [`benchmarks/`](benchmarks/README.md) and under
+[How it runs here](#how-it-runs-here-2026-12-11). An RX 6900 XT (RDNA 2) runs it well too.
 
 VIctory xmem supports every AMD RDNA generation: RDNA 2 (RX 6000), RDNA 3 (RX 7000) and RDNA 4 (RX 9000). lobomfz
 created it on an RX 9070 XT (RDNA 4); it is now developed and measured on an RX 7900 XT (RDNA 3), and a change stays
@@ -527,36 +530,51 @@ library:
 PYTHONPATH=launcher python3 -m unittest discover -s launcher/tests -v
 ```
 
-## How it runs here (2026-12-07)
+## How it runs here (2026-12-11)
 
 | | |
 |---|---|
 | CPU, GPU, RAM | Ryzen 7 7800X3D, RX 7900 XT 20 GB (ReBAR on), 32 GB |
 | System | Bazzite 45 (`bazzite-dx-gnome`, GNOME on Wayland), kernel `7.3.6-ogc4.1.fc45.x86_64` |
 | Runtime | `GE-Proton11-16`, patched Mesa `26.3.1` (RADV), patched `vkd3d-proton` (`71cae091`), FSR 4 SDK `v2.4.0` |
-| Settings | Series X profile, `2560x1440` full screen, FSR 4 `balanced`, `VICTORY_UI_PLANE=3840x2160`, uncapped |
+| Profile | `BENCH_PROFILE=buildwatch`: Series X, `2560x1440`, FSR 4 `quality`, frame generation off, uncapped (`VICTORY_PAGES=0`) |
 
-On the automated 6-minute `downtown` benchmark route (`330 s` measured after `30 s` skip, `BENCH_USE_CONF=1`):
+On the automated `downtown` benchmark route (`330 s` measured on 6-minute laps or `90 s` on 2-minute checks, after
+`30 s` warm-up skip), all with `0` frames over `100 ms`, `0` kernel GPU errors, and `0` clock gaps `> 1.4 s` during
+the measured route:
 
-- **Ray tracing ON (`cd7ed51`, `20261207-203350-rt-conf`):** **34.2 fps** average, **21.9 fps** 1% low (20.9–71.2 fps 1 s min/max), `6,748` draws/f, `gpu_wait 15.95 ms`, `14.2 GB` peak VRAM, `5.0 GB` RAM, `0` errors and `0` clock gaps `> 1.4 s` (`+4.1` avg / `+8.6` 1% low over the Dec 6 `b2676d6` baseline).
-- **Ray tracing OFF (`d50eae9`, `20261207-201920-nort-conf`, 90 s quick check):** **40.1 fps** average, **28.9 fps** 1% low (34.0–48.8 fps), `13.7 GB` peak VRAM, `4.6 GB` RAM.
+| Branch & mode | Run (commit) | Window | Avg FPS | 1% low | 0.1% low | Median / max ms | Draws/f | Peak VRAM / RAM |
+|---|---|---|---:|---:|---:|---|---:|---|
+| **`main` — HWRT ON** | `20261209-224941-rt-buildwatch` (`0540cc2`) | 330 s | **44.4** | **24.8** | 13.9 | 22.0 / 82.8 | 6,392 | 15.7 / 4.4 GB |
+| **`main` — RT OFF** | `20261208-202633-nort-buildwatch` (`a8ec875`) | 330 s | **50.0** | **32.0** | 20.0 | 20.2 / 87.0 | 6,634 | 15.3 / 4.5 GB |
+| `unstable` — HWRT ON (Wave 2) | `20261211-023141-rt-buildwatch` (`2f657ad`) | 330 s | **49.0** | **31.2** | 20.0 | 20.5 / 71.7 | 6,596 | 15.0 GB |
+| `unstable` — HWRT ON (Stage 6–7) | `20261210-141031-rt-buildwatch` (`e5a3eba`) | 330 s | **49.3** | **31.9** | 19.6 | 20.0 / 78.0 | 6,474 | 15.6 GB |
+| `unstable` — RT OFF (quick check) | `20261210-143318-nort-buildwatch` (`e5a3eba`) | 90 s | **50.6** | **35.7** | 24.6 | 19.6 / 59.3 | — | 15.8 GB |
+| `unstable` — Native 4K, HWRT ON | `20261211-012105-rt-conf` (`3f0dff5`) | 90 s | **26.7** | **21.2** | 16.3 | 37.3 / 62.0 | ~6,789 | 16.7 GB |
 
-See [`benchmarks/results/2026-12-07-rx7900xt-reference.md`](benchmarks/results/2026-12-07-rx7900xt-reference.md) for the
-full progression table and raw `bench_stats.txt` outputs, and [`benchmarks/README.md`](benchmarks/README.md) for how to
-run and attach benchmark proof to a pull request.
+- **Hardware ray tracing is now the default RT backend on `main`** (`a609056`, with automatic software fallback if the
+  GPU lacks DXR 1.1). Compared to software RT at the same 1440p FSR 4 Quality profile (`20261208-213348`: `36.7 fps`
+  avg / `22.6` 1% low), HWRT on `main` adds **+7.7 fps** while holding `981 MB` of HWRT structure memory (`0` losses
+  across `71.1M` BLAS lookups). A 2-minute check on `a609056` confirmed RT OFF unchanged on the unified HWRT cache
+  (`20261210-005311-nort-buildwatch`: `49.4 fps` avg, `33.7` 1% low, `15.1 GB` peak VRAM, `0` BLAS builds).
+- **On `unstable`**, the HWRT +5 FPS stack (`e5a3eba`) and Wave 2 RADV winsys/UM changes (`2f657ad`, `47.97 fps`
+  draw-normalized at 6.5k draws, `34.3 fps` lowest 1 s, `0` losses across `78.85M` BLAS lookups) bring ray-traced
+  1440p FSR 4 Quality nearly even with RT OFF, and Wave 1 (`3f0dff5`) unlocks true native 4K (`VICTORY_RENDER_SCALE=1.0`,
+  FSR off).
 
-The `run.conf` behind those figures, besides `GAME`:
+See [`docs/ARCHITECTURE-PERF.md`](docs/ARCHITECTURE-PERF.md) for the full telemetry logs behind every run,
+[`benchmarks/README.md`](benchmarks/README.md) for the reference progression table and how to run and attach benchmark
+proof to a pull request, and
+[`benchmarks/results/2026-12-07-rx7900xt-reference.md`](benchmarks/results/2026-12-07-rx7900xt-reference.md) for the
+earlier Dec 7 software-RT reference archive.
+
+The command behind the 1440p FSR 4 Quality runs above:
 
 ```sh
-CONSOLE=series-x
-VICTORY_OUTPUT=2560x1440
-VICTORY_FULLSCREEN=1
-VICTORY_FULLSCREEN_RES=2560x1440
-VICTORY_FSR=balanced
-VICTORY_BVH_BUILDER=1
-VICTORY_UI_PLANE=3840x2160
-VICTORY_FRAME_INTERVAL_MS=10
+./run.sh play VICTORY_BENCH=rt BENCH_PROFILE=buildwatch VICTORY_BENCH_MINUTES=6 VICTORY_BENCH_ROUTE=downtown BENCH_NO_RESTART=1
 ```
+
+Swap `VICTORY_BENCH=nort` for ray tracing off.
 
 ## What has been measured on this card
 
