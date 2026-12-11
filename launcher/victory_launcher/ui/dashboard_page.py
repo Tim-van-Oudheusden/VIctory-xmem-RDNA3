@@ -59,6 +59,7 @@ class DashboardPage(Gtk.Box):
         on_load_last_log: Callable[[], None],
         on_create_report: Callable[[], None],
         on_get_code: Callable[[], None],
+        on_add_to_steam: Callable[[], None],
     ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, vexpand=True, hexpand=True)
         self._on_play = on_play
@@ -119,6 +120,13 @@ class DashboardPage(Gtk.Box):
         self._get_code_btn.set_visible(False)
         self._get_code_btn.connect("clicked", lambda _b: on_get_code())
 
+        self._steam_btn = Gtk.Button(label="Add to Steam…")
+        self._steam_btn.set_tooltip_text("Add or update a Non-Steam Game shortcut in Steam")
+        self._steam_btn.add_css_class("pill")
+        self._steam_btn.set_visible(False)
+        self._steam_btn.connect("clicked", lambda _b: on_add_to_steam())
+
+        btn_box.append(self._steam_btn)
         btn_box.append(self._stale_btn)
         btn_box.append(self._get_code_btn)
         btn_box.append(self._play_btn)
@@ -367,6 +375,17 @@ class DashboardPage(Gtk.Box):
         self._report_btn.set_sensitive(not busy)
         self._report_btn.set_label("Collecting…" if busy else "Create Diagnostic Report")
 
+    def update_steam_status(self, *, in_steam: bool, shortcut_name: str = "") -> None:
+        if in_steam:
+            self._steam_btn.set_label("Steam Shortcut…")
+            who = f" as {shortcut_name!r}" if shortcut_name else ""
+            self._steam_btn.set_tooltip_text(
+                f"Already in Steam{who} — click to update options, copy command, or remove"
+            )
+        else:
+            self._steam_btn.set_label("Add to Steam…")
+            self._steam_btn.set_tooltip_text("Add or update a Non-Steam Game shortcut in Steam")
+
     def get_log_text(self) -> str:
         start, end = self._log_buffer.get_bounds()
         return self._log_buffer.get_text(start, end, False)
@@ -520,6 +539,7 @@ class DashboardPage(Gtk.Box):
         readiness: ReadinessReport | None,
     ) -> None:
         self._readiness = readiness
+        self._steam_btn.set_visible(repo is not None)
         self._repo_row.set_subtitle(str(repo) if repo else "Not configured — select your VIctory-xmem folder")
         if repo is None:
             self._profile_dir_row.set_subtitle("Repository not configured")

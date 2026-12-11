@@ -9,7 +9,12 @@ import sys
 from collections.abc import Sequence
 
 from victory_launcher import config
-from victory_launcher.core.cli import is_direct_play_invocation, run_direct_play
+from victory_launcher.core.cli import (
+    is_direct_play_invocation,
+    is_stop_invocation,
+    run_direct_play,
+    run_headless_stop,
+)
 
 
 def _create_application():
@@ -30,12 +35,21 @@ def _create_application():
                 resource_base_path=config.PREFIX,
             )
             self._smoke = False
+            self._initial_repo = ""
             self.add_main_option(
                 "play",
                 ord("p"),
                 GLib.OptionFlags.NONE,
                 GLib.OptionArg.NONE,
                 "Immediately boot the game without opening the launcher window",
+                None,
+            )
+            self.add_main_option(
+                "steam",
+                0,
+                GLib.OptionFlags.NONE,
+                GLib.OptionArg.NONE,
+                "With --play, use Steam shortcut mode (auto-skips nested Gamescope in Gaming Mode)",
                 None,
             )
             self.add_main_option(
@@ -55,11 +69,35 @@ def _create_application():
                 None,
             )
             self.add_main_option(
+                "gamescope",
+                0,
+                GLib.OptionFlags.NONE,
+                GLib.OptionArg.NONE,
+                "With --play, force saved Gamescope wrapper even inside Steam Gaming Mode",
+                None,
+            )
+            self.add_main_option(
+                "no-overlay",
+                0,
+                GLib.OptionFlags.NONE,
+                GLib.OptionArg.NONE,
+                "With --play, disable the Steam Vulkan overlay layer",
+                None,
+            )
+            self.add_main_option(
+                "stop",
+                0,
+                GLib.OptionFlags.NONE,
+                GLib.OptionArg.NONE,
+                "Stop active VIctory game sessions without opening the launcher window",
+                None,
+            )
+            self.add_main_option(
                 "repo",
                 0,
                 GLib.OptionFlags.NONE,
                 GLib.OptionArg.STRING,
-                "With --play, override the saved VIctory-xmem repository folder",
+                "Override the saved VIctory-xmem repository folder",
                 "PATH",
             )
             self.add_main_option(
@@ -81,6 +119,9 @@ def _create_application():
 
         def do_handle_local_options(self, options: GLib.VariantDict) -> int:
             self._smoke = options.contains("smoke")
+            repo_val = options.lookup_value("repo", GLib.VariantType.new("s"))
+            if repo_val is not None:
+                self._initial_repo = repo_val.get_string().strip()
             return -1
 
         def do_startup(self) -> None:
@@ -99,7 +140,11 @@ def _create_application():
             if win is None:
                 from victory_launcher.ui.window import VictoryLauncherWindow
 
-                win = VictoryLauncherWindow(application=self, state=self._load_state_settings())
+                win = VictoryLauncherWindow(
+                    application=self,
+                    state=self._load_state_settings(),
+                    initial_repo=self._initial_repo,
+                )
                 win.connect("map", self._on_first_map)
             win.present()
 
@@ -147,6 +192,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv if argv is None else argv)
     if is_direct_play_invocation(args[1:]):
         return run_direct_play(args[1:])
+    if is_stop_invocation(args[1:]):
+        return run_headless_stop(args[1:])
 
     logging.basicConfig(
         format="%(name)s: %(message)s",

@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from victory_launcher import config
 from victory_launcher.core.commands import (
     HostCommand,
     git_command,
@@ -34,6 +35,11 @@ from victory_launcher.core.hardware import (
     scan_sysfs_drm,
 )
 from victory_launcher.core.readiness import compute_source_id_from_rev_parse
+from victory_launcher.core.steam import (
+    STEAM_FLATPAK_APP_ID,
+    grant_flatpak_steam_permission_command,
+    parse_flatpak_talk_permission,
+)
 from victory_launcher.core.updates import (
     UpdateStatus,
     can_safely_fast_forward,
@@ -817,3 +823,127 @@ def check_game_dir(game_dir: str) -> bool:
         res = run_sync(HostCommand(argv=("test", "-f", str(exe))), timeout=5.0)
         return res.returncode == 0
     return False
+
+
+def query_flatpak_bin() -> str:
+    """Resolve the host `flatpak` executable path, falling back to `/usr/bin/flatpak`."""
+    res = run_sync(which_command("flatpak"), timeout=5.0)
+    if res.returncode == 0:
+        found = res.stdout.strip().splitlines()
+        if found and found[0].startswith("/"):
+            return found[0]
+    return "/usr/bin/flatpak"
+
+
+def is_xmemlauncher_flatpak_installed() -> bool:
+    """Return True when Xmemlauncher is running as a Flatpak or installed as one on the host."""
+    if in_flatpak():
+        return True
+    res = run_sync(HostCommand(argv=("flatpak", "info", config.APP_ID)), timeout=5.0)
+    return res.returncode == 0
+
+
+def is_steam_running() -> bool:
+    """Return True if a `steam` client process appears to be running on the host."""
+    res = run_sync(HostCommand(argv=("pgrep", "-x", "steam")), timeout=5.0)
+    return res.returncode == 0
+
+
+def query_flatpak_steam_host_permission() -> bool | None:
+    """Check whether Flatpak Steam (`com.valvesoftware.Steam`) has `org.freedesktop.Flatpak` talk access."""
+    info = run_sync(
+        HostCommand(argv=("flatpak", "info", "--show-permissions", STEAM_FLATPAK_APP_ID)),
+        timeout=5.0,
+    )
+    if info.returncode != 0:
+        return None
+    override = run_sync(
+        HostCommand(argv=("flatpak", "override", "--user", "--show", STEAM_FLATPAK_APP_ID)),
+        timeout=5.0,
+    )
+    return parse_flatpak_talk_permission(
+        info.stdout,
+        override.stdout if override.returncode == 0 else "",
+    )
+
+
+def grant_flatpak_steam_host_permission() -> tuple[bool, str]:
+    """Grant Flatpak Steam user-level permission to talk to `org.freedesktop.Flatpak`."""
+    res = run_sync(grant_flatpak_steam_permission_command(), timeout=10.0)
+    if res.returncode == 0:
+        return True, "Granted Flatpak Steam permission to launch host Flatpaks."
+    detail = res.stderr.strip() or res.stdout.strip() or f"exit code {res.returncode}"
+    return False, f"Could not update Flatpak Steam permission: {detail}"
+
+
+def find_launcher_icon_svg() -> Path | None:
+    """Locate the installed Xmemlauncher SVG icon file if available."""
+    icon_name = f"{config.APP_ID}.svg"
+    candidates = [
+        Path("/app/share/icons/hicolor/scalable/apps") / icon_name,
+        Path.home() / ".local" / "share" / "flatpak" / "exports" / "share" / "icons" / "hicolor" / "scalable" / "apps" / icon_name,
+        Path("/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps") / icon_name,
+        config.PKGDATADIR / "data" / "icons" / "app-icon.svg.txt",
+        config.PKGDATADIR.parent / "icons" / "hicolor" / "scalable" / "apps" / icon_name,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def export_steam_icon_png(dest: Path, *, size: int = 256) -> bool:
+    """Render Xmemlauncher's SVG icon into a PNG at `dest` for Steam library display."""
+    svg_path = find_launcher_icon_svg()
+    if svg_path is None:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.tmp")
+
+    # Prefer in-process Rsvg + cairo (works reliably inside GNOME 51 Flatpak without glycin sub-sandboxes).
+    try:
+        import cairo
+        import gi
+
+        gi.require_version("Rsvg", "2.0")
+        from gi.repository import Rsvg
+
+        handle = Rsvg.Handle.new_from_file(str(svg_path))
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+        ctx = cairo.Context(surface)
+        vp = Rsvg.Rectangle()
+        vp.x = 0.0
+        vp.y = 0.0
+        vp.width = float(size)
+        vp.height = float(size)
+        handle.render_document(ctx, vp)
+        surface.write_to_png(str(tmp))
+        os.replace(tmp, dest)
+        return True
+    except Exception as exc:
+        log.debug("Rsvg/cairo Steam PNG export failed for %s: %s", dest, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # Fallback: GdkPixbuf loader on non-Flatpak systems lacking Rsvg typelibs.
+    try:
+        import gi
+
+        gi.require_version("GdkPixbuf", "2.0")
+        from gi.repository import GdkPixbuf
+
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file_at_scale(str(svg_path), size, size, True)
+        if pixbuf is None:
+            return False
+        pixbuf.savev(str(tmp), "png", [], [])
+        os.replace(tmp, dest)
+        return True
+    except Exception as exc:
+        log.debug("Could not export Steam PNG icon to %s: %s", dest, exc)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False

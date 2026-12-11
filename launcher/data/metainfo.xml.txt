@@ -50,7 +50,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="@VERSION@" date="2026-12-10">
+    <release version="@VERSION@" date="2026-12-11">
+      <description>
+        <p>Add an Add to Steam button on Play &amp; Status (and in the main menu) that writes, updates, or removes a Non-Steam Game shortcut in Steam's shortcuts.vdf across Native, Flatpak, and Snap Steam installs while backing up the existing file and preserving playtime, tags, and artwork. Also expands direct-launch CLI support with --steam (auto-skipping nested Gamescope inside Steam Gaming Mode), --gamescope, --no-overlay, --stop, broader Steam environment forwarding, and GUI --repo support.</p>
+      </description>
+    </release>
+    <release version="0.2.7" date="2026-12-10">
       <description>
         <p>Switch Quality Preset automatically to Custom when any preset-controlled setting is edited, materializing the remaining preset values into run.conf so overrides (including turning off FSR 4) take effect cleanly without silent preset inheritance. Selecting a named preset now cleanly resets previous preset overrides, and preset-owned rows visibly display their active preset values.</p>
       </description>

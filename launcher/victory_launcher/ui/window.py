@@ -63,6 +63,15 @@ from victory_launcher.core.readiness import (
 )
 from victory_launcher.core.recommendations import RecommendationPlan, generate_recommendations
 from victory_launcher.core.run_conf import RunConfDocument
+from victory_launcher.core.steam import (
+    SteamAccount,
+    SteamShortcutSpec,
+    compute_shortcut_appid,
+    discover_steam_accounts,
+    grid_icon_host_path,
+    remove_steam_shortcut,
+    upsert_steam_shortcut,
+)
 from victory_launcher.core.updates import (
     UpdateState,
     UpdateStatus,
@@ -123,9 +132,16 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     cache_slot: Gtk.Box = Gtk.Template.Child()
     hardware_slot: Gtk.Box = Gtk.Template.Child()
 
-    def __init__(self, *, application: Adw.Application, state: Gio.Settings | None) -> None:
+    def __init__(
+        self,
+        *,
+        application: Adw.Application,
+        state: Gio.Settings | None,
+        initial_repo: str = "",
+    ) -> None:
         super().__init__(application=application)
         self._state = state
+        self._initial_repo = initial_repo.strip()
         self._cfg = LauncherConfig.load()
         self._repo: Path | None = None
         self._doc: RunConfDocument | None = None
@@ -197,6 +213,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             on_load_last_log=self._load_latest_play_log,
             on_create_report=self.create_diagnostic_report,
             on_get_code=self.prompt_clone_repo,
+            on_add_to_steam=self.open_steam_shortcut_dialog,
         )
         self._settings = SettingsPage(
             on_save=self._save_run_conf_edits,
@@ -270,6 +287,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
             ("refresh", lambda: self.refresh_all()),
             ("choose-repo", self.prompt_choose_repo),
             ("open-profile-dir", self.open_profile_dir),
+            ("add-to-steam", self.open_steam_shortcut_dialog),
             ("check-updates", lambda: self.trigger_update_check(silent_if_ok=False)),
             ("reload-conf", self._reload_run_conf_from_disk),
             ("toggle-play", self._toggle_play_action),
@@ -342,6 +360,11 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
     # --- Repo Resolution & Loading ---
 
     def _resolve_initial_repo(self) -> None:
+        if self._initial_repo:
+            ok, _ = validate_repo_dir(self._initial_repo)
+            if ok:
+                self._repo = Path(self._initial_repo).expanduser().resolve()
+                return
         if self._cfg.repo_path:
             ok, _ = validate_repo_dir(self._cfg.repo_path)
             if ok:
@@ -466,7 +489,18 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
                 cached_remote_heads=cached_heads or None,
             )
             scopes = host.query_active_scopes()
-            GLib.idle_add(self._apply_refresh_results, repo, expected_id, cache, readiness, history, catalog, scopes)
+            steam_accounts = discover_steam_accounts(repo=repo)
+            GLib.idle_add(
+                self._apply_refresh_results,
+                repo,
+                expected_id,
+                cache,
+                readiness,
+                history,
+                catalog,
+                scopes,
+                steam_accounts,
+            )
 
         threading.Thread(target=_worker, name="refresh-status", daemon=True).start()
 
@@ -479,6 +513,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         history: VersionHistoryState,
         catalog: BranchCatalogState,
         scopes: list[str],
+        steam_accounts: list[SteamAccount] | None = None,
     ) -> bool:
         if self._repo != repo:
             return GLib.SOURCE_REMOVE
@@ -497,6 +532,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._dashboard.update_repo_and_readiness(repo, self._doc, readiness)
         self._dashboard.update_version_history(history)
         self._dashboard.update_branch_catalog(catalog)
+        self._apply_steam_status(steam_accounts or [])
         self._prepare.update_readiness(readiness)
         if self._doc is not None:
             output, _ = self._doc.effective_value("VICTORY_OUTPUT")
@@ -1681,3 +1717,139 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         from victory_launcher.core.diagnostics import ISSUES_NEW_URL
 
         dialogs.open_uri(self, ISSUES_NEW_URL)
+
+    # --- Steam Non-Steam Game Integration ---
+
+    def _apply_steam_status(self, accounts: list[SteamAccount]) -> None:
+        for acc in accounts:
+            if acc.existing_shortcuts:
+                self._dashboard.update_steam_status(
+                    in_steam=True,
+                    shortcut_name=acc.existing_shortcuts[0].app_name,
+                )
+                return
+        self._dashboard.update_steam_status(in_steam=False)
+
+    def _refresh_steam_status_async(self) -> None:
+        repo = self._repo
+        if repo is None:
+            self._dashboard.update_steam_status(in_steam=False)
+            return
+
+        def _worker() -> None:
+            accounts = discover_steam_accounts(repo=repo)
+            GLib.idle_add(self._apply_steam_status_for_repo, repo, accounts)
+
+        threading.Thread(target=_worker, name="steam-status", daemon=True).start()
+
+    def _apply_steam_status_for_repo(self, repo: Path, accounts: list[SteamAccount]) -> bool:
+        if self._repo == repo:
+            self._apply_steam_status(accounts)
+        return GLib.SOURCE_REMOVE
+
+    def open_steam_shortcut_dialog(self) -> None:
+        if self._repo is None:
+            self.toast("Select your VIctory-xmem repository first.")
+            return
+        repo = self._repo
+
+        def _worker() -> None:
+            accounts = discover_steam_accounts(repo=repo)
+            steam_running = host.is_steam_running()
+            flatpak_installed = host.is_xmemlauncher_flatpak_installed()
+            flatpak_bin = host.query_flatpak_bin()
+            has_flatpak_steam = any(a.install_kind == "flatpak" for a in accounts)
+            flatpak_perm = host.query_flatpak_steam_host_permission() if has_flatpak_steam else None
+            GLib.idle_add(
+                self._present_steam_dialog,
+                repo,
+                accounts,
+                steam_running,
+                flatpak_installed,
+                flatpak_bin,
+                flatpak_perm,
+            )
+
+        threading.Thread(target=_worker, name="steam-discover", daemon=True).start()
+
+    def _present_steam_dialog(
+        self,
+        repo: Path,
+        accounts: list[SteamAccount],
+        steam_running: bool,
+        flatpak_installed: bool,
+        flatpak_bin: str,
+        flatpak_perm: bool | None,
+    ) -> bool:
+        if self._repo != repo:
+            return GLib.SOURCE_REMOVE
+
+        def _grant_perm(cb) -> None:
+            def _worker() -> None:
+                ok, msg = host.grant_flatpak_steam_host_permission()
+                GLib.idle_add(_finish_grant, ok, msg)
+
+            def _finish_grant(ok: bool, msg: str) -> bool:
+                cb(ok, msg)
+                self.toast(msg)
+                return GLib.SOURCE_REMOVE
+
+            threading.Thread(target=_worker, name="steam-flatpak-perm", daemon=True).start()
+
+        dialogs.show_steam_shortcut_dialog(
+            self,
+            repo=repo,
+            accounts=accounts,
+            steam_running=steam_running,
+            flatpak_launcher_installed=flatpak_installed,
+            flatpak_bin=flatpak_bin,
+            flatpak_steam_permitted=flatpak_perm,
+            on_save=lambda acc, spec: self._save_steam_shortcut(repo, acc, spec, steam_running),
+            on_remove=lambda acc, mode: self._remove_steam_shortcut(repo, acc, mode, steam_running),
+            on_grant_flatpak_permission=_grant_perm,
+        )
+        return GLib.SOURCE_REMOVE
+
+    def _save_steam_shortcut(
+        self,
+        repo: Path,
+        account: SteamAccount,
+        spec: SteamShortcutSpec,
+        steam_running: bool,
+    ) -> None:
+        existing_appid = 0
+        for ex in account.existing_shortcuts:
+            if ex.launch_mode == spec.launch_mode and ex.appid:
+                existing_appid = ex.appid & 0xFFFFFFFF
+                break
+        target_appid = existing_appid or compute_shortcut_appid(spec.exe, spec.app_name)
+        icon_dest = grid_icon_host_path(account, target_appid)
+        icon_written = host.export_steam_icon_png(icon_dest)
+
+        res = upsert_steam_shortcut(
+            account,
+            spec,
+            repo=repo,
+            icon_host_path=icon_dest if icon_written else None,
+        )
+        if res.ok:
+            suffix = " Restart Steam so the shortcut appears." if steam_running else ""
+            self.toast(f"{res.message}{suffix}")
+        else:
+            self.toast(res.message)
+        self._refresh_steam_status_async()
+
+    def _remove_steam_shortcut(
+        self,
+        repo: Path,
+        account: SteamAccount,
+        launch_mode: str,
+        steam_running: bool,
+    ) -> None:
+        res = remove_steam_shortcut(account, repo=repo, launch_mode=launch_mode)
+        if res.ok:
+            suffix = " Restart Steam for the removal to take effect." if steam_running else ""
+            self.toast(f"{res.message}{suffix}")
+        else:
+            self.toast(res.message)
+        self._refresh_steam_status_async()

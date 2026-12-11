@@ -48,11 +48,16 @@ This bypasses GTK startup completely and runs `./run.sh play` on the host using 
 
 Optional companion flags with `--play`:
 
-- `--run-stale` — start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
-- `--no-gamescope` — bypass saved Gamescope settings for this launch (useful inside Steam Gaming Mode).
-- `--repo /path/to/VIctory-xmem` — use a specific checkout instead of the saved path.
-- `--dry-run` — print the resolved host command and exit without launching.
+- `--steam`: Steam shortcut launch mode. Forwards Steam identity, overlay, and Steam Input variables across `flatpak-spawn --host`, and skips nested Gamescope when already running inside Steam Gaming Mode.
+- `--run-stale`: start the existing `victory.exe` even if it predates `HEAD` (`RUN_STALE=1`).
+- `--no-gamescope`: bypass saved Gamescope settings for this launch.
+- `--gamescope`: force saved Gamescope settings even when already inside Steam Gaming Mode.
+- `--no-overlay`: disable the Steam Vulkan overlay layer for this launch.
+- `--repo /path/to/VIctory-xmem`: use a specific checkout instead of the saved path (also works without `--play` to open the launcher window on that checkout).
+- `--dry-run`: print the resolved host command and exit without launching.
 - Trailing `KEY=VALUE` arguments (for example `MUTE=1` or `CONSOLE=series-s`) are forwarded straight to `./run.sh play`.
+
+To stop an active session from a terminal or script without opening GTK, run `--stop` (or `stop`, with optional `--dry-run`).
 
 ## Features
 
@@ -92,6 +97,9 @@ Optional companion flags with `--play`:
    - **Missing Programs** (Prepare & Build) reads setup's `install first:` lines and installs the packages with dnf, apt or pacman through `pkexec`, or inside the selected distrobox with its passwordless `sudo`. The program-to-package table is best-effort per distribution.
    - **Create a Build Container** makes a Fedora `development` distrobox and switches builds into it.
    - **Launcher updates**: when the checkout's launcher version is newer than the running one, a banner offers to run `./install-launcher.sh`.
+10. **Add to Steam (`Play & Status` and main menu)**
+    - Detects Native, Flatpak (`com.valvesoftware.Steam`), and Snap Steam installs and their `userdata` accounts, with a folder picker for custom Steam paths.
+    - Writes, updates, or removes a Non-Steam Game entry in `shortcuts.vdf` using `env -u LD_LIBRARY_PATH -u LD_PRELOAD` (plus `flatpak-spawn --host` for Flatpak Steam) and `--play --steam` (or opening Xmemlauncher directly). Saves a `shortcuts.vdf.xmemlauncher.bak` backup, keeps existing shortcuts, playtime, collections, and custom artwork intact when updating, exports a 256x256 PNG icon into Steam's `config/grid/` folder, and can grant Flatpak Steam's host Flatpak permission in one click.
 
 ## Flatpak Permissions
 

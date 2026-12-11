@@ -13,9 +13,12 @@ from pathlib import Path
 from victory_launcher.core.cli import (
     DirectPlayRequest,
     build_direct_play_command,
+    in_gamescope_session,
     is_direct_play_invocation,
+    is_stop_invocation,
     parse_direct_play_args,
     run_direct_play,
+    run_headless_stop,
 )
 from victory_launcher.core.launcher_config import LauncherConfig
 
@@ -104,6 +107,27 @@ class DirectPlayParsingTests(unittest.TestCase):
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
             parse_direct_play_args(["--play", "123BAD=1"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_parse_steam_gamescope_and_no_overlay_flags(self) -> None:
+        req = parse_direct_play_args(["--play", "--steam", "--gamescope", "--no-overlay"])
+        self.assertTrue(req.steam)
+        self.assertTrue(req.force_gamescope)
+        self.assertFalse(req.no_gamescope)
+        self.assertTrue(req.no_overlay)
+
+    def test_gamescope_and_no_gamescope_mutually_exclusive(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
+            parse_direct_play_args(["--play", "--gamescope", "--no-gamescope"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_stop_invocation_detection(self) -> None:
+        self.assertTrue(is_stop_invocation(["--stop"]))
+        self.assertTrue(is_stop_invocation(["stop"]))
+        self.assertTrue(is_stop_invocation(["--stop", "--dry-run"]))
+        self.assertFalse(is_stop_invocation([]))
+        self.assertFalse(is_stop_invocation(["--play"]))
+        self.assertFalse(is_stop_invocation(["--", "--stop"]))
 
 
 class DirectPlayCommandBuildTests(unittest.TestCase):
@@ -222,6 +246,74 @@ class DirectPlayCommandBuildTests(unittest.TestCase):
             assert cmd is not None
             self.assertEqual(cmd.env.get("RUN_STALE"), "1")
             self.assertNotIn("RUN_STALE=1", cmd.argv)
+
+    def test_steam_gaming_mode_auto_skips_nested_gamescope_unless_forced(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_fake_repo(Path(tmp) / "VIctory-xmem")
+            cfg = LauncherConfig(
+                repo_path=str(repo),
+                gamescope={"enabled": True, "window_mode": "fullscreen"},
+            )
+            gaming_mode_env = {
+                "SteamGameId": "9999",
+                "SteamGamepadUI": "1",
+                "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0",
+                "ENABLE_VK_LAYER_VALVE_steam_overlay_1": "1",
+                "SDL_GAMECONTROLLERCONFIG": "03000000:pad",
+                "WAYLAND_DISPLAY": "wayland-0",
+                "DISPLAY": ":99",
+            }
+            self.assertTrue(in_gamescope_session(gaming_mode_env))
+
+            # Auto-skips nested Gamescope in Steam Gaming Mode, forwards safe Steam env vars,
+            # and never leaks sandbox-remapped WAYLAND_DISPLAY/DISPLAY.
+            cmd_auto, err = build_direct_play_command(
+                DirectPlayRequest(steam=True),
+                cfg=cfg,
+                environ=gaming_mode_env,
+            )
+            self.assertEqual(err, "")
+            assert cmd_auto is not None
+            self.assertEqual(cmd_auto.argv[0], "bash")
+            self.assertEqual(cmd_auto.env["SteamGamepadUI"], "1")
+            self.assertEqual(cmd_auto.env["ENABLE_VK_LAYER_VALVE_steam_overlay_1"], "1")
+            self.assertEqual(cmd_auto.env["SDL_GAMECONTROLLERCONFIG"], "03000000:pad")
+            self.assertNotIn("WAYLAND_DISPLAY", cmd_auto.env)
+            self.assertNotIn("DISPLAY", cmd_auto.env)
+
+            # --gamescope forces Gamescope even inside Steam Gaming Mode.
+            cmd_forced, err = build_direct_play_command(
+                DirectPlayRequest(steam=True, force_gamescope=True),
+                cfg=cfg,
+                environ=gaming_mode_env,
+            )
+            self.assertEqual(err, "")
+            assert cmd_forced is not None
+            self.assertEqual(cmd_forced.argv[0], "gamescope")
+
+            # Desktop Steam (no Gaming Mode / Gamescope session) keeps saved Gamescope active.
+            cmd_desktop, err = build_direct_play_command(
+                DirectPlayRequest(steam=True),
+                cfg=cfg,
+                environ={"SteamGameId": "9999", "XDG_CURRENT_DESKTOP": "GNOME"},
+            )
+            self.assertEqual(err, "")
+            assert cmd_desktop is not None
+            self.assertEqual(cmd_desktop.argv[0], "gamescope")
+
+    def test_no_overlay_disables_steam_vulkan_layer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_fake_repo(Path(tmp) / "VIctory-xmem")
+            cfg = LauncherConfig(repo_path=str(repo))
+            cmd, err = build_direct_play_command(
+                DirectPlayRequest(steam=True, no_overlay=True),
+                cfg=cfg,
+                environ={"ENABLE_VK_LAYER_VALVE_steam_overlay_1": "1", "SteamGameId": "77"},
+            )
+            self.assertEqual(err, "")
+            assert cmd is not None
+            self.assertNotIn("ENABLE_VK_LAYER_VALVE_steam_overlay_1", cmd.env)
+            self.assertEqual(cmd.env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"], "1")
 
 
 class DirectPlayExecutionTests(unittest.TestCase):
@@ -348,6 +440,46 @@ class DirectPlayExecutionTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("run.sh play", proc.stdout)
+
+    def test_headless_stop_lists_and_stops_active_scopes(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(argv: list[str]) -> tuple[int, str, str]:
+            calls.append(list(argv))
+            if "list-units" in argv:
+                return 0, "um-play-4242.scope loaded active running\n", ""
+            return 0, "", ""
+
+        out = io.StringIO()
+        rc = run_headless_stop(["--stop"], in_flatpak=True, stdout=out, run_fn=fake_run)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:2], ["flatpak-spawn", "--host"])
+        self.assertIn("um-play-4242.scope", calls[1])
+        self.assertIn("Stopped um-play-4242.scope", out.getvalue())
+
+    def test_headless_stop_handles_no_active_session_and_dry_run(self) -> None:
+        out = io.StringIO()
+        rc = run_headless_stop(
+            ["--stop"],
+            in_flatpak=False,
+            stdout=out,
+            run_fn=lambda _argv: (0, "", ""),
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("No active VIctory session", out.getvalue())
+
+        out_dry = io.StringIO()
+        calls: list[list[str]] = []
+
+        def fake_dry(argv: list[str]) -> tuple[int, str, str]:
+            calls.append(list(argv))
+            return 0, "um-play-9001.scope loaded active running\n", ""
+
+        rc_dry = run_headless_stop(["--stop", "--dry-run"], in_flatpak=False, stdout=out_dry, run_fn=fake_dry)
+        self.assertEqual(rc_dry, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("systemctl --user stop um-play-9001.scope", out_dry.getvalue())
 
 
 if __name__ == "__main__":

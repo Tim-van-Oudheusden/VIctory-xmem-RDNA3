@@ -26,7 +26,10 @@ from typing import TextIO
 
 from victory_launcher.core.commands import (
     HostCommand,
+    list_active_scopes_command,
+    parse_active_scopes,
     run_script_command,
+    stop_scopes_command,
     wrap_nix_shell,
 )
 from victory_launcher.core.gamescope import GamescopeOptions, build_gamescope_argv
@@ -50,12 +53,36 @@ EARLY_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 
-# Steam identity env vars checked by run.sh (STEAM_UID_MAP=auto) when launched via Steam.
+# Steam, Gaming Mode, Vulkan overlay, and Steam Input env vars forwarded across
+# `flatpak-spawn --host`. Intentionally omits sandbox-remapped DISPLAY/WAYLAND_DISPLAY.
 STEAM_PASSTHROUGH_KEYS: tuple[str, ...] = (
     "SteamGameId",
     "SteamOverlayGameId",
     "SteamAppId",
+    "SteamGamepadUI",
+    "SteamTenfoot",
+    "SteamDeck",
+    "STEAM_DECK",
+    "SteamOS",
+    "GAMESCOPE_WAYLAND_DISPLAY",
+    "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
+    "DISABLE_VK_LAYER_VALVE_steam_overlay_1",
+    "SDL_GAMECONTROLLERCONFIG",
+    "SDL_GAMECONTROLLER_IGNORE_DEVICES",
+    "SDL_GAMECONTROLLER_IGNORE_DEVICES_EXCEPT",
+    "SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD",
+    "EnableConfiguratorSupport",
 )
+
+
+def in_gamescope_session(environ: Mapping[str, str]) -> bool:
+    """Return True when already inside a Gamescope / Steam Gaming Mode compositor."""
+    if environ.get("GAMESCOPE_WAYLAND_DISPLAY", "").strip():
+        return True
+    if environ.get("SteamGamepadUI", "").strip() == "1":
+        return True
+    desktop = environ.get("XDG_CURRENT_DESKTOP", "").strip().lower()
+    return desktop == "gamescope" or "gamescope" in desktop.split(":")
 
 
 @dataclass(frozen=True)
@@ -64,9 +91,36 @@ class DirectPlayRequest:
 
     run_stale: bool = False
     no_gamescope: bool = False
+    force_gamescope: bool = False
+    steam: bool = False
+    no_overlay: bool = False
     repo: str = ""
     dry_run: bool = False
     extra_vars: dict[str, str] | None = None
+
+
+def is_stop_invocation(argv: Sequence[str]) -> bool:
+    """Return True when CLI args ask to stop active game sessions without opening GTK."""
+    skip_next = False
+    saw_positional = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token == "--":
+            break
+        if token == "--stop":
+            return True
+        if token == "--repo":
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if not saw_positional:
+            saw_positional = True
+            if token == "stop":
+                return True
+    return False
 
 
 def is_direct_play_invocation(argv: Sequence[str]) -> bool:
@@ -137,8 +191,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         epilog=(
             "Examples:\n"
             "  flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play\n"
+            "  flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play --steam\n"
             "  flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play --no-gamescope\n"
             "  flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --play --run-stale MUTE=1\n"
+            "  flatpak run --user io.github.tim_van_oudheusden.Xmemlauncher --stop\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -149,14 +205,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Immediately boot the game without opening the launcher window.",
     )
     parser.add_argument(
+        "--steam",
+        action="store_true",
+        help=(
+            "Steam shortcut launch mode: forwards Steam/overlay/controller env vars and "
+            "skips nested Gamescope automatically inside Steam Gaming Mode."
+        ),
+    )
+    parser.add_argument(
         "--run-stale",
         action="store_true",
         help="Start victory.exe even if it predates the current checkout (sets RUN_STALE=1).",
     )
-    parser.add_argument(
+    gs_group = parser.add_mutually_exclusive_group()
+    gs_group.add_argument(
         "--no-gamescope",
         action="store_true",
         help="Bypass saved Gamescope wrapper settings for this launch.",
+    )
+    gs_group.add_argument(
+        "--gamescope",
+        action="store_true",
+        help="Force saved Gamescope wrapper even when already inside Steam Gaming Mode.",
+    )
+    parser.add_argument(
+        "--no-overlay",
+        action="store_true",
+        help="Disable the Steam Vulkan overlay layer for this launch.",
     )
     parser.add_argument(
         "--repo",
@@ -196,6 +271,9 @@ def parse_direct_play_args(argv: Sequence[str]) -> DirectPlayRequest:
     return DirectPlayRequest(
         run_stale=bool(ns.run_stale),
         no_gamescope=bool(ns.no_gamescope),
+        force_gamescope=bool(ns.gamescope),
+        steam=bool(ns.steam),
+        no_overlay=bool(ns.no_overlay),
         repo=str(ns.repo or "").strip(),
         dry_run=bool(ns.dry_run),
         extra_vars=extra_vars,
@@ -273,9 +351,18 @@ def build_direct_play_command(
         if steam_val and steam_key not in extra_env:
             extra_env[steam_key] = steam_val
 
+    if request.no_overlay:
+        extra_env.pop("ENABLE_VK_LAYER_VALVE_steam_overlay_1", None)
+        extra_env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
+
     wrapper: list[str] = []
     gs_opts = GamescopeOptions.from_mapping(active_cfg.gamescope)
-    if gs_opts.enabled and not request.no_gamescope:
+    skip_nested_gamescope = (
+        (request.steam or bool(env_source.get("SteamGameId")) or bool(env_source.get("SteamGamepadUI")))
+        and in_gamescope_session(env_source)
+        and not request.force_gamescope
+    )
+    if gs_opts.enabled and not request.no_gamescope and not skip_nested_gamescope:
         game_output = script_vars.get("VICTORY_OUTPUT", "")
         if not game_output:
             doc = RunConfDocument.load(repo)
@@ -353,4 +440,73 @@ def run_direct_play(
     except OSError as exc:
         print(f"xmemlauncher: failed to execute {spawn_argv[0]}: {exc}", file=err_stream)
         return 127
+    return 0
+
+
+def run_headless_stop(
+    argv: Sequence[str],
+    *,
+    in_flatpak: bool | None = None,
+    stdout: TextIO | None = None,
+    stderr: TextIO | None = None,
+    run_fn: Callable[[list[str]], tuple[int, str, str]] | None = None,
+) -> int:
+    """Stop active `um-*.scope` VIctory sessions without importing GTK."""
+    import subprocess
+
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+
+    dry_run = "--dry-run" in argv
+    if "--help" in argv or "-h" in argv:
+        print(
+            "usage: xmemlauncher --stop [--dry-run]\n\n"
+            "Stop active VIctory-xmem systemd user scopes (um-*.scope) without opening the launcher window.",
+            file=out_stream,
+        )
+        return 0
+
+    flatpak = Path("/.flatpak-info").exists() if in_flatpak is None else in_flatpak
+
+    def _default_run(cmd_argv: list[str]) -> tuple[int, str, str]:
+        try:
+            proc = subprocess.run(
+                cmd_argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                timeout=15.0,
+                check=False,
+            )
+            return proc.returncode, proc.stdout, proc.stderr
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return 127, "", str(exc)
+
+    runner = _default_run if run_fn is None else run_fn
+    list_argv = list_active_scopes_command().to_spawn_argv(in_flatpak=flatpak)
+    rc, list_out, list_err = runner(list_argv)
+    if rc != 0:
+        detail = list_err.strip() or f"exit code {rc}"
+        print(f"xmemlauncher: could not query active sessions ({detail})", file=err_stream)
+        return 1
+
+    units = parse_active_scopes(list_out)
+    if not units:
+        print("No active VIctory session running.", file=out_stream)
+        return 0
+
+    stop_cmd = stop_scopes_command(units)
+    if dry_run:
+        print(format_dry_run_command(stop_cmd, in_flatpak=flatpak), file=out_stream)
+        return 0
+
+    stop_argv = stop_cmd.to_spawn_argv(in_flatpak=flatpak)
+    stop_rc, _stop_out, stop_err = runner(stop_argv)
+    if stop_rc != 0:
+        detail = stop_err.strip() or f"exit code {stop_rc}"
+        print(f"xmemlauncher: failed to stop {', '.join(units)} ({detail})", file=err_stream)
+        return 1
+
+    print(f"Stopped {', '.join(units)}", file=out_stream)
     return 0

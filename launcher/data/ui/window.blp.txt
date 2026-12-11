@@ -195,6 +195,7 @@ menu primary_menu {
   section {
     item ("_Select Repository Folder…", "win.choose-repo")
     item ("_Open Saves & Profile Folder", "win.open-profile-dir")
+    item ("_Add to Steam…", "win.add-to-steam")
     item ("_Check for Updates", "win.check-updates")
     item ("_Reload run.conf", "win.reload-conf")
   }
