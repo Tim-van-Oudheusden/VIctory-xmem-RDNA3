@@ -84,6 +84,19 @@ class SettingsCatalogTests(unittest.TestCase):
         self.assertEqual(defs_by_name["VICTORY_HW_RT_COMPACT"].default, "auto")
         self.assertEqual(defs_by_name["VICTORY_HW_RT_LEAN_BUILDER"].default, "1")
 
+        rt_tuning = next(item for item in display if item.key == "VICTORY_RT_TUNING")
+        self.assertEqual(rt_tuning.group, "Graphics & Detail")
+        self.assertFalse(rt_tuning.rewarms_pipelines)
+        self.assertEqual(rt_tuning.default_value, "stock")
+        self.assertEqual(rt_tuning.choices, ("stock", "crisp", "crisp-perf", "raw"))
+        self.assertEqual(rt_tuning.short_label_for("crisp-perf"), "Crisp (Perf)")
+
+        rt_exp = next(item for item in display if item.key == "VICTORY_RT_EXPERIMENTAL")
+        self.assertEqual(rt_exp.group, "Advanced & Experimental")
+        self.assertFalse(rt_exp.rewarms_pipelines)
+        self.assertEqual(rt_exp.default_value, "0")
+        self.assertEqual(rt_exp.choices, ("0", "1"))
+
     def test_proton_is_a_launcher_only_text_setting(self) -> None:
         proton = next(item for item in build_display_settings([]) if item.key == "PROTON")
         self.assertEqual(proton.kind, "text")

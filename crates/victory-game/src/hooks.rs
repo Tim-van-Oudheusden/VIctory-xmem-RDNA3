@@ -62,6 +62,93 @@ pub struct Viewports {
     pub perspective: usize,
 }
 
+/// Verified RVAs for the title's ray-tracing global parameters, tier tables,
+/// and reflection tile-teardown arrays (build 1.0.2.1; global map attributed
+/// to `sov87/larp-rt-ultra 2.0.0`, GPL-3.0-or-later).
+#[derive(Debug, Clone, Copy)]
+pub struct RtTuningGlobals {
+    /// Active GI quality tier (`i32`, `0..=3`, stock `1`).
+    pub gi_tier: usize,
+    /// Reflection roughness `alpha^2` thresholds (`[f32; 2]`, stock `[0.025, 0.05]`).
+    pub refl_alpha2: usize,
+    /// Reflection sample/bounce caps (`[u32; 2]`, `.data` stock `[16, 16]`).
+    pub refl_caps: usize,
+    /// Reflection denoiser enable flag (`u8`, stock `1`).
+    pub refl_denoise: usize,
+    /// Reflection temporal minimum blend factor (`f32`, stock `0.05`).
+    pub refl_min_blend: usize,
+    /// Reflection temporal accumulation ramp (`f32`, stock `8.0`).
+    pub refl_ramp: usize,
+    /// Reflection upscale switch (`u8`, stock `1`; must be `0` while `gi_tier == 3`).
+    pub refl_upscale: usize,
+    /// Live copies of tier-row `[e0, e1, ...]` smoothstep vectors (`[[f32; 4]; 6]`):
+    /// `[0x06B4DF70, 0x06B4DF80, 0x06B4DF90, 0x0876E160, 0x0876E170, 0x0876E180]`.
+    pub refl_nan_live: [usize; 6],
+    /// Reflection ray trace distances (`[f32; 4]`, stock `[75.0, 150.0, 75.0, 75.0]`).
+    pub refl_trace_dist: usize,
+    /// Reflection spatial filter passes (`u32`, stock `4`).
+    pub refl_spatial_passes: usize,
+    /// GI screen-probe history weight (`f32`, stock `8.0`).
+    pub gi_probe_weight: usize,
+    /// GI screen-probe temporal hysteresis (`f32`, stock `0.995`).
+    pub gi_probe_hyst: usize,
+    /// GI radiance-cache temporal hysteresis A (`f32`, stock `0.995`).
+    pub gi_rad_hyst_a: usize,
+    /// GI radiance-cache temporal hysteresis B (`f32`, stock `0.95`).
+    pub gi_rad_hyst_b: usize,
+    /// GI radiance-cache enable flag (`i32`, stock `1`).
+    pub gi_rad_flag: usize,
+    /// GI radiance-cache update batch (`i32`, stock `8`).
+    pub gi_rad_batch: usize,
+    /// GI radiance-cache temporal hysteresis C (`f32`, stock `0.95`).
+    pub gi_rad_hyst_c: usize,
+    /// Tier 2 (High) RT quality row (`0x100` bytes).
+    pub tier_high: usize,
+    /// Tier 3 (Ultra) RT quality row (`0x100` bytes).
+    pub tier_ultra: usize,
+    /// Auxiliary stock canary constants (`1.0`, `0.25`, `0.75`).
+    pub canary_1_0: usize,
+    pub canary_0_25: usize,
+    pub canary_0_75: usize,
+    /// Reflection tile teardown resource alias array (`[u64; 4]`, `0x20` bytes).
+    pub teardown_res_alias: usize,
+    /// Reflection tile teardown view alias array (`[u64; 4]`, `0x20` bytes).
+    pub teardown_view_alias: usize,
+    /// Reflection tile teardown resource owner array (`[u64; 4]`, `0x20` bytes).
+    pub teardown_res_owner: usize,
+    /// Reflection tile teardown view owner array (`[u64; 4]`, `0x20` bytes).
+    pub teardown_view_owner: usize,
+}
+
+/// Verified function prologues and global RVAs for always-on RT engine bug
+/// fixes and optional RT denoiser tuning presets.
+#[derive(Debug, Clone, Copy)]
+pub struct RtTuning {
+    /// Reflection tile teardown (`0x0358D170`), which double-frees aliased
+    /// slots in `teardown_{res,view}_alias` unless cleared before entry.
+    pub tile_teardown: Function,
+    /// RT tier init/reset (`0x01EEA9E0`), which copies tier-row vectors and
+    /// reflection caps/passes into live globals and sets up tile aliases.
+    pub tier_reset: Function,
+    /// Per-frame reflection setup (`0x0358DF90`), reading reflection globals
+    /// and computing `1 / (e1 - e0)` on `0x0876E160..80`.
+    pub refl_frame: Function,
+    /// Per-frame reflection dispatch gate A (`0x004D6570`), reading
+    /// `refl_denoise` (`u8`) and `refl_upscale` (`u8`).
+    pub refl_dispatch_a: Function,
+    /// Per-frame reflection dispatch gate B (`0x03596520`), reading
+    /// `refl_denoise` (`u8`) and `refl_upscale` (`u8`).
+    pub refl_dispatch_b: Function,
+    /// Per-frame GI screen-probe setup (`0x03566BE0`), reading
+    /// `gi_probe_weight` and `gi_probe_hyst`.
+    pub gi_screen_probes: Function,
+    /// Per-frame GI radiance-cache setup A (`0x03573AD0`).
+    pub gi_radiance_a: Function,
+    /// Per-frame GI radiance-cache setup B (`0x0357DA80`).
+    pub gi_radiance_b: Function,
+    pub globals: RtTuningGlobals,
+}
+
 /// Hooks verified for one exact executable build.
 #[derive(Debug, Clone, Copy)]
 pub struct Hooks {
@@ -76,6 +163,7 @@ pub struct Hooks {
     /// `tex_stream_band_from_thresholds(d2, thresholds, n, scale) -> band`:
     /// leaf function choosing every streamed texture's mip band (0..=3).
     pub stream_band: Option<Function>,
+    pub rt_tuning: Option<RtTuning>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -132,6 +220,110 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x45, 0x85, 0xC0, 0x74, 0x2C],
         rip_relative: &[],
     }),
+    rt_tuning: Some(RtTuning {
+        // push r15..rbx; sub rsp, 0x28.
+        tile_teardown: Function {
+            rva: 0x0358_D170,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                0x83, 0xEC, 0x28,
+            ],
+            rip_relative: &[],
+        },
+        // push rbp; push r15..rbx; sub rsp, 0x248.
+        tier_reset: Function {
+            rva: 0x01EE_A9E0,
+            entry: &[
+                0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48,
+                0x81, 0xEC, 0x48, 0x02, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push r15, r14, rsi, rdi, rbp, rbx; sub rsp, 0x498.
+        refl_frame: Function {
+            rva: 0x0358_DF90,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x98, 0x04,
+                0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push r15, r14, r12, rsi, rdi, rbp, rbx; sub rsp, 0x30.
+        refl_dispatch_a: Function {
+            rva: 0x004D_6570,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30,
+            ],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 0x158.
+        refl_dispatch_b: Function {
+            rva: 0x0359_6520,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                0x81, 0xEC, 0x58, 0x01, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push r14, rsi, rdi, rbp, rbx; sub rsp, 0xA40.
+        gi_screen_probes: Function {
+            rva: 0x0356_6BE0,
+            entry: &[
+                0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x40, 0x0A, 0x00, 0x00,
+            ],
+            rip_relative: &[],
+        },
+        // push rsi; sub rsp, 0x340.
+        gi_radiance_a: Function {
+            rva: 0x0357_3AD0,
+            entry: &[0x56, 0x48, 0x81, 0xEC, 0x40, 0x03, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        // push r15..rbx; sub rsp, 0x48.
+        gi_radiance_b: Function {
+            rva: 0x0357_DA80,
+            entry: &[
+                0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48,
+                0x83, 0xEC, 0x48,
+            ],
+            rip_relative: &[],
+        },
+        globals: RtTuningGlobals {
+            gi_tier: 0x06B4_DEF4,
+            refl_alpha2: 0x06B4_DF00,
+            refl_caps: 0x06B4_DF18,
+            refl_denoise: 0x06B4_DF28,
+            refl_min_blend: 0x06B4_DF40,
+            refl_ramp: 0x06B4_DF48,
+            refl_upscale: 0x06B4_DF58,
+            refl_nan_live: [
+                0x06B4_DF70,
+                0x06B4_DF80,
+                0x06B4_DF90,
+                0x0876_E160,
+                0x0876_E170,
+                0x0876_E180,
+            ],
+            refl_trace_dist: 0x06B4_E010,
+            refl_spatial_passes: 0x06B4_E030,
+            gi_probe_weight: 0x06B4_DC94,
+            gi_probe_hyst: 0x06B4_DC98,
+            gi_rad_hyst_a: 0x06B4_DD94,
+            gi_rad_hyst_b: 0x06B4_DD9C,
+            gi_rad_flag: 0x06B4_DE20,
+            gi_rad_batch: 0x06B4_DE24,
+            gi_rad_hyst_c: 0x06B4_DE28,
+            tier_high: 0x06B4_D960,
+            tier_ultra: 0x06B4_DA60,
+            canary_1_0: 0x06B5_31DC,
+            canary_0_25: 0x06B5_321C,
+            canary_0_75: 0x06B5_3224,
+            teardown_res_alias: 0x0876_E640,
+            teardown_view_alias: 0x0876_E660,
+            teardown_res_owner: 0x0876_E680,
+            teardown_view_owner: 0x0876_E6A0,
+        },
+    }),
 }];
 
 /// Returns the verified hook table for an executable with this BLAKE3 hex hash.
@@ -154,6 +346,7 @@ mod tests {
         assert!(h.global_tables.is_some());
         assert!(h.viewports.is_some());
         assert!(h.stream_band.is_some());
+        assert!(h.rt_tuning.is_some());
         assert!(hooks("0000000000000000").is_none());
     }
 }

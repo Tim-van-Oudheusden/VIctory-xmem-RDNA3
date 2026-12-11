@@ -8,13 +8,36 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Installs all applicable hooks for the executable identified by `blake3_hex`,
-/// mapped at `base`. Must be called before title code executes.
-pub fn install(blake3_hex: &str, base: usize) {
+/// mapped at `base` with `image_size`. Must be called before title code executes.
+pub fn install(
+    blake3_hex: &str,
+    base: usize,
+    image_size: usize,
+    rt_enabled: bool,
+    is_series_s: bool,
+) {
     watchdog_heartbeat(blake3_hex, base);
     rain_height_range(blake3_hex, base);
     global_tables(blake3_hex, base);
     camera_source(blake3_hex, base);
     stream_band(blake3_hex, base);
+    rt_tuning(blake3_hex, base, image_size, rt_enabled, is_series_s);
+}
+
+fn rt_tuning(
+    blake3_hex: &str,
+    base: usize,
+    image_size: usize,
+    rt_enabled: bool,
+    is_series_s: bool,
+) {
+    let Some(rt) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_tuning) else {
+        return;
+    };
+    // SAFETY: mapped title image at `base..base + image_size`; no title thread runs yet.
+    unsafe {
+        victory_hle::rt_tuning::install(&rt, base, image_size, rt_enabled, is_series_s);
+    }
 }
 
 fn watchdog_heartbeat(blake3_hex: &str, base: usize) {

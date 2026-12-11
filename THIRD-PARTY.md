@@ -64,3 +64,15 @@ CNF-Larp and ZiZc3's VI-Patch (<https://github.com/ZiZc3/VI-Patch>).
 The six instruction rewrites and their weather arithmetic are retained under
 `VICTORY_WEATHER=varied`; XMEM adds its configuration, benchmark exclusion and
 explicit rollback checks.
+
+## larp-rt-ultra
+
+The build `1.0.2.1` ray-tracing global RVA map, tier-table layout, engine bug
+characterizations (tile teardown double-free at `0x0358D170`, Ultra-row
+`1/(e1-e0)` NaN vectors, reflection upscale switch `0x06B4DF58`), and preset
+parameter targets in `crates/victory-game/src/hooks.rs` and
+`crates/victory-hle/src/rt_tuning.rs` follow `sov87/larp-rt-ultra` (`2.0.0`,
+GPL-3.0-or-later). All RVAs, operand widths, stock values, and function
+prologues were independently verified against `game_scarlett_master.exe`
+`1.0.2.1` and implemented natively with VIctory-xmem's fail-closed canary
+checks and synchronous `callhook` entry hooks.

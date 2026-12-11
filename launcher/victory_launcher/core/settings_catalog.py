@@ -228,6 +228,42 @@ _CURATED: dict[str, SettingMeta] = {
         impacts=("FPS: Higher with RT", "Re-warms if changed"),
         rewarms_pipelines=True,
     ),
+    "VICTORY_RT_TUNING": SettingMeta(
+        key="VICTORY_RT_TUNING",
+        title="Ray-Tracing Denoiser Tuning",
+        group="Graphics & Detail",
+        summary=(
+            "Tunes the game's reflection denoiser and GI responsiveness on build 1.0.2.1 without re-warming pipelines. "
+            "Always-on RT engine bug fixes stay active whenever ray tracing is on. Crisp reduces temporal smearing "
+            "and raises trace distance 1.5×; Crisp (Perf) keeps stock 1.0× trace distance for RDNA 2/3; Raw disables "
+            "reflection denoising (grainy 1-spp)."
+        ),
+        default_label="Default (Stock)",
+        choice_labels={
+            "stock": "Stock — Game defaults (engine bug fixes still active)",
+            "crisp": "Crisp — Sharper reflections, less smearing, 1.5× trace distance",
+            "crisp-perf": "Crisp (Perf) — Sharper reflections, stock 1.0× trace distance",
+            "raw": "Raw — Reflection denoiser & spatial filter off (grainy 1-spp)",
+        },
+        impacts=("Visuals: Reflections & GI", "No pipeline re-warm"),
+        rewarms_pipelines=False,
+    ),
+    "VICTORY_RT_EXPERIMENTAL": SettingMeta(
+        key="VICTORY_RT_EXPERIMENTAL",
+        title="Experimental RT Quality Tiers",
+        group="Advanced & Experimental",
+        summary=(
+            "Experimental Series X RT tier table edits: raises High tier budgets (32/32) and unlocks Ultra tier "
+            "full-res Q3 GI probe spacing (32/4/2.0). Keep Off unless testing RT quality tiers."
+        ),
+        default_label="Default (Off)",
+        choice_labels={
+            "0": "Off — Stock RT tier tables",
+            "1": "On — Experimental High/Ultra tier edits (Series X)",
+        },
+        impacts=("Experimental", "Series X only"),
+        rewarms_pipelines=False,
+    ),
     "VICTORY_FRAME_INTERVAL_MS": SettingMeta(
         key="VICTORY_FRAME_INTERVAL_MS",
         title="Frame Rate Limit",

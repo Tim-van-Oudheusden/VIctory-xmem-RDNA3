@@ -149,6 +149,22 @@ VICTORY_BVH_BUILDER=1
 # label: Hardware ray tracing test
 VICTORY_BVH_HARDWARE=
 
+# Ray-tracing denoiser & GI tuning preset on build 1.0.2.1 (always-on RT bug
+# fixes stay active with RT on; zero pipeline re-warm).
+# stock: game defaults; crisp: sharper reflections & faster GI convergence
+# (1.5x trace distance, batch 12); crisp-perf: crisp responsiveness keeping
+# stock 1.0x trace distance and batch 8; raw: reflection denoiser & spatial
+# passes off (grainy 1-spp).
+# choices: stock|crisp|crisp-perf|raw
+# label: Ray-tracing denoiser tuning
+VICTORY_RT_TUNING=stock
+
+# Experimental RT quality tier edits on Series X (High tier budgets 32/32 and
+# Ultra tier full-res Q3 probe spacing 32/4/2.0). Off by default.
+# choices: 0|1
+# label: Experimental RT tier edits
+VICTORY_RT_EXPERIMENTAL=0
+
 # How far detailed models reach (0.05 to 1.0; lower: fewer draws, more pop-in).
 # choices: 0.05|0.1|0.15|0.25|0.35|0.5|0.75|1.0
 # label: Model detail distance

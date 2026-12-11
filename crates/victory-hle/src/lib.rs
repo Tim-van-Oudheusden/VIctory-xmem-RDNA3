@@ -30,6 +30,7 @@ pub mod modules;
 pub mod mousehook;
 pub mod rainrange;
 mod registry;
+pub mod rt_tuning;
 pub mod runtime;
 #[cfg(windows)]
 pub mod vehicle;

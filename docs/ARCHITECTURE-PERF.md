@@ -6620,15 +6620,27 @@ Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based
   - **What the expectation got wrong / side finding:** Early audio stutters and periodic `~55 ms` spikes were traced live to a flapping USB Blue Microphone (`error -71`, disconnecting every 10–40 s and causing WirePlumber + Wine WASAPI stream resets); unplugging it stopped the disconnects cleanly.
 - **Launcher `0.2.9` fix (`launcher/victory_launcher/core/cache_status.py`):** Updated `detect_hwrt_shader_log_mtime()` to recognize `"the ray-tracing node test by the card's own instruction on=true"` (what `./run.sh shaders` actually logs) for legacy logs predating `.translated-sets`, without overriding mismatched `translator` summary lines, and bumped Xmemlauncher to `0.2.9` ahead of promoting `unstable → test → main`.
 
+---
 
+## Issue `#1075` Phase 1 — Always-On RT Engine Fixes & `VICTORY_RT_TUNING` Presets (`feat/rt-denoiser-tuning`)
 
+- **What changed:**
+  - Verified all build `1.0.2.1` (`b99f876b74d4a77f…`) RT global RVAs, stock `.data` values, operand widths (`0x06B4DF28` and `0x06B4DF58` are `u8`), tier-row tables (`0x06B4D760..0x06B4DB60`), and 8 zero-RIP-relative entry prologues directly against `game_scarlett_master.exe` (global map attributed to `sov87/larp-rt-ultra 2.0.0`, GPL-3.0-or-later, recorded in `THIRD-PARTY.md`).
+  - Added `RtTuning` / `RtTuningGlobals` in `crates/victory-game/src/hooks.rs` and `crates/victory-hle/src/rt_tuning.rs` wired through `apps/victory/src/hooks.rs` + `run.rs`, with fail-closed pre-execution canary & prologue verification before any title thread runs, synchronous `callhook::hook_entry` enforcement (plus `after_stub` on `0x01EEA9E0` tier reset) using dirty-checked volatile writes:
+    1. **Always-on RT engine fixes (`VICTORY_RT_FIXES=1` default when `VICTORY_BVH_BUILDER=1`):** reflection tile teardown double-free guard at `0x0358D170` (clears aliased `0x0876E640`/`0x0876E660` slots matching owning `0x0876E680`/`0x0876E6A0`), Ultra-row `1/(e1-e0)` NaN sanitization (`0x06B4DA60 + 0x60..+0xA0` and degenerate live copies `0x06B4DF70/80/90`, `0x0876E160/70/80` replaced with Tier 2 High finite vectors without disturbing valid Tier 0–2 rows), and reflection upscale switch (`0x06B4DF58 = 0` when `0x06B4DEF4 == 3`, else `1`).
+    2. **Opt-in presets (`VICTORY_RT_TUNING=stock|crisp|crisp-perf|raw`, default `stock`) & `VICTORY_RT_EXPERIMENTAL=0|1` (default `0`, Series X only):** exposed in `run.conf.default` (F1 menu), Xmemlauncher `settings_catalog.py` (`rewarms_pipelines=False`), `README.md`, and `run.sh` benchmark isolation (preserving explicit CLI overrides). Zero shader/pipeline cache invalidation (`2a582c211fb5dc5a` intact).
+- **Offline verification:** Portable Rust crates (`335/335` `victory-shader`, `victory-game`, `victory-core`, etc.), `victory-hle` under Wine (`306/306`, `0` failed, including 8 `rt_tuning::tests::*`), `122/122` launcher tests, and all `tools/test-*.sh` checks passed.
+- **Measured 6-min BuildWatch 1440p FSR 4 Quality HWRT `downtown` runs (`BENCH_NO_RESTART=1`, RX 7900 XT, `0` errors / `0` clock gaps `> 1.4 s` / `0` refused copies / `0` HWRT losses across all 4 runs):**
+  - Pre-run expectations `[inference]`: `stock` matches `84140409` (`~20.9–21.2 ms` OLS@6.5k); `crisp-perf` saves `0.0–0.4 ms` from halving spatial passes (`4 → 2`); `crisp` adds `+0.1–0.5 ms` over `crisp-perf` for `1.5×` trace distance & batch `12`; `raw` saves another `0.2–0.6 ms` from disabling reflection denoising (`0x06B4DF28=0`, `0x06B4E030=0`).
 
+| Preset (`VICTORY_RT_TUNING`) | Run Dir / Log / Go (UTC) | Raw Avg / Med | `1%` / `0.1%` / Longest | `>50` / `>100 ms` | Mean Draws (65w) | `OLS@6.5k` (skip-30s) | vs `stock` | `gpu_wait` / `prep` / VRAM |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `stock` (+ fixes) | `20261211-195655` / `play-rt1075-stock.log` (`18:57:37`) | `48.9 FPS` / `20.4 ms` | `31.9` / `22.8` / `95.2 ms` | `9 / 0` | `6,438` | **`21.18 ms` (`47.21 FPS`)** | — | `7.23 / 3.96 ms` / `15.5 GB` |
+| `crisp-perf` | `20261211-200509` / `play-rt1075-crisp-perf.log` (`19:05:52`) | **`50.4 FPS`** / **`19.9 ms`** | **`33.1`** / `23.3` / `81.9 ms` | `8 / 0` | `6,200` | **`20.92 ms` (`47.80 FPS`)** | **`-0.26 ms` (`+0.59 FPS`)** | `6.81 / 3.82 ms` / `15.3 GB` |
+| `crisp` | `20261211-201212` / `play-rt1075-crisp.log` (`19:12:54`) | `48.0 FPS` / `20.8 ms` | `32.2` / **`24.4`** / **`67.7 ms`** | **`7 / 0`** | `6,623` | **`20.94 ms` (`47.76 FPS`)** | **`-0.24 ms` (`+0.55 FPS`)** | `7.07 / 3.83 ms` / `15.2 GB` |
+| `raw` | `20261211-201925` / `play-rt1075-raw.log` (`19:20:07`) | `47.8 FPS` / `20.7 ms` | `32.5` / `20.2` / `80.9 ms` | `15 / 0` | `6,860` | **`20.96 ms` (`47.70 FPS`)** | **`-0.22 ms` (`+0.49 FPS`)** | `7.44 / 3.79 ms` / `15.3 GB` |
 
-
-
-
-
-
-
-
-
+- **What the expectation got wrong / key findings:**
+  1. `crisp-perf` (`20.92 ms`) landed right in the middle of the expected `-0.0` to `-0.4 ms` savings (`-0.26 ms` OLS@6.5k vs `stock`), with `nan_sanitized=11` verified on boot and `hooks=8` active cleanly.
+  2. `crisp` (`20.94 ms`) tied `crisp-perf` (`+0.02 ms` at equal draws) rather than losing `0.1–0.5 ms` — on RX 7900 XT DXR 1.1 HWRT, `1.5×` reflection trace distance and radiance-cache batch `12` are essentially free while halving reflection spatial passes (`4 → 2`) accounts for the `~0.25 ms` gain.
+  3. `raw` (`20.96 ms`) did **not** save an additional `0.2–0.6 ms` below `crisp` — likely because `alpha² ×4` (`[0.10, 0.20]`) traces reflections on rougher surfaces while non-disabled Section 4 denoiser passes keep running `[inference]`, to be quantified directly in the Phase 0 `VICTORY_RT_STAMPS=1` cost audit next.
