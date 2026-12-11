@@ -1,3 +1,40 @@
+diff --git a/include/vkd3d_shader.h b/include/vkd3d_shader.h
+index 902fa96..fcc0085 100644
+--- a/include/vkd3d_shader.h
++++ b/include/vkd3d_shader.h
+@@ -646,6 +646,9 @@ struct vkd3d_shader_compile_arguments
+ 
+     bool last_pre_rasterization;
+ 
++    uint32_t preclamped_res_heap_bytes;
++    uint32_t preclamped_smp_heap_bytes;
++
+     struct
+     {
+         bool enable;
+diff --git a/libs/vkd3d-shader/dxil.c b/libs/vkd3d-shader/dxil.c
+index b22d860..a2f839d 100644
+--- a/libs/vkd3d-shader/dxil.c
++++ b/libs/vkd3d-shader/dxil.c
+@@ -1434,6 +1434,18 @@ static int vkd3d_dxil_converter_set_options(dxil_spv_converter converter,
+             dxil_spv_converter_set_meta_descriptor(converter, DXIL_SPV_META_DESCRIPTOR_DYNAMIC_VIEW_INSTANCING_OFFSETS,
+                     DXIL_SPV_META_DESCRIPTOR_KIND_UBO_CONTAINING_CONSTANT, 0, 0);
+         }
++        if (compiler_args->preclamped_res_heap_bytes || compiler_args->preclamped_smp_heap_bytes)
++        {
++            const dxil_spv_option_preclamped_heap_bounds helper = {
++                { DXIL_SPV_OPTION_PRECLAMPED_HEAP_BOUNDS },
++                compiler_args->preclamped_res_heap_bytes,
++                compiler_args->preclamped_smp_heap_bytes,
++            };
++            if (dxil_spv_converter_add_option(converter, &helper.base) != DXIL_SPV_SUCCESS)
++            {
++                WARN("dxil-spirv does not support PRECLAMPED_HEAP_BOUNDS.\n");
++            }
++        }
+     }
+ 
+     /* For legacy reasons, COMPUTE_SHADER_DERIVATIVES_NV is default true in dxil-spirv,
 diff --git a/libs/vkd3d/acceleration_structure.c b/libs/vkd3d/acceleration_structure.c
 index 8894a6e..27f4aa3 100644
 --- a/libs/vkd3d/acceleration_structure.c
@@ -1262,7 +1299,7 @@ index 4530073..dc0c7e5 100644
      else
          vkd3d_memory_allocation_free(allocation, device, allocator);
 diff --git a/libs/vkd3d/state.c b/libs/vkd3d/state.c
-index 8a552e2..419c1a1 100644
+index 8a552e2..fad9684 100644
 --- a/libs/vkd3d/state.c
 +++ b/libs/vkd3d/state.c
 @@ -146,6 +146,17 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_GetPrivateData(ID3D12RootS
@@ -1283,24 +1320,50 @@ index 8a552e2..419c1a1 100644
  static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootSignature *iface,
          REFGUID guid, UINT data_size, const void *data)
  {
-@@ -153,6 +164,16 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootS
+@@ -153,6 +164,42 @@ static HRESULT STDMETHODCALLTYPE d3d12_root_signature_SetPrivateData(ID3D12RootS
  
      TRACE("iface %p, guid %s, data_size %u, data %p.\n", iface, debugstr_guid(guid), data_size, data);
  
 +    if (guid && IsEqualGUID(guid, &GUID_VKD3D_PRECLAMPED_DESCRIPTOR_HEAP))
 +    {
-+        bool preclamped = data_size >= sizeof(uint32_t) && data && *(const uint32_t *)data != 0;
-+        if (root_signature->preclamped_heap != preclamped)
++        const uint32_t *words = data;
++        bool preclamped = data_size >= sizeof(uint32_t) && words && words[0] != 0;
++        uint32_t res_heap_bytes = 0;
++        uint32_t smp_heap_bytes = 0;
++
++        if (preclamped && data_size >= 3 * sizeof(uint32_t))
 +        {
++            uint64_t rb = (uint64_t)words[1] *
++                    d3d12_device_get_descriptor_handle_increment_size(
++                            root_signature->device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++            uint64_t sb = (uint64_t)words[2] *
++                    d3d12_device_get_descriptor_handle_increment_size(
++                            root_signature->device, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++            res_heap_bytes = rb <= UINT32_MAX ? (uint32_t)rb : UINT32_MAX;
++            smp_heap_bytes = sb <= UINT32_MAX ? (uint32_t)sb : UINT32_MAX;
++        }
++
++        if (root_signature->preclamped_heap != preclamped ||
++                root_signature->preclamped_res_heap_bytes != res_heap_bytes ||
++                root_signature->preclamped_smp_heap_bytes != smp_heap_bytes)
++        {
++            uint64_t old_mix = (root_signature->preclamped_heap ? 0x505245434c414d50ull : 0ull) ^
++                    ((uint64_t)root_signature->preclamped_res_heap_bytes << 32) ^
++                    root_signature->preclamped_smp_heap_bytes;
++            uint64_t new_mix = (preclamped ? 0x505245434c414d50ull : 0ull) ^
++                    ((uint64_t)res_heap_bytes << 32) ^
++                    smp_heap_bytes;
 +            root_signature->preclamped_heap = preclamped;
-+            root_signature->pso_compatibility_hash ^= 0x505245434c414d50ull;
++            root_signature->preclamped_res_heap_bytes = res_heap_bytes;
++            root_signature->preclamped_smp_heap_bytes = smp_heap_bytes;
++            root_signature->pso_compatibility_hash ^= old_mix ^ new_mix;
 +        }
 +    }
 +
      return vkd3d_set_private_data(&root_signature->private_store, guid, data_size, data,
              NULL, NULL);
  }
-@@ -3299,6 +3320,7 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
+@@ -3299,6 +3346,7 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
      struct vkd3d_shader_code dxbc = {code->pShaderBytecode, code->BytecodeLength};
      struct vkd3d_shader_interface_info shader_interface;
      struct vkd3d_shader_compile_arguments compile_args;
@@ -1308,7 +1371,7 @@ index 8a552e2..419c1a1 100644
      vkd3d_shader_hash_t recovered_hash = 0;
      vkd3d_shader_hash_t compiled_hash = 0;
      int ret;
-@@ -3319,6 +3341,15 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
+@@ -3319,6 +3367,17 @@ static HRESULT vkd3d_compile_shader_stage(struct d3d12_pipeline_state *state, st
                  device->descriptor_qa_global_info, dxbc.code, dxbc.size);
          d3d12_pipeline_state_init_compile_arguments(state, device, stage, &compile_args);
  
@@ -1319,12 +1382,14 @@ index 8a552e2..419c1a1 100644
 +            local_quirks.global_quirks &= ~VKD3D_SHADER_QUIRK_DESCRIPTOR_HEAP_ROBUSTNESS;
 +            local_quirks.default_quirks &= ~VKD3D_SHADER_QUIRK_DESCRIPTOR_HEAP_ROBUSTNESS;
 +            compile_args.quirks = &local_quirks;
++            compile_args.preclamped_res_heap_bytes = state->root_signature->preclamped_res_heap_bytes;
++            compile_args.preclamped_smp_heap_bytes = state->root_signature->preclamped_smp_heap_bytes;
 +        }
 +
          if ((ret = vkd3d_shader_compile_dxbc(&dxbc, spirv_code, spirv_code_debug,
                  0, &shader_interface, &compile_args)) < 0)
          {
-@@ -3483,6 +3514,16 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
+@@ -3483,6 +3542,16 @@ static void vkd3d_report_pipeline_creation_feedback_results(const VkPipelineCrea
      }
  }
  
@@ -1341,7 +1406,7 @@ index 8a552e2..419c1a1 100644
  static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
          struct d3d12_device *device,
          const D3D12_SHADER_BYTECODE *code)
-@@ -3490,6 +3531,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+@@ -3490,6 +3559,7 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
      VkPipelineShaderStageRequiredSubgroupSizeCreateInfo required_subgroup_size_info;
      const struct vkd3d_vk_device_procs *vk_procs = &device->vk_procs;
      VkPipelineCreationFeedbackCreateInfo feedback_info;
@@ -1349,7 +1414,7 @@ index 8a552e2..419c1a1 100644
      struct vkd3d_shader_code_debug *spirv_code_debug;
      struct vkd3d_queue_timeline_trace_cookie cookie;
      VkPipelineCreationFeedbackEXT feedbacks[1];
-@@ -3578,6 +3620,12 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
+@@ -3578,6 +3648,12 @@ static HRESULT vkd3d_create_compute_pipeline(struct d3d12_pipeline_state *state,
      if (flags2.flags)
          vk_prepend_struct(&pipeline_info, &flags2);
  
@@ -1362,7 +1427,7 @@ index 8a552e2..419c1a1 100644
      vr = VK_CALL(vkCreateComputePipelines(device->vk_device,
              vk_cache, 1, &pipeline_info, NULL, &state->compute.vk_pipeline));
  
-@@ -4503,6 +4551,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+@@ -4503,6 +4579,7 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
      VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
      struct vkd3d_vertex_input_pipeline_desc desc_copy = *desc;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1370,7 +1435,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_pipeline;
      VkResult vr;
-@@ -4532,6 +4581,12 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
+@@ -4532,6 +4609,12 @@ VkPipeline vkd3d_vertex_input_pipeline_create(struct d3d12_device *device,
      else if (d3d12_device_uses_descriptor_buffers(device))
          flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
  
@@ -1383,7 +1448,7 @@ index 8a552e2..419c1a1 100644
      if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
              VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
      {
-@@ -4661,6 +4716,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+@@ -4661,6 +4744,7 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
      struct vkd3d_fragment_output_pipeline_desc desc_copy = *desc;
      VkGraphicsPipelineLibraryCreateInfoEXT library_create_info;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1391,7 +1456,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_pipeline;
      VkResult vr;
-@@ -4691,6 +4747,12 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
+@@ -4691,6 +4775,12 @@ VkPipeline vkd3d_fragment_output_pipeline_create(struct d3d12_device *device,
      else if (d3d12_device_uses_descriptor_buffers(device))
          flags2.flags |= VK_PIPELINE_CREATE_2_DESCRIPTOR_BUFFER_BIT_EXT;
  
@@ -1404,7 +1469,7 @@ index 8a552e2..419c1a1 100644
      if ((vr = VK_CALL(vkCreateGraphicsPipelines(device->vk_device,
              VK_NULL_HANDLE, 1, &create_info, NULL, &vk_pipeline))))
      {
-@@ -6697,6 +6759,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+@@ -6697,6 +6787,7 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
      struct vkd3d_queue_timeline_trace_cookie cookie;
      VkPipelineLibraryCreateInfoKHR library_info;
      VkGraphicsPipelineCreateInfo create_info;
@@ -1412,7 +1477,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipeline vk_libraries[3];
      uint32_t library_count = 0;
-@@ -6753,6 +6816,12 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
+@@ -6753,6 +6844,12 @@ static VkResult d3d12_pipeline_state_link_pipeline_variant(struct d3d12_pipeline
      if (flags2.flags)
          vk_prepend_struct(&create_info, &flags2);
  
@@ -1425,7 +1490,7 @@ index 8a552e2..419c1a1 100644
      vr = VK_CALL(vkCreateGraphicsPipelines(state->device->vk_device,
              vk_cache, 1, &create_info, NULL, vk_pipeline));
  
-@@ -6792,6 +6861,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+@@ -6792,6 +6889,7 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
      struct vkd3d_queue_timeline_trace_cookie cookie;
      struct d3d12_device *device = state->device;
      VkGraphicsPipelineCreateInfo pipeline_desc;
@@ -1433,7 +1498,7 @@ index 8a552e2..419c1a1 100644
      VkPipelineViewportStateCreateInfo vp_desc;
      VkPipelineCreateFlags2CreateInfo flags2;
      VkPipelineCreationFeedbackEXT feedback;
-@@ -6964,6 +7034,12 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
+@@ -6964,6 +7062,12 @@ VkPipeline d3d12_pipeline_state_create_pipeline_variant(struct d3d12_pipeline_st
      if (flags2.flags)
          vk_prepend_struct(&pipeline_desc, &flags2);
  
@@ -1447,7 +1512,7 @@ index 8a552e2..419c1a1 100644
  
      if (vkd3d_queue_timeline_trace_cookie_is_valid(cookie))
 diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
-index 26b09c1..fdf3b03 100644
+index 26b09c1..0ef08ee 100644
 --- a/libs/vkd3d/vkd3d_private.h
 +++ b/libs/vkd3d/vkd3d_private.h
 @@ -173,6 +173,7 @@ struct vkd3d_vulkan_info
@@ -1467,7 +1532,7 @@ index 26b09c1..fdf3b03 100644
  
  enum vkd3d_memory_transfer_op
  {
-@@ -2087,6 +2088,14 @@ struct d3d12_root_signature
+@@ -2087,6 +2088,17 @@ struct d3d12_root_signature
  
      struct vkd3d_descriptor_hoist_info hoist_info;
  
@@ -1475,14 +1540,17 @@ index 26b09c1..fdf3b03 100644
 +     * indicating that shaders bound to this root signature already clamp all resource
 +     * and sampler heap indices in DXIL against the bound descriptor heap bounds,
 +     * allowing per-pipeline elision of redundant descriptor-heap robustness clamps
-+     * without affecting third-party shaders (e.g. FSR 4 / FrameGen) on small heaps.
++     * and strictly bounded SMEM descriptor speculation without affecting third-party
++     * shaders (e.g. FSR 4 / FrameGen) on small heaps.
 +     */
 +    bool preclamped_heap;
++    uint32_t preclamped_res_heap_bytes;
++    uint32_t preclamped_smp_heap_bytes;
 +
      struct d3d12_device *device;
  
      struct vkd3d_private_store private_store;
-@@ -5396,6 +5405,7 @@ struct vkd3d_physical_device_info
+@@ -5396,6 +5408,7 @@ struct vkd3d_physical_device_info
      VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vertex_divisor_features;
      VkPhysicalDeviceCustomBorderColorFeaturesEXT custom_border_color_features;
      VkPhysicalDeviceRobustness2FeaturesEXT robustness2_features;
@@ -1490,7 +1558,7 @@ index 26b09c1..fdf3b03 100644
      VkPhysicalDeviceExtendedDynamicState2FeaturesEXT extended_dynamic_state2_features;
      VkPhysicalDeviceExtendedDynamicState3FeaturesEXT extended_dynamic_state3_features;
      VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_descriptor_features;
-@@ -5969,6 +5979,7 @@ struct d3d12_device
+@@ -5969,6 +5982,7 @@ struct d3d12_device
      struct vkd3d_timestamp_profiler *timestamp_profiler;
  #endif
      uint64_t shader_interface_key;

@@ -91,7 +91,8 @@ fn kind(name: &str) -> usize {
     let k = |s: &str| KINDS.iter().position(|k| *k == s).expect("kind");
     match n {
         "unary" | "binary" | "tertiary" | "unaryBits" | "legacyF16ToF32" | "legacyF32ToF16"
-        | "radvFmaF16" | "radvPack2xF16" | "radvF32ToF16Lo"
+        | "radvFmaF16" | "radvPack2xF16" | "radvF32ToF16Lo" | "radvPack2xF16Rtz"
+        | "radvUMul24" | "radvIMul24" | "radvBytePerm" | "radvAlignBit" | "radvAlignByte"
         | "isSpecialFloat" | "dot2" | "dot3" | "dot4" | "quaternary" => k("math_call"),
         "bufferLoad" | "rawBufferLoad" => k("buffer_load"),
         "cbufferLoadLegacy" | "cbufferLoad" => k("cbuffer_load"),

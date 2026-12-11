@@ -1,3 +1,15 @@
+diff --git a/src/amd/common/nir/ac_nir.c b/src/amd/common/nir/ac_nir.c
+index 76e77e6..f8a3ea2 100644
+--- a/src/amd/common/nir/ac_nir.c
++++ b/src/amd/common/nir/ac_nir.c
+@@ -108,6 +108,7 @@ void ac_nir_set_options(const struct ac_compiler_info *info, bool use_llvm,
+    options->has_ffmaz_no_denorms = info->gfx_level >= GFX10_3;
+    options->has_msad = true;
+    options->has_shfr32 = true;
++   options->has_umul24 = !use_llvm;
+    options->has_mul24_relaxed = true;
+    options->has_f2e4m3fn_satfn = !use_llvm && info->gfx_level >= GFX11_7;
+    options->has_atomic_isub = true;
 diff --git a/src/amd/common/nir/ac_nir_lower_tex_coords.c b/src/amd/common/nir/ac_nir_lower_tex_coords.c
 index 67ba3a5..9b021e6 100644
 --- a/src/amd/common/nir/ac_nir_lower_tex_coords.c
@@ -219,10 +231,76 @@ index 86eecae..284bca5 100644
        if (has_offset) { /* image_gather4_*_o */
           if (has_compare) {
 diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
-index 5bda755..b9a8eba 100644
+index 5bda755..05b4cde 100644
 --- a/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
 +++ b/src/amd/compiler/instruction_selection/aco_select_nir_alu.cpp
-@@ -2055,6 +2055,38 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+@@ -1801,6 +1801,65 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+       }
+       break;
+    }
++   case nir_op_imul24: {
++      if (dst.regClass() == s1) {
++         Temp src0 = get_alu_src(ctx, instr->src[0]);
++         Temp src1 = get_alu_src(ctx, instr->src[1]);
++         Operand op0(src0), op1(src1);
++         if (nir_src_is_const(instr->src[0].src)) {
++            int32_t v = util_mask_sign_extend(nir_src_as_uint(instr->src[0].src), 24);
++            op0 = Operand::c32((uint32_t)v);
++         } else {
++            op0 = Operand(bld.sop2(aco_opcode::s_bfe_i32, bld.def(s1), bld.def(s1, scc), src0,
++                                   Operand::c32(24u << 16)));
++         }
++         if (nir_src_is_const(instr->src[1].src)) {
++            int32_t v = util_mask_sign_extend(nir_src_as_uint(instr->src[1].src), 24);
++            op1 = Operand::c32((uint32_t)v);
++         } else {
++            op1 = Operand(bld.sop2(aco_opcode::s_bfe_i32, bld.def(s1), bld.def(s1, scc), src1,
++                                   Operand::c32(24u << 16)));
++         }
++         if (op0.isLiteral() && op1.isLiteral())
++            op0 = Operand(bld.copy(bld.def(s1), op0));
++         bld.sop2(aco_opcode::s_mul_i32, Definition(dst), op0, op1);
++      } else if (dst.regClass() == v1) {
++         emit_vop2_instruction(ctx, instr, aco_opcode::v_mul_i32_i24, dst, true);
++      } else {
++         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
++      }
++      break;
++   }
++   case nir_op_umul24: {
++      if (dst.regClass() == s1) {
++         Temp src0 = get_alu_src(ctx, instr->src[0]);
++         Temp src1 = get_alu_src(ctx, instr->src[1]);
++         Operand op0(src0), op1(src1);
++         if (nir_src_is_const(instr->src[0].src)) {
++            op0 = Operand::c32(nir_src_as_uint(instr->src[0].src) & 0xffffffu);
++         } else if (get_alu_src_ub(ctx, instr, 0) > 0xffffffu) {
++            op0 = Operand(bld.sop2(aco_opcode::s_and_b32, bld.def(s1), bld.def(s1, scc), src0,
++                                   Operand::c32(0xffffffu)));
++         }
++         if (nir_src_is_const(instr->src[1].src)) {
++            op1 = Operand::c32(nir_src_as_uint(instr->src[1].src) & 0xffffffu);
++         } else if (get_alu_src_ub(ctx, instr, 1) > 0xffffffu) {
++            op1 = Operand(bld.sop2(aco_opcode::s_and_b32, bld.def(s1), bld.def(s1, scc), src1,
++                                   Operand::c32(0xffffffu)));
++         }
++         if (op0.isLiteral() && op1.isLiteral())
++            op0 = Operand(bld.copy(bld.def(s1), op0));
++         op0.set24bit(true);
++         op1.set24bit(true);
++         bld.sop2(aco_opcode::s_mul_i32, Definition(dst), op0, op1);
++      } else if (dst.regClass() == v1) {
++         emit_vop2_instruction(ctx, instr, aco_opcode::v_mul_u32_u24, dst, true /* commutative */,
++                               false, false, false, 0x3);
++      } else {
++         isel_err(&instr->instr, "Unimplemented NIR instr bit size");
++      }
++      break;
++   }
+    case nir_op_imul24_relaxed: {
+       if (dst.regClass() == s1) {
+          emit_sop2_instruction(ctx, instr, aco_opcode::s_mul_i32, dst, false, 0x3);
+@@ -2055,6 +2114,38 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
        }
        break;
     }
@@ -261,7 +339,7 @@ index 5bda755..b9a8eba 100644
     case nir_op_sdot_4x8_iadd: {
        if (ctx->options->gfx_level >= GFX11)
           emit_idot_instruction(ctx, instr, aco_opcode::v_dot4_i32_iu8, dst, false, 0x3);
-@@ -3018,7 +3050,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+@@ -3018,7 +3109,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
        }
        break;
     }
@@ -271,7 +349,7 @@ index 5bda755..b9a8eba 100644
        Temp src = get_alu_src(ctx, instr->src[0]);
        if (instr->src[0].src.ssa->bit_size <= 32 && dst.regClass() == s1 &&
            ctx->program->gfx_level >= GFX11_5) {
-@@ -3043,7 +3076,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
+@@ -3043,7 +3135,8 @@ visit_alu_instr(isel_context* ctx, nir_alu_instr* instr)
        }
        break;
     }
@@ -317,6 +395,296 @@ index 0b22c61..d94bade 100644
     radv_emit_cache_flush(cmd_buffer, false);
     radeon_check_space(device->ws, cs->b, words + 4);
  
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+index 163399e..8f45b40 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_descriptors.c
+@@ -187,14 +187,222 @@ load_inline_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, ni
+    return nir_vec4(b, rsrc, nir_imm_int(b, desc[1]), nir_imm_int(b, desc[2]), nir_imm_int(b, desc[3]));
+ }
+ 
++static bool
++radv_eval_u32_ub(nir_scalar s, uint64_t *max_out, unsigned depth)
++{
++   s = nir_scalar_chase_movs(s);
++   if (!s.def || s.def->bit_size != 32)
++      return false;
++   if (nir_scalar_is_const(s)) {
++      *max_out = nir_scalar_as_uint(s);
++      return true;
++   }
++   if (depth >= 16)
++      return false;
++
++   nir_instr *instr = nir_def_instr(s.def);
++   if (instr->type != nir_instr_type_alu)
++      return false;
++
++   nir_alu_instr *alu = nir_instr_as_alu(instr);
++   switch (alu->op) {
++   case nir_op_umin:
++   case nir_op_iand: {
++      uint64_t a = 0, b = 0;
++      bool ha = radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 0), &a, depth + 1);
++      bool hb = radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 1), &b, depth + 1);
++      if (ha && hb) {
++         *max_out = MIN2(a, b);
++         return true;
++      }
++      if (ha) {
++         *max_out = a;
++         return true;
++      }
++      if (hb) {
++         *max_out = b;
++         return true;
++      }
++      return false;
++   }
++   case nir_op_ushr: {
++      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
++      if (!nir_scalar_is_const(sh))
++         return false;
++      uint32_t shift = (uint32_t)nir_scalar_as_uint(sh) & 31u;
++      uint64_t a = UINT32_MAX;
++      radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 0), &a, depth + 1);
++      *max_out = a >> shift;
++      return true;
++   }
++   case nir_op_ishl: {
++      nir_scalar sh = nir_scalar_chase_alu_src(s, 1);
++      if (!nir_scalar_is_const(sh))
++         return false;
++      uint32_t shift = (uint32_t)nir_scalar_as_uint(sh) & 31u;
++      uint64_t a = 0;
++      if (!radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 0), &a, depth + 1))
++         return false;
++      if (a > (UINT32_MAX >> shift))
++         return false;
++      *max_out = a << shift;
++      return true;
++   }
++   case nir_op_iadd:
++   case nir_op_ior: {
++      uint64_t a = 0, b = 0;
++      if (!radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 0), &a, depth + 1) ||
++          !radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 1), &b, depth + 1))
++         return false;
++      if (a + b > UINT32_MAX)
++         return false;
++      *max_out = a + b;
++      return true;
++   }
++   case nir_op_imul:
++   case nir_op_umul24:
++   case nir_op_umul24_relaxed: {
++      uint64_t a = 0, b = 0;
++      if (!radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 0), &a, depth + 1) ||
++          !radv_eval_u32_ub(nir_scalar_chase_alu_src(s, 1), &b, depth + 1))
++         return false;
++      if (a > UINT32_MAX || b > UINT32_MAX || a * b > UINT32_MAX)
++         return false;
++      *max_out = a * b;
++      return true;
++   }
++   case nir_op_ubitfield_extract: {
++      nir_scalar bits_s = nir_scalar_chase_alu_src(s, 2);
++      if (!nir_scalar_is_const(bits_s))
++         return false;
++      uint32_t bits = (uint32_t)nir_scalar_as_uint(bits_s);
++      if (bits == 0) {
++         *max_out = 0;
++         return true;
++      }
++      if (bits > 32)
++         return false;
++      *max_out = bits == 32 ? UINT32_MAX : ((1ULL << bits) - 1ULL);
++      return true;
++   }
++   case nir_op_bcsel: {
++      nir_scalar t = nir_scalar_chase_alu_src(s, 1);
++      nir_scalar f = nir_scalar_chase_alu_src(s, 2);
++      uint64_t mt = 0, mf = 0;
++      bool ht = radv_eval_u32_ub(t, &mt, depth + 1);
++      bool hf = radv_eval_u32_ub(f, &mf, depth + 1);
++      if (ht && hf) {
++         *max_out = MAX2(mt, mf);
++         return true;
++      }
++      /* Exact unsigned range-clamp idiom:
++       *   bcsel(ult(isub(x, const_base), const_span), x, f_bounded)
++       *   bcsel(ult(iadd(x, const_neg_base), const_span), x, f_bounded)
++       *   bcsel(ult(x, const_span), x, f_bounded)
++       */
++      nir_scalar cond = nir_scalar_chase_alu_src(s, 0);
++      if (hf && nir_scalar_is_alu(cond) && nir_scalar_alu_op(cond) == nir_op_ult) {
++         nir_scalar span_s = nir_scalar_chase_alu_src(cond, 1);
++         if (nir_scalar_is_const(span_s)) {
++            uint64_t span = nir_scalar_as_uint(span_s);
++            nir_scalar lhs = nir_scalar_chase_alu_src(cond, 0);
++            uint32_t base = 0;
++            bool matched = false;
++            if (nir_scalar_equal(lhs, t)) {
++               matched = true;
++            } else if (nir_scalar_is_alu(lhs) && nir_scalar_alu_op(lhs) == nir_op_isub) {
++               nir_scalar u = nir_scalar_chase_alu_src(lhs, 0);
++               nir_scalar v = nir_scalar_chase_alu_src(lhs, 1);
++               if (nir_scalar_equal(u, t) && nir_scalar_is_const(v)) {
++                  base = (uint32_t)nir_scalar_as_uint(v);
++                  matched = true;
++               }
++            } else if (nir_scalar_is_alu(lhs) && nir_scalar_alu_op(lhs) == nir_op_iadd) {
++               nir_scalar u = nir_scalar_chase_alu_src(lhs, 0);
++               nir_scalar v = nir_scalar_chase_alu_src(lhs, 1);
++               if (nir_scalar_equal(u, t) && nir_scalar_is_const(v)) {
++                  base = (uint32_t)(0u - (uint32_t)nir_scalar_as_uint(v));
++                  matched = true;
++               } else if (nir_scalar_equal(v, t) && nir_scalar_is_const(u)) {
++                  base = (uint32_t)(0u - (uint32_t)nir_scalar_as_uint(u));
++                  matched = true;
++               }
++            }
++            if (matched && span > 0 && (uint64_t)base + span <= 0x100000000ULL) {
++               uint64_t range_max = (uint64_t)base + span - 1ULL;
++               *max_out = MAX2(range_max, mf);
++               return true;
++            }
++         }
++      }
++      return false;
++   }
++   default:
++      return false;
++   }
++}
++
++static nir_def *
++radv_resource_heap_offset(const lower_descriptors_state *state, nir_def *rsrc)
++{
++   if (!state->info->descriptor_heap || !rsrc)
++      return NULL;
++   nir_instr *instr = nir_def_instr(rsrc);
++   if (instr->type == nir_instr_type_intrinsic) {
++      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
++      if (intrin->intrinsic == nir_intrinsic_load_heap_descriptor)
++         return intrin->src[0].ssa;
++      return NULL;
++   }
++   if (instr->type == nir_instr_type_alu) {
++      nir_alu_instr *alu = nir_instr_as_alu(instr);
++      if (alu->op == nir_op_vec3 && state->args->descriptors[RADV_HEAP_RESOURCE].used) {
++         nir_scalar base_s = nir_scalar_resolved(rsrc, 0);
++         if (base_s.def && nir_def_instr(base_s.def)->type == nir_instr_type_intrinsic) {
++            nir_intrinsic_instr *bi = nir_instr_as_intrinsic(nir_def_instr(base_s.def));
++            if (bi->intrinsic == nir_intrinsic_load_scalar_arg_amd &&
++                nir_intrinsic_base(bi) == state->args->descriptors[RADV_HEAP_RESOURCE].arg_index)
++               return alu->src[1].src.ssa;
++         }
++      }
++   }
++   return NULL;
++}
++
++static nir_def *
++load_heap_smem_desc(nir_builder *b, lower_descriptors_state *state, unsigned size, nir_def *rsrc)
++{
++   uint32_t heap_bound = b->shader->info.preclamped_res_heap_bytes;
++   nir_def *raw_off = heap_bound > 0 ? radv_resource_heap_offset(state, rsrc) : NULL;
++   uint64_t max_off = 0;
++   bool can_spec = raw_off &&
++                   radv_eval_u32_ub(nir_get_scalar(raw_off, 0), &max_off, 0) &&
++                   max_off + (uint64_t)size * 4ULL <= (uint64_t)heap_bound;
++   enum gl_access_qualifier smem_access = can_spec ? ACCESS_CAN_SPECULATE : 0;
++   nir_cursor orig = b->cursor;
++   bool hoisted = false;
++   if (can_spec && !mesa_shader_stage_is_rt(b->shader->info.stage) &&
++       nir_def_instr(raw_off)->type != nir_instr_type_load_const) {
++      nir_block *def_block = nir_def_block(rsrc);
++      if (def_block != nir_cursor_current_block(orig) && def_block != nir_start_block(b->impl)) {
++         b->cursor = nir_after_instr_and_phis(nir_def_instr(rsrc));
++         hoisted = true;
++      }
++   }
++   nir_def *desc_set = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
++   nir_def *desc = ac_nir_load_smem(b, size, desc_set, nir_channel(b, rsrc, 1), 4, smem_access);
++   if (hoisted)
++      b->cursor = orig;
++   return desc;
++}
++
+ static nir_def *
+ load_buffer_descriptor(nir_builder *b, lower_descriptors_state *state, nir_def *rsrc, unsigned access)
+ {
+    if (access & ACCESS_NON_UNIFORM)
+       return nir_iadd(b, nir_channel(b, rsrc, 0), nir_channel(b, rsrc, 1));
+ 
+-   nir_def *desc_set = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
+-   return ac_nir_load_smem(b, 4, desc_set, nir_channel(b, rsrc, 1), 4, 0);
++   return load_heap_smem_desc(b, state, 4, rsrc);
+ }
+ 
+ static nir_def *
+@@ -228,8 +436,7 @@ visit_ssbo_descriptor_amd(nir_builder *b, lower_descriptors_state *state, nir_in
+       desc = nir_load_global(b, 4, 32, ptr, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER, .align_mul = 16);
+    } else {
+       /* load the entire descriptor so it can be CSE'd */
+-      nir_def *ptr = convert_pointer_to_64_bit(b, state, nir_channel(b, rsrc, 0));
+-      desc = ac_nir_load_smem(b, 4, ptr, nir_channel(b, rsrc, 1), 4, 0);
++      desc = load_heap_smem_desc(b, state, 4, rsrc);
+    }
+ 
+    nir_def_replace(&intrin->def, desc);
+@@ -301,13 +508,46 @@ get_sampler_desc(nir_builder *b, lower_descriptors_state *state, nir_deref_instr
+       break;
+    }
+ 
+-   nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+-
+-   if (non_uniform)
++   if (non_uniform) {
++      nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+       return nir_iadd(b, desc_ptr, index_offset);
++   }
+ 
++   uint32_t heap_bound = 0;
++   if (!deref) {
++      heap_bound = desc_type == AC_DESC_SAMPLER ? b->shader->info.preclamped_smp_heap_bytes
++                                                : b->shader->info.preclamped_res_heap_bytes;
++   }
++   bool can_spec = false;
++   if (heap_bound > 0) {
++      uint64_t max_off = offset;
++      bool ok = true;
++      if (index) {
++         uint64_t max_idx = 0;
++         ok = radv_eval_u32_ub(nir_get_scalar(index, 0), &max_idx, 0) &&
++              max_idx + (uint64_t)offset <= UINT32_MAX;
++         max_off = max_idx + (uint64_t)offset;
++      }
++      can_spec = ok && max_off + (uint64_t)size * 4ULL <= (uint64_t)heap_bound;
++   }
++   enum gl_access_qualifier smem_access = can_spec ? ACCESS_CAN_SPECULATE : 0;
++   nir_cursor orig = b->cursor;
++   bool hoisted = false;
++   if (can_spec && !mesa_shader_stage_is_rt(b->shader->info.stage) &&
++       index && nir_def_instr(index)->type != nir_instr_type_load_const) {
++      nir_block *def_block = nir_def_block(index);
++      if (def_block != nir_cursor_current_block(orig) && def_block != nir_start_block(b->impl)) {
++         b->cursor = nir_after_instr_and_phis(nir_def_instr(index));
++         desc_ptr = load_heap_ptr(b, state, desc_type == AC_DESC_SAMPLER ? RADV_HEAP_SAMPLER : RADV_HEAP_RESOURCE);
++         hoisted = true;
++      }
++   }
++
++   nir_def *index_offset = index ? nir_iadd_imm_nuw(b, index, offset) : nir_imm_int(b, offset);
+    nir_def *addr = convert_pointer_to_64_bit(b, state, desc_ptr);
+-   nir_def *desc = ac_nir_load_smem(b, size, addr, index_offset, size * 4u, 0);
++   nir_def *desc = ac_nir_load_smem(b, size, addr, index_offset, size * 4u, smem_access);
++   if (hoisted)
++      b->cursor = orig;
+ 
+    if (desc_type == AC_DESC_IMAGE && state->has_image_load_dcc_bug && !tex && !write) {
+       nir_def *rsrc6 = nir_channel(b, desc, 6);
 diff --git a/src/amd/vulkan/radv_buffer.c b/src/amd/vulkan/radv_buffer.c
 index 06dcc25..128f547 100644
 --- a/src/amd/vulkan/radv_buffer.c
@@ -343,7 +711,7 @@ index 06dcc25..128f547 100644
  
        if (buffer->vk.create_flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) {
 diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
-index 6abb751..da75d5b 100644
+index 6abb751..105ff5b 100644
 --- a/src/amd/vulkan/radv_cmd_buffer.c
 +++ b/src/amd/vulkan/radv_cmd_buffer.c
 @@ -68,7 +68,7 @@ typedef enum {
@@ -393,7 +761,15 @@ index 6abb751..da75d5b 100644
        if (!radv_cmd_buffer_resize_upload_buf(cmd_buffer, size))
           return false;
        offset = 0;
-@@ -7919,13 +7926,95 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
+@@ -6803,6 +6810,7 @@ lookup_ps_epilog(struct radv_cmd_buffer *cmd_buffer)
+    }
+ 
+    struct radv_ps_epilog_key key = radv_generate_ps_epilog_key(&device->compiler_info, &state);
++   key.wave32 = ps->info.wave_size == 32;
+ 
+    /* Adjust the remapping for alpha-to-coverage without any color attachment and dual-source
+     * blending to make sure colors written aren't cleared.
+@@ -7919,13 +7927,95 @@ radv_stage_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2 src_s
        cmd_buffer->state.flush_bits |= AC_BARRIER_PFP_SYNC_ME;
  }
  
@@ -490,7 +866,7 @@ index 6abb751..da75d5b 100644
  /*
   * In vulkan barriers have two kinds of operations:
   *
-@@ -7955,17 +8044,22 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
+@@ -7955,17 +8045,22 @@ can_skip_buffer_l2_flushes(struct radv_device *device)
   * use our knowledge of past usage to optimize flushes away.
   */
  
@@ -518,7 +894,7 @@ index 6abb751..da75d5b 100644
     bool image_is_coherent = image ? radv_image_is_l2_coherent(device, image, range) : false;
     enum ac_barrier_flags flush_bits = 0;
  
-@@ -7982,8 +8076,9 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -7982,8 +8077,9 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     if (src_flags & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)) {
        /* since the STORAGE bit isn't set we know that this is a meta operation.
         * on the dst flush side we skip CB/DB flushes without the STORAGE bit, so
@@ -530,7 +906,7 @@ index 6abb751..da75d5b 100644
           if (vk_format_is_depth_or_stencil(image->vk.format)) {
              flush_bits |= AC_BARRIER_SYNC_AND_INV_DB;
           } else {
-@@ -7991,12 +8086,32 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -7991,12 +8087,32 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           }
        }
  
@@ -567,7 +943,7 @@ index 6abb751..da75d5b 100644
        if (!image_is_coherent)
           flush_bits |= AC_BARRIER_WB_L2;
     }
-@@ -8018,19 +8133,52 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8018,19 +8134,52 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     }
  
     if (src_flags & VK_ACCESS_2_TRANSFER_WRITE_BIT) {
@@ -627,7 +1003,7 @@ index 6abb751..da75d5b 100644
  /* Return the latest PWS acquire point at which a barrier's destination stages may wait. */
  static enum ac_pws_acquire_point
  radv_dst_stage_to_acquire_point(VkPipelineStageFlags2 dst_stages)
-@@ -8071,22 +8219,117 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
+@@ -8071,22 +8220,117 @@ radv_merge_pws_acquire_point(struct radv_cmd_buffer *cmd_buffer, VkPipelineStage
     cmd_buffer->state.pws_acquire_point = MAX2(point, cmd_buffer->state.pws_acquire_point);
  }
  
@@ -751,7 +1127,7 @@ index 6abb751..da75d5b 100644
  
     if (image) {
        if (!(image->vk.usage & VK_IMAGE_USAGE_2_STORAGE_BIT_KHR)) {
-@@ -8100,11 +8343,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8100,11 +8344,26 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           has_DB_meta = false;
     }
  
@@ -780,7 +1156,7 @@ index 6abb751..da75d5b 100644
  
     if (dst_flags & (VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT)) {
        /* SMEM loads are used to read compute dispatch size in shaders */
-@@ -8112,12 +8370,11 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8112,12 +8371,11 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
           flush_bits |= AC_BARRIER_INV_SMEM;
        }
  
@@ -798,7 +1174,7 @@ index 6abb751..da75d5b 100644
     }
  
     if (dst_flags & (VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_RESOURCE_HEAP_READ_BIT_EXT)) {
-@@ -8161,7 +8418,7 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8161,7 +8419,7 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     }
  
     if (dst_flags & VK_ACCESS_2_COMMAND_PREPROCESS_READ_BIT_EXT) {
@@ -807,7 +1183,7 @@ index 6abb751..da75d5b 100644
        if (pdev->info.gfx_level < GFX9)
           flush_bits |= AC_BARRIER_INV_L2;
     }
-@@ -8183,6 +8440,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+@@ -8183,6 +8441,47 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
     return flush_bits;
  }
  
@@ -855,7 +1231,7 @@ index 6abb751..da75d5b 100644
  void
  radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_resolve_barrier *barrier)
  {
-@@ -8231,13 +8529,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
+@@ -8231,13 +8530,15 @@ radv_emit_resolve_barrier(struct radv_cmd_buffer *cmd_buffer, const struct radv_
     radv_gang_barrier(cmd_buffer, barrier->src_stage_mask, barrier->dst_stage_mask);
  }
  
@@ -872,7 +1248,7 @@ index 6abb751..da75d5b 100644
     /* If we have a stencil layout that's different from depth, we need to
      * perform the stencil transition separately.
      */
-@@ -8247,18 +8547,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
+@@ -8247,18 +8548,20 @@ radv_handle_image_transition_separate(struct radv_cmd_buffer *cmd_buffer, struct
        /* Depth-only transitions. */
        if (range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) {
           aspect_range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -899,7 +1275,7 @@ index 6abb751..da75d5b 100644
  }
  
  static void
-@@ -8954,12 +9256,49 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8954,12 +9257,49 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= cmd_buffer->active_query_flush_bits;
  
@@ -953,7 +1329,7 @@ index 6abb751..da75d5b 100644
  
        /* Since NGG streamout uses GDS, we need to make GDS idle when
         * we leave the IB, otherwise another process might overwrite
-@@ -8995,8 +9334,43 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
+@@ -8995,8 +9335,43 @@ radv_EndCommandBuffer(VkCommandBuffer commandBuffer)
         */
        cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
  
@@ -997,7 +1373,7 @@ index 6abb751..da75d5b 100644
     }
  
     radv_describe_end_cmd_buffer(cmd_buffer);
-@@ -10571,6 +10945,20 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10571,6 +10946,20 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
  
        /* Make sure CP DMA is idle on primary prior to executing secondary. */
        primary->state.flush_bits |= AC_BARRIER_SYNC_CP_DMA;
@@ -1018,7 +1394,7 @@ index 6abb751..da75d5b 100644
  
        /* Emit pending flushes on primary prior to executing secondary */
        radv_emit_cache_flush(primary, false);
-@@ -10668,6 +11056,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
+@@ -10668,6 +11057,15 @@ radv_CmdExecuteCommands(VkCommandBuffer commandBuffer, uint32_t commandBufferCou
      *    buffers."
      */
     radv_invalidate_state(primary);
@@ -1034,7 +1410,7 @@ index 6abb751..da75d5b 100644
  }
  
  static void
-@@ -10679,9 +11076,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10679,9 +11077,15 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
     /* Have to be conservative in cmdbuffers with inherited attachments. */
     if (!render->has_image_views) {
        cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -1050,7 +1426,7 @@ index 6abb751..da75d5b 100644
     for (uint32_t i = 0; i < render->color_att_count; i++) {
        const struct radv_image_view *iview = render->color_att[i].iview;
  
-@@ -10692,17 +11095,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
+@@ -10692,17 +11096,26 @@ radv_mark_noncoherent_rb(struct radv_cmd_buffer *cmd_buffer)
  
        if (!radv_image_is_l2_coherent(device, iview->image, &range)) {
           cmd_buffer->state.rb_noncoherent_dirty = true;
@@ -1082,7 +1458,7 @@ index 6abb751..da75d5b 100644
     }
  }
  
-@@ -11075,6 +11487,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11075,6 +11488,15 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
        VkImageLayout initial_layout = attachment_initial_layout(att_info);
        if (initial_layout != color_att[i].layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -1098,7 +1474,7 @@ index 6abb751..da75d5b 100644
           radv_handle_rendering_image_transition(cmd_buffer, color_att[i].iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_layout, VK_IMAGE_LAYOUT_UNDEFINED,
                                                  color_att[i].layout, VK_IMAGE_LAYOUT_UNDEFINED, NULL);
-@@ -11203,6 +11624,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11203,6 +11625,16 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
        if (initial_depth_layout != ds_att.layout || initial_stencil_layout != ds_att.stencil_layout) {
           assert(!(pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT));
@@ -1115,7 +1491,7 @@ index 6abb751..da75d5b 100644
           radv_handle_rendering_image_transition(cmd_buffer, ds_att.iview, pRenderingInfo->layerCount,
                                                  pRenderingInfo->viewMask, initial_depth_layout, initial_stencil_layout,
                                                  ds_att.layout, ds_att.stencil_layout, sample_locs_info);
-@@ -11339,6 +11770,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
+@@ -11339,6 +11771,34 @@ radv_cmd_buffer_begin_rendering(struct radv_cmd_buffer *cmd_buffer, const VkRend
  
     radv_emit_fb_mip_change_flush(cmd_buffer);
  
@@ -1150,7 +1526,7 @@ index 6abb751..da75d5b 100644
     const uint32_t minx = render->area.offset.x;
     const uint32_t miny = render->area.offset.y;
     const uint32_t maxx = minx + render->area.extent.width;
-@@ -15149,6 +15608,12 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
+@@ -15149,6 +15609,12 @@ radv_CmdExecuteGeneratedCommandsEXT(VkCommandBuffer commandBuffer, VkBool32 isPr
           cmd_buffer->state.cond_render.enabled = false;
        }
  
@@ -1163,7 +1539,7 @@ index 6abb751..da75d5b 100644
        radv_prepare_dgc(cmd_buffer, pGeneratedCommandsInfo, cmd_buffer, old_predicating);
  
        if (suspend_conditional_rendering) {
-@@ -15777,6 +16242,14 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
+@@ -15777,6 +16243,14 @@ radv_CmdDispatchIndirect2KHR(VkCommandBuffer commandBuffer, const VkDispatchIndi
     VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
     struct radv_dispatch_info info = {.indirect_va = pInfo->addressRange.address};
  
@@ -1178,7 +1554,7 @@ index 6abb751..da75d5b 100644
     radv_compute_dispatch(cmd_buffer, &info);
  }
  
-@@ -16125,7 +16598,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
+@@ -16125,7 +16599,7 @@ radv_init_depth_image_metadata(struct radv_cmd_buffer *cmd_buffer, struct radv_i
     cmd_buffer->state.flush_bits |= flush_bits;
  }
  
@@ -1187,7 +1563,7 @@ index 6abb751..da75d5b 100644
  radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range,
-@@ -16135,23 +16608,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16135,23 +16609,30 @@ radv_handle_depth_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     const struct radv_physical_device *pdev = radv_device_physical(device);
  
     if (!radv_htile_enabled(image, range->baseMipLevel) && (pdev->info.gfx_level < GFX12 || !radv_image_has_hiz(image)))
@@ -1221,7 +1597,7 @@ index 6abb751..da75d5b 100644
  }
  
  static uint32_t
-@@ -16346,7 +16826,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
+@@ -16346,7 +16827,7 @@ radv_image_need_retile(const struct radv_image *image, VkImageLayout src_layout,
  /**
   * Handle color image transitions for DCC/FMASK/CMASK.
   */
@@ -1230,7 +1606,7 @@ index 6abb751..da75d5b 100644
  radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image,
                                     VkImageLayout src_layout, VkImageLayout dst_layout, unsigned src_queue_mask,
                                     unsigned dst_queue_mask, const VkImageSubresourceRange *range)
-@@ -16356,11 +16836,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16356,11 +16837,13 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
     bool needs_fce = false, needs_fmask_decompress = false, needs_fmask_color_expand = false;
  
     if (!radv_image_has_cmask(image) && !radv_image_has_fmask(image) && !radv_dcc_enabled(image, range->baseMipLevel))
@@ -1246,7 +1622,7 @@ index 6abb751..da75d5b 100644
     }
  
     if (radv_dcc_enabled(image, range->baseMipLevel)) {
-@@ -16406,6 +16888,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16406,6 +16889,11 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
           needs_fmask_color_expand = true;
     }
  
@@ -1258,7 +1634,7 @@ index 6abb751..da75d5b 100644
     if (needs_dcc_decompress) {
        radv_decompress_dcc(cmd_buffer, image, range);
     } else if (needs_fmask_decompress) {
-@@ -16429,6 +16916,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
+@@ -16429,6 +16917,8 @@ radv_handle_color_image_transition(struct radv_cmd_buffer *cmd_buffer, struct ra
  
     if (needs_dcc_retile)
        radv_retile_dcc(cmd_buffer, image);
@@ -1267,7 +1643,7 @@ index 6abb751..da75d5b 100644
  }
  
  static unsigned
-@@ -16446,7 +16935,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
+@@ -16446,7 +16936,7 @@ radv_transition_queue_family_mask(struct radv_cmd_buffer *cmd_buffer, const stru
     return radv_image_queue_family_mask(image, qf);
  }
  
@@ -1276,7 +1652,7 @@ index 6abb751..da75d5b 100644
  radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, VkImageLayout src_layout,
                               VkImageLayout dst_layout, uint32_t src_family_index, uint32_t dst_family_index,
                               const VkImageSubresourceRange *range, const VkSampleLocationsInfoEXT *sample_locs)
-@@ -16464,29 +16953,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
+@@ -16464,29 +16954,31 @@ radv_handle_image_transition(struct radv_cmd_buffer *cmd_buffer, struct radv_ima
  
        if (cmd_buffer->qf == RADV_QUEUE_TRANSFER && (src_qf == RADV_QUEUE_GENERAL || dst_qf == RADV_QUEUE_GENERAL ||
                                                      src_qf == RADV_QUEUE_COMPUTE || dst_qf == RADV_QUEUE_COMPUTE))
@@ -1315,7 +1691,7 @@ index 6abb751..da75d5b 100644
  }
  
  void
-@@ -16533,9 +17024,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
+@@ -16533,9 +17025,36 @@ radv_emit_cache_flush(struct radv_cmd_buffer *cmd_buffer, bool pws_defer_allowed
     if (radv_device_fault_detection_enabled(device))
        radv_cmd_buffer_trace_emit(cmd_buffer);
  
@@ -1353,7 +1729,7 @@ index 6abb751..da75d5b 100644
     /* Clear the caches that have been flushed to avoid syncing too much
      * when there is some pending active queries.
      */
-@@ -16574,17 +17092,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
+@@ -16574,17 +17093,73 @@ radv_get_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFla
     return radv_dst_access_flush(cmd_buffer, dst_stage_mask, dst_access_mask, dst3_flags, image, range);
  }
  
@@ -1427,7 +1803,7 @@ index 6abb751..da75d5b 100644
  
     if (cmd_buffer->state.render.active)
        radv_mark_noncoherent_rb(cmd_buffer);
-@@ -16592,39 +17166,250 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16592,39 +17167,250 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
     radv_describe_barrier_start(cmd_buffer, reason);
     radv_suspend_conditional_rendering(cmd_buffer);
  
@@ -1690,7 +2066,7 @@ index 6abb751..da75d5b 100644
        }
  
        has_image_transitions |= dep_info->imageMemoryBarrierCount > 0;
-@@ -16632,6 +17417,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16632,6 +17418,10 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
        const VkMemoryRangeBarriersInfoKHR *mem_barriers_info =
           vk_find_struct_const(dep_info->pNext, MEMORY_RANGE_BARRIERS_INFO_KHR);
        if (mem_barriers_info) {
@@ -1701,7 +2077,7 @@ index 6abb751..da75d5b 100644
           for (uint32_t i = 0; i < mem_barriers_info->memoryRangeBarrierCount; i++) {
              const VkMemoryRangeBarrierKHR *barrier = &mem_barriers_info->pMemoryRangeBarriers[i];
  
-@@ -16639,21 +17428,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16639,21 +17429,42 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              src_flush_bits |= radv_get_src_access_flush(cmd_buffer, barrier->srcStageMask, barrier->srcAccessMask, NULL,
                                                          NULL, barrier->pNext);
              dst_stage_mask |= barrier->dstStageMask;
@@ -1747,7 +2123,7 @@ index 6abb751..da75d5b 100644
  
     bool inside_meta_op = cmd_buffer->state.meta.inside_meta_op;
     if (!inside_meta_op)
-@@ -16702,8 +17512,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16702,8 +17513,47 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
              dst_stencil_layout = vk_image_layout_stencil_only(dep_info->pImageMemoryBarriers[i].newLayout);
           }
  
@@ -1797,7 +2173,7 @@ index 6abb751..da75d5b 100644
        }
     }
  
-@@ -16718,7 +17567,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
+@@ -16718,7 +17568,8 @@ radv_barrier(struct radv_cmd_buffer *cmd_buffer, uint32_t dep_count, const VkDep
         * so we can't rely on it fow now.
         */
        radv_sdma_emit_nop(device, cs);
@@ -1807,7 +2183,7 @@ index 6abb751..da75d5b 100644
        dst_flush_bits |= AC_BARRIER_SYNC_CP_DMA;
     }
  
-@@ -16840,6 +17690,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
+@@ -16840,6 +17691,8 @@ radv_CmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount, const Vk
     if (cmd_buffer->qf == RADV_QUEUE_VIDEO_DEC || cmd_buffer->qf == RADV_QUEUE_VIDEO_ENC)
        return;
  
@@ -1816,7 +2192,7 @@ index 6abb751..da75d5b 100644
     for (unsigned i = 0; i < eventCount; ++i) {
        VK_FROM_HANDLE(radv_event, event, pEvents[i]);
        uint64_t va = radv_buffer_get_va(event->bo);
-@@ -17553,6 +18405,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
+@@ -17553,6 +18406,9 @@ radv_CmdWriteMarkerToMemoryAMD(VkCommandBuffer commandBuffer, const VkMemoryMark
        return;
     }
  
@@ -1965,7 +2341,7 @@ index dcc1717..596c2b0 100644
     if (mem->vk.host_ptr == NULL)
        device->ws->buffer_unmap(device->ws, mem->bo, (pMemoryUnmapInfo->flags & VK_MEMORY_UNMAP_RESERVE_BIT_EXT));
 diff --git a/src/amd/vulkan/radv_pipeline.c b/src/amd/vulkan/radv_pipeline.c
-index 7bc63a5..d31e957 100644
+index 7bc63a5..e335ace 100644
 --- a/src/amd/vulkan/radv_pipeline.c
 +++ b/src/amd/vulkan/radv_pipeline.c
 @@ -11,6 +11,7 @@
@@ -1976,7 +2352,7 @@ index 7bc63a5..d31e957 100644
  #include "nir/radv_nir.h"
  #include "tools/radv_rmv.h"
  #include "util/u_atomic.h"
-@@ -250,6 +251,343 @@ non_uniform_access_callback(const nir_src *src, void *_)
+@@ -250,6 +251,351 @@ non_uniform_access_callback(const nir_src *src, void *_)
     return nir_chase_binding(*src).success ? 0x2 : 0x3;
  }
  
@@ -2285,12 +2661,20 @@ index 7bc63a5..d31e957 100644
 +      return false;
 +   if (instr->type == nir_instr_type_intrinsic) {
 +      nir_intrinsic_instr *intrin = nir_instr_as_intrinsic(instr);
-+      /* Never speculatively hoist memory loads (descriptor heaps, push-constant
-+       * upload buffers, or global loads) out of conditional or terminate loops:
-+       * runtime heap sizes and dynamic offsets are not statically bounded here.
++      if (intrin->intrinsic == nir_intrinsic_load_user_data_amd ||
++          intrin->intrinsic == nir_intrinsic_load_scalar_arg_amd)
++         return true;
++      /* Only speculatively hoist global SMEM loads that were explicitly proven
++       * within statically bounded preclamped descriptor heaps (ACCESS_CAN_SPECULATE).
++       * Push-constant upload buffers and unverified global loads stay disallowed.
 +       */
-+      return intrin->intrinsic == nir_intrinsic_load_user_data_amd ||
-+             intrin->intrinsic == nir_intrinsic_load_scalar_arg_amd;
++      if (intrin->intrinsic == nir_intrinsic_load_global ||
++          intrin->intrinsic == nir_intrinsic_load_global_amd) {
++         enum gl_access_qualifier access = nir_intrinsic_access(intrin);
++         return (access & (ACCESS_SMEM_AMD | ACCESS_CAN_SPECULATE)) ==
++                (ACCESS_SMEM_AMD | ACCESS_CAN_SPECULATE);
++      }
++      return false;
 +   }
 +   if (instr->type == nir_instr_type_alu) {
 +      nir_alu_instr *alu = nir_instr_as_alu(instr);
@@ -2320,7 +2704,7 @@ index 7bc63a5..d31e957 100644
  void
  radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struct radv_graphics_state_key *gfx_state,
                       struct radv_shader_stage *stage)
-@@ -382,7 +720,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+@@ -382,7 +728,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
     nir_move_options sink_opts = nir_move_const_undef | nir_move_copies | nir_dont_move_byte_word_vecs;
  
     if (!stage->key.optimisations_disabled) {
@@ -2329,7 +2713,7 @@ index 7bc63a5..d31e957 100644
  
        if (stage->stage == MESA_SHADER_VERTEX) {
           /* Always load all VS inputs at the top to eliminate needless VMEM->s_wait->VMEM sequences.
-@@ -518,6 +856,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+@@ -518,6 +864,7 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
  
        NIR_PASS(_, stage->nir, ac_nir_flag_smem_for_loads, gfx_level, use_llvm);
        NIR_PASS(_, stage->nir, ac_nir_lower_mem_access_bit_sizes, gfx_level, use_llvm);
@@ -2337,7 +2721,7 @@ index 7bc63a5..d31e957 100644
  
        nir_load_store_vectorize_options late_vectorize_opts = {
           .modes =
-@@ -549,10 +888,24 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
+@@ -549,10 +896,24 @@ radv_postprocess_nir(const struct radv_compiler_info *compiler_info, const struc
  
     NIR_PASS(_, stage->nir, nir_opt_uub, &(nir_opt_uub_options){0});
  
@@ -2362,6 +2746,299 @@ index 7bc63a5..d31e957 100644
     if (stage->nir->info.cs.has_cooperative_matrix)
        NIR_PASS(_, stage->nir, radv_nir_opt_cooperative_matrix, gfx_level);
  
+diff --git a/src/amd/vulkan/radv_pipeline_graphics.c b/src/amd/vulkan/radv_pipeline_graphics.c
+index ecb61e0..98165c7 100644
+--- a/src/amd/vulkan/radv_pipeline_graphics.c
++++ b/src/amd/vulkan/radv_pipeline_graphics.c
+@@ -1540,6 +1540,7 @@ radv_generate_ps_epilog_key(const struct radv_compiler_info *compiler_info, cons
+    key.ignore_depth_output = state->ignore_depth_output;
+    key.ignore_stencil_output = state->ignore_stencil_output;
+    key.lower_1bit_sample_mask_to_discard = state->lower_1bit_sample_mask_to_discard;
++   key.wave32 = compiler_info->key.ps_wave_size == 32;
+ 
+    return key;
+ }
+@@ -2138,12 +2139,106 @@ radv_create_gs_copy_shader(const struct radv_compiler_info *compiler_info, struc
+    return gs_copy_binary;
+ }
+ 
++static bool
++radv_selective_ps_w32_enabled(void)
++{
++   static int enabled = -1;
++   int val = p_atomic_read_relaxed(&enabled);
++   if (val < 0) {
++      const char *env = getenv("RADV_SELECTIVE_PS_W32");
++      val = !(env && env[0] == '0' && env[1] == '\0');
++      p_atomic_set(&enabled, val);
++   }
++   return val != 0;
++}
++
++struct radv_fs_w32_retry_ctx {
++   bool eligible;
++   bool has_mesh;
++   bool is_internal;
++   unsigned num_raster_vertices_per_prim;
++   mesa_shader_stage prev_stage;
++   struct radv_shader_stage prev_stage_copy;
++};
++
++static void
++radv_fs_prepare_nir_pre_link(struct radv_shader_stage *fs_stage, const struct radv_graphics_state_key *gfx_state,
++                             unsigned num_raster_vertices_per_prim, bool has_mesh)
++{
++   NIR_PASS(_, fs_stage->nir, radv_nir_lower_fs_barycentric, gfx_state, num_raster_vertices_per_prim);
++
++   if ((gfx_state->lib_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) &&
++       !gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples == 0)
++      NIR_PASS(_, fs_stage->nir, nir_opt_fragdepth);
++
++   NIR_PASS(_, fs_stage->nir, radv_nir_opt_fs_builtins, gfx_state, num_raster_vertices_per_prim);
++
++   if (has_mesh) {
++      nir_foreach_shader_in_variable (var, fs_stage->nir) {
++         if (var->data.location == VARYING_SLOT_PRIMITIVE_ID || var->data.location == VARYING_SLOT_VIEWPORT ||
++             var->data.location == VARYING_SLOT_LAYER) {
++            var->data.per_primitive = true;
++         }
++      }
++   }
++
++   radv_nir_lower_io(fs_stage->nir);
++   NIR_PASS(_, fs_stage->nir, nir_lower_io_to_scalar, nir_var_shader_in | nir_var_shader_out, NULL, NULL);
++   NIR_PASS(_, fs_stage->nir, nir_opt_copy_prop);
++   NIR_PASS(_, fs_stage->nir, nir_opt_constant_folding);
++
++   NIR_PASS(_, fs_stage->nir, nir_opt_move_to_top,
++            nir_move_to_entry_block_only | nir_move_to_top_input_loads_simple);
++
++   if ((!num_raster_vertices_per_prim || num_raster_vertices_per_prim == 2) &&
++       gfx_state->smooth_lines_may_be_enabled)
++      NIR_PASS(_, fs_stage->nir, nir_lower_poly_line_smooth, RADV_NUM_SMOOTH_AA_SAMPLES);
++
++   if (!gfx_state->ps.color_outputs_need_epilog) {
++      NIR_PASS(_, fs_stage->nir, radv_nir_remap_color_attachment, gfx_state);
++      NIR_PASS(_, fs_stage->nir, radv_nir_trim_fs_exports, &gfx_state->ps.epilog, gfx_state->ps.mrt0_alpha_is_dead);
++      NIR_PASS(_, fs_stage->nir, nir_opt_copy_prop);
++      NIR_PASS(_, fs_stage->nir, nir_opt_dce);
++      NIR_PASS(_, fs_stage->nir, nir_opt_dead_cf);
++   }
++
++   NIR_PASS(_, fs_stage->nir, radv_nir_lower_fs_input_attachment);
++   NIR_PASS(_, fs_stage->nir, nir_opt_cse);
++   NIR_PASS(_, fs_stage->nir, nir_opt_copy_prop);
++   NIR_PASS(_, fs_stage->nir, nir_opt_dce);
++
++   const bool vrs_may_be_enabled =
++      gfx_state->vrs_may_be_enabled && !(fs_stage->nir->info.fs.sample_mask_in_declared ||
++                                         fs_stage->nir->info.fs.sample_mask_out_declared);
++
++   NIR_PASS(_, fs_stage->nir, radv_nir_lower_opt_fs_frag_pos, vrs_may_be_enabled,
++            gfx_state->ms.sample_shading_enable || fs_stage->nir->info.fs.uses_sample_shading);
++
++   ac_nir_lower_sample_mask_in_options lower_sample_mask_in_options = {0};
++   if (fs_stage->nir->info.fs.uses_sample_shading || gfx_state->ms.max_sample_shading_enable) {
++      lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_max;
++   } else if (gfx_state->ms.sample_shading_enable) {
++      lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_sample_shading_partial;
++      lower_sample_mask_in_options.ps_iter_samples = gfx_state->ms.ps_iter_samples;
++   } else if (!gfx_state->dynamic_rasterization_samples && gfx_state->ms.rasterization_samples == 0) {
++      lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_1sample_no_vrs;
++   } else {
++      lower_sample_mask_in_options.behavior = ac_nir_lower_samplemask_unknown_states_no_sample_shading;
++   }
++
++   NIR_PASS(_, fs_stage->nir, ac_nir_lower_sample_mask_in, &lower_sample_mask_in_options);
++
++   ac_nir_lower_indirect_derefs_early(fs_stage->nir);
++   NIR_PASS(_, fs_stage->nir, nir_lower_vars_to_ssa);
++   radv_optimize_nir(fs_stage->nir, fs_stage->key.optimisations_disabled);
++}
++
+ static void
+ radv_graphics_shaders_nir_to_asm(const struct radv_compiler_info *compiler_info, struct vk_pipeline_cache *cache,
+                                  struct radv_shader_stage *stages, const struct radv_graphics_state_key *gfx_state,
+                                  VkShaderStageFlagBits active_nir_stages, struct radv_shader_debug_info *debug,
+                                  struct radv_shader_binary **binaries, struct radv_shader_debug_info *gs_copy_debug,
+-                                 struct radv_shader_binary **gs_copy_binary)
++                                 struct radv_shader_binary **gs_copy_binary, struct radv_fs_w32_retry_ctx *fs_w32)
+ {
+    for (int s = MESA_VULKAN_SHADER_STAGES - 1; s >= 0; s--) {
+       if (!(active_nir_stages & (1 << s)))
+@@ -2188,6 +2283,124 @@ radv_graphics_shaders_nir_to_asm(const struct radv_compiler_info *compiler_info,
+ 
+       binaries[s] = radv_shader_nir_to_asm(compiler_info, &stages[s], nir_shaders, shader_count, gfx_state);
+ 
++      if (s == MESA_SHADER_FRAGMENT && fs_w32 && fs_w32->eligible && binaries[s]) {
++         struct radv_shader_binary *w64_bin = binaries[s];
++         bool try_w32 = w64_bin->config.scratch_bytes_per_wave > 0 ||
++                        w64_bin->config.spilled_vgprs > 0 ||
++                        w64_bin->config.spilled_sgprs >= 16 ||
++                        w64_bin->config.num_vgprs >= 84;
++         if (try_w32) {
++            struct radv_shader_stage link_stages[MESA_VULKAN_SHADER_STAGES];
++            memset(link_stages, 0, sizeof(link_stages));
++            for (unsigned k = 0; k < MESA_VULKAN_SHADER_STAGES; k++) {
++               link_stages[k].stage = MESA_SHADER_NONE;
++               link_stages[k].next_stage = MESA_SHADER_NONE;
++            }
++
++            VkShaderStageFlagBits link_active = VK_SHADER_STAGE_FRAGMENT_BIT;
++            if (fs_w32->prev_stage != MESA_SHADER_NONE && fs_w32->prev_stage_copy.nir) {
++               link_stages[fs_w32->prev_stage] = fs_w32->prev_stage_copy;
++               fs_w32->prev_stage_copy.nir = NULL;
++               link_active |= mesa_to_vk_shader_stage(fs_w32->prev_stage);
++            }
++
++            struct radv_shader_stage *w32_stage = &link_stages[MESA_SHADER_FRAGMENT];
++            *w32_stage = stages[MESA_SHADER_FRAGMENT];
++            w32_stage->nir = NULL;
++            memset(&w32_stage->args, 0, sizeof(w32_stage->args));
++            w32_stage->key.subgroup_required_size = RADV_REQUIRED_WAVE32;
++
++            struct radv_spirv_to_nir_options s2n_opts = {
++               .lower_view_index_to_zero = !gfx_state->has_multiview_view_index,
++               .lower_view_index_to_device_index = w32_stage->key.view_index_from_device_index,
++            };
++            w32_stage->nir = radv_shader_spirv_to_nir(compiler_info, w32_stage, &s2n_opts, fs_w32->is_internal);
++
++            if (w32_stage->nir) {
++               radv_nir_shader_info_init(MESA_SHADER_FRAGMENT, MESA_SHADER_NONE, &w32_stage->info);
++               radv_fs_prepare_nir_pre_link(w32_stage, gfx_state, fs_w32->num_raster_vertices_per_prim,
++                                            fs_w32->has_mesh);
++               radv_graphics_shaders_link_varyings(link_stages, compiler_info->ac->gfx_level);
++
++               bool indirect_derefs_lowered = false;
++               NIR_PASS(indirect_derefs_lowered, w32_stage->nir, ac_nir_lower_indirect_derefs);
++               NIR_PASS(_, w32_stage->nir, nir_lower_vars_to_ssa);
++               if (indirect_derefs_lowered)
++                  radv_optimize_nir(w32_stage->nir, false);
++
++               radv_fill_shader_info(compiler_info, RADV_PIPELINE_GRAPHICS, gfx_state, link_stages, link_active);
++
++               const struct radv_shader_info *w64_info = &stages[MESA_SHADER_FRAGMENT].info;
++               bool abi_match =
++                  w32_stage->info.wave_size == 32 &&
++                  w32_stage->info.ps.input_mask == w64_info->ps.input_mask &&
++                  w32_stage->info.ps.num_inputs == w64_info->ps.num_inputs &&
++                  w32_stage->info.ps.spi_ps_input_ena == w64_info->ps.spi_ps_input_ena &&
++                  w32_stage->info.ps.spi_ps_input_addr == w64_info->ps.spi_ps_input_addr &&
++                  w32_stage->info.ps.writes_z == w64_info->ps.writes_z &&
++                  w32_stage->info.ps.writes_stencil == w64_info->ps.writes_stencil &&
++                  w32_stage->info.ps.writes_sample_mask == w64_info->ps.writes_sample_mask &&
++                  w32_stage->info.ps.allow_flat_shading == w64_info->ps.allow_flat_shading &&
++                  w32_stage->info.ps.force_disable_vrs == w64_info->ps.force_disable_vrs;
++
++               if (abi_match) {
++                  struct radv_shader_debug_info w32_debug = {0};
++                  w32_debug.dump_shader = debug[s].dump_shader;
++                  radv_declare_shader_args(compiler_info, gfx_state, w32_stage, MESA_SHADER_NONE, &w32_debug);
++                  w32_stage->info.user_sgprs_locs = w32_stage->args.user_sgprs_locs;
++                  w32_stage->info.inline_push_constant_mask = w32_stage->args.ac.inline_push_const_mask;
++                  radv_postprocess_nir(compiler_info, gfx_state, w32_stage);
++
++                  nir_shader *w32_nirs[2] = {w32_stage->nir, NULL};
++                  struct radv_shader_binary *w32_bin =
++                     radv_shader_nir_to_asm(compiler_info, w32_stage, w32_nirs, 1, gfx_state);
++
++                  bool take_w32 = false;
++                  if (w32_bin) {
++                     if (w32_bin->config.scratch_bytes_per_wave < w64_bin->config.scratch_bytes_per_wave) {
++                        take_w32 = true;
++                     } else if (w32_bin->config.scratch_bytes_per_wave == w64_bin->config.scratch_bytes_per_wave) {
++                        if (w32_bin->config.spilled_sgprs + 16 <= w64_bin->config.spilled_sgprs) {
++                           take_w32 = true;
++                        } else if (w64_bin->config.num_vgprs >= 96 &&
++                                   w32_bin->config.num_vgprs <= w64_bin->config.num_vgprs + 12 &&
++                                   w32_bin->config.spilled_sgprs <= w64_bin->config.spilled_sgprs) {
++                           take_w32 = true;
++                        }
++                     }
++                  }
++
++                  if (take_w32) {
++                     free(w64_bin);
++                     binaries[s] = w32_bin;
++                     ralloc_free(stages[s].nir);
++                     stages[s] = *w32_stage;
++                     stages[s].key.subgroup_required_size = 0;
++                     w32_stage->nir = NULL;
++                     nir_shaders[0] = stages[s].nir;
++                     if (w32_debug.args_string) {
++                        free(debug[s].args_string);
++                        debug[s].args_string = w32_debug.args_string;
++                        w32_debug.args_string = NULL;
++                     }
++                  } else {
++                     free(w32_bin);
++                  }
++                  free(w32_debug.args_string);
++               }
++            }
++
++            if (w32_stage->nir)
++               ralloc_free(w32_stage->nir);
++            if (fs_w32->prev_stage != MESA_SHADER_NONE && link_stages[fs_w32->prev_stage].nir)
++               ralloc_free(link_stages[fs_w32->prev_stage].nir);
++         }
++         if (fs_w32->prev_stage_copy.nir) {
++            ralloc_free(fs_w32->prev_stage_copy.nir);
++            fs_w32->prev_stage_copy.nir = NULL;
++         }
++      }
++
+       /* Dump NIR after nir_to_asm, because ACO modifies it. */
+       char *nir_string = NULL;
+       if (stages[s].key.keep_executable_info)
+@@ -2698,6 +2911,36 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
+       stages[i].feedback.duration += os_time_get_nano() - stage_start;
+    }
+ 
++   /* Save pre-link snapshot of the last pre-raster stage so heavy GFX11+
++    * fragment shaders can cleanly retry native Wave32 compilation from SPIR-V
++    * (preserving exact varying linkage and 32-bit subgroup lowering).
++    */
++   struct radv_fs_w32_retry_ctx fs_w32 = {
++      .prev_stage = MESA_SHADER_NONE,
++   };
++   if (compiler_info->ac->gfx_level >= GFX11 && !is_internal &&
++       stages[MESA_SHADER_FRAGMENT].nir &&
++       stages[MESA_SHADER_FRAGMENT].spirv.data && stages[MESA_SHADER_FRAGMENT].spirv.size > 0 &&
++       stages[MESA_SHADER_FRAGMENT].nir->info.max_subgroup_size == 64 &&
++       !stages[MESA_SHADER_FRAGMENT].key.optimisations_disabled &&
++       stages[MESA_SHADER_FRAGMENT].key.subgroup_required_size == 0 &&
++       (stages[MESA_SHADER_FRAGMENT].key.subgroup_allow_varying ||
++        !compiler_info->key.no_implicit_varying_subgroup_size) &&
++       radv_selective_ps_w32_enabled()) {
++      fs_w32.eligible = true;
++      fs_w32.has_mesh = stages[MESA_SHADER_MESH].nir != NULL;
++      fs_w32.is_internal = is_internal;
++      fs_w32.num_raster_vertices_per_prim = num_raster_vertices_per_prim;
++      radv_foreach_stage (i, active_nir_stages) {
++         if (radv_is_last_vgt_stage(&stages[i])) {
++            fs_w32.prev_stage = i;
++            fs_w32.prev_stage_copy = stages[i];
++            fs_w32.prev_stage_copy.nir = nir_shader_clone(NULL, stages[i].nir);
++            break;
++         }
++      }
++   }
++
+    /* Optimize varyings on lowered shader I/O (more efficient than optimizing I/O derefs). */
+    radv_graphics_shaders_link_varyings(stages, compiler_info->ac->gfx_level);
+ 
+@@ -2798,7 +3041,9 @@ radv_graphics_shaders_compile(const struct radv_compiler_info *compiler_info, st
+ 
+    /* Compile NIR shaders to AMD assembly. */
+    radv_graphics_shaders_nir_to_asm(compiler_info, cache, stages, gfx_state, active_nir_stages, debug, binaries,
+-                                    gs_copy_debug, gs_copy_binary);
++                                    gs_copy_debug, gs_copy_binary, fs_w32.eligible ? &fs_w32 : NULL);
++   if (fs_w32.prev_stage_copy.nir)
++      ralloc_free(fs_w32.prev_stage_copy.nir);
+ }
+ 
+ void
 diff --git a/src/amd/vulkan/radv_query.c b/src/amd/vulkan/radv_query.c
 index 4042dcd..ccd92c8 100644
 --- a/src/amd/vulkan/radv_query.c
@@ -2648,7 +3325,7 @@ index e200bcb..a6fc6cb 100644
     VkResult (*cs_submit)(struct radeon_winsys_ctx *ctx, const struct radv_winsys_submit_info *submit,
                           uint32_t wait_count, const struct vk_sync_wait *waits, uint32_t signal_count,
 diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
-index a47775a..f73fa16 100644
+index a47775a..d446e1d 100644
 --- a/src/amd/vulkan/radv_shader.c
 +++ b/src/amd/vulkan/radv_shader.c
 @@ -472,6 +472,17 @@ ycbcr_conversion_lookup(const void *data, uint32_t set, uint32_t binding, uint32
@@ -2725,6 +3402,29 @@ index a47775a..f73fa16 100644
     /* Precompute register values for faster emission. */
     radv_precompute_registers(device, shader);
  
+@@ -3808,7 +3854,7 @@ radv_create_ps_epilog(struct radv_device *device, const struct radv_ps_epilog_ke
+ 
+    struct radv_shader_info info = {0};
+    info.stage = MESA_SHADER_FRAGMENT;
+-   info.wave_size = pdev->ps_wave_size;
++   info.wave_size = key->wave32 ? 32 : 64;
+    info.workgroup_size = 64;
+ 
+    radv_declare_ps_epilog_args(compiler_info, key, &args);
+diff --git a/src/amd/vulkan/radv_shader.h b/src/amd/vulkan/radv_shader.h
+index b4e89f9..578c135 100644
+--- a/src/amd/vulkan/radv_shader.h
++++ b/src/amd/vulkan/radv_shader.h
+@@ -124,7 +124,8 @@ struct radv_ps_epilog_key {
+    bool lower_1bit_sample_mask_to_discard : 1;
+    bool alpha_to_coverage_via_mrtz : 1;
+    bool alpha_to_one : 1;
+-   uint32_t reserved : 19;
++   bool wave32 : 1;
++   uint32_t reserved : 18;
+ };
+ 
+ struct radv_spirv_to_nir_options {
 diff --git a/src/amd/vulkan/radv_um.h b/src/amd/vulkan/radv_um.h
 new file mode 100644
 index 0000000..2ff8b91
@@ -7545,6 +8245,21 @@ index b117d63..5b88b55 100644
  csel_description = """
  A vector conditional select instruction (like ?:, but operating per-
  component on vectors). The condition is {} bool ({}).
+diff --git a/src/compiler/nir/nir_opt_algebraic.py b/src/compiler/nir/nir_opt_algebraic.py
+index a466f6e..b177635 100644
+--- a/src/compiler/nir/nir_opt_algebraic.py
++++ b/src/compiler/nir/nir_opt_algebraic.py
+@@ -2870,8 +2870,8 @@ optimizations.extend([
+    # These will turn 24b address/offset calc back into 32b shifts, but
+    # it should be safe to get back some of the bits of precision that we
+    # already decided were no necessary:
+-   (('imul24', a, '#b@32(is_pos_power_of_two)'), ('ishl', a, ('find_lsb', b)), '!options->lower_bitops'),
+-   (('imul24', a, '#b@32(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops'),
++   (('imul24', a, '#b@32(is_pos_power_of_two)'), ('ishl', a, ('find_lsb', b)), '!options->lower_bitops && options->has_imul24'),
++   (('imul24', a, '#b@32(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops && options->has_imul24'),
+    (('imul24', a, 0), (0)),
+ 
+    (('imul_high@16', a, b), ('u2u16', ('ishr', ('imul24_relaxed', ('i2i32', a), ('i2i32', b)), 16)), 'options->lower_mul_high16'),
 diff --git a/src/compiler/nir/nir_opt_uadd_carry.c b/src/compiler/nir/nir_opt_uadd_carry.c
 index 92d9dbb..e8557fa 100644
 --- a/src/compiler/nir/nir_opt_uadd_carry.c
@@ -7560,8 +8275,25 @@ index 92d9dbb..e8557fa 100644
     }
  
     return hash;
+diff --git a/src/compiler/shader_info.h b/src/compiler/shader_info.h
+index b788afc..e808f65 100644
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -385,6 +385,12 @@ typedef struct shader_info {
+     */
+    bool occupancy_bounded_workgroup_fairness:1;
+ 
++   /* Opt-in per-shader descriptor heap byte bounds signaled via
++    * NonSemantic.dxil-spirv.quirks (0 = unbounded / default).
++    */
++   uint32_t preclamped_res_heap_bytes;
++   uint32_t preclamped_smp_heap_bytes;
++
+    /* Type of hash carried in source_blake3.
+     */
+    enum shader_info_hash_type hash_type:2;
 diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
-index fbb8d69..969ead8 100644
+index fbb8d69..f7467fe 100644
 --- a/src/compiler/spirv/spirv_to_nir.c
 +++ b/src/compiler/spirv/spirv_to_nir.c
 @@ -727,7 +727,7 @@ vtn_push_sampled_image(struct vtn_builder *b, uint32_t value_id,
@@ -7573,7 +8305,25 @@ index fbb8d69..969ead8 100644
  vtn_get_sampled_image(struct vtn_builder *b, uint32_t value_id)
  {
     struct vtn_type *type = vtn_get_value_type(b, value_id);
-@@ -1014,6 +1014,14 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
+@@ -904,6 +904,7 @@ vtn_handle_debug_printf(struct vtn_builder *b, SpvOp ext_opcode,
+ 
+ /* From vkd3d-proton */
+ #define DXIL_SPV_SHADER_QUIRK_NON_SEMANTIC_SIGNAL_CONCURRENT_WORKGROUP 15
++#define DXIL_SPV_SHADER_QUIRK_NON_SEMANTIC_PRECLAMPED_HEAP_BOUNDS 100
+ 
+ static bool
+ vtn_handle_dxil_quirk(struct vtn_builder *b, SpvOp ext_opcode,
+@@ -911,6 +912,9 @@ vtn_handle_dxil_quirk(struct vtn_builder *b, SpvOp ext_opcode,
+ {
+    if (ext_opcode == DXIL_SPV_SHADER_QUIRK_NON_SEMANTIC_SIGNAL_CONCURRENT_WORKGROUP) {
+       b->shader->info.occupancy_bounded_workgroup_fairness = true;
++   } else if (ext_opcode == DXIL_SPV_SHADER_QUIRK_NON_SEMANTIC_PRECLAMPED_HEAP_BOUNDS && count >= 7) {
++      b->shader->info.preclamped_res_heap_bytes = vtn_constant_uint(b, w[5]);
++      b->shader->info.preclamped_smp_heap_bytes = vtn_constant_uint(b, w[6]);
+    }
+ 
+    return true;
+@@ -1014,6 +1018,14 @@ vtn_handle_extension(struct vtn_builder *b, SpvOp opcode,
           val->ext_handler = vtn_handle_debug_printf;
        } else if (strcmp(ext, "NonSemantic.dxil-spirv.quirks") == 0) {
           val->ext_handler = vtn_handle_dxil_quirk;
@@ -7589,10 +8339,10 @@ index fbb8d69..969ead8 100644
           val->ext_handler = vtn_handle_non_semantic_instruction;
        } else if (strstr(ext, "MesaInternal") == ext) {
 diff --git a/src/compiler/spirv/vtn_amd.c b/src/compiler/spirv/vtn_amd.c
-index 3adfaf8..b2671d7 100644
+index 3adfaf8..2262b53 100644
 --- a/src/compiler/spirv/vtn_amd.c
 +++ b/src/compiler/spirv/vtn_amd.c
-@@ -215,3 +215,217 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
+@@ -215,3 +215,250 @@ vtn_handle_amd_shader_explicit_vertex_parameter_instruction(struct vtn_builder *
  
     return true;
  }
@@ -7639,6 +8389,39 @@ index 3adfaf8..b2671d7 100644
 +      nir_def *lo = nir_f2f16(&b->nb, vtn_get_nir_ssa(b, w[5]));
 +      nir_def *hi = nir_f2f16(&b->nb, vtn_get_nir_ssa(b, w[6]));
 +      nir_def *def = nir_pack_32_2x16_split(&b->nb, lo, hi);
++      vtn_push_nir_ssa(b, w[2], def);
++      return true;
++   }
++
++   if (op == 11) {
++      vtn_fail_if(count != 7, "Invalid RADV.alu pack_2xf16_rtz instruction");
++      nir_def *def = nir_pack_half_2x16_rtz_split(&b->nb, vtn_get_nir_ssa(b, w[5]),
++                                                  vtn_get_nir_ssa(b, w[6]));
++      vtn_push_nir_ssa(b, w[2], def);
++      return true;
++   }
++
++   if (op == 12 || op == 13) {
++      vtn_fail_if(count != 7, "Invalid RADV.alu mul24 instruction");
++      nir_def *a = vtn_get_nir_ssa(b, w[5]);
++      nir_def *c = vtn_get_nir_ssa(b, w[6]);
++      nir_def *def = op == 12 ? nir_umul24(&b->nb, a, c) : nir_imul24(&b->nb, a, c);
++      vtn_push_nir_ssa(b, w[2], def);
++      return true;
++   }
++
++   if (op >= 14 && op <= 16) {
++      vtn_fail_if(count != 8, "Invalid RADV.alu ternary instruction");
++      nir_def *a = vtn_get_nir_ssa(b, w[5]);
++      nir_def *c = vtn_get_nir_ssa(b, w[6]);
++      nir_def *d = vtn_get_nir_ssa(b, w[7]);
++      nir_def *def;
++      if (op == 14)
++         def = nir_byte_perm_amd(&b->nb, a, c, d);
++      else if (op == 15)
++         def = nir_shfr(&b->nb, a, c, d);
++      else
++         def = nir_alignbyte_amd(&b->nb, a, c, d);
 +      vtn_push_nir_ssa(b, w[2], def);
 +      return true;
 +   }

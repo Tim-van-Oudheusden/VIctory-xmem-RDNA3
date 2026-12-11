@@ -418,7 +418,10 @@ pub(crate) mod radv_bridge {
     /// `d16` image/buffer load packing via `RADV.alu` `pack_2xf16`/`f32_to_f16_lo`
     /// so RADV's `nir_opt_16bit_tex_image` lowers them to native hardware `d16`.
     pub(crate) const D16_PACK: u32 = 8;
-    pub(crate) const ALL: u32 = 15;
+    /// Extra native RDNA ALU ops (`v_cvt_pkrtz_f16_f32`, `v_mul/mad_{u,i}32_{u,i}24`,
+    /// `v_perm_b32`, `v_alignbit_b32`, `v_alignbyte_b32`) via `RADV.alu`.
+    pub(crate) const ALU_EXTRA: u32 = 16;
+    pub(crate) const ALL: u32 = 31;
 }
 
 /// A switch's set of bits; `unset` when it is unset or unreadable. Pure, for
@@ -1556,18 +1559,17 @@ mod tests {
         let (all, usual) = (super::bitcode::opt::ALL, super::bitcode::opt::DEFAULT);
         assert_eq!(
             usual,
-            63 | super::bitcode::opt::WIDE | super::bitcode::opt::FIXED,
-            "the default passes include WIDE and FIXED and omit DOM_LOADS"
+            63 | super::bitcode::opt::WIDE
+                | super::bitcode::opt::DOM_LOADS
+                | super::bitcode::opt::FIXED,
+            "the default passes include WIDE, DOM_LOADS and FIXED"
         );
         assert_eq!(parse_shader_opt(None), usual);
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
         assert_eq!(parse_shader_opt(Some("127")), 127);
-        assert_eq!(
-            parse_shader_opt(Some("511")),
-            usual | super::bitcode::opt::DOM_LOADS
-        );
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

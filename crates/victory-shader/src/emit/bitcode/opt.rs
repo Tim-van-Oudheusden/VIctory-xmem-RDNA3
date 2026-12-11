@@ -88,10 +88,8 @@ pub(crate) const FIXED: u32 = 256;
 pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIXED;
 /// Every pass.
 pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
-/// The established passes. WIDE is enabled by default (per-dword bounds checks
-/// from `VICTORY_RECORD_RANGES` otherwise prevent NIR from vectorizing scalar
-/// `s_buffer_load_dwordx2..x16` loads). DOM_LOADS can still be toggled separately.
-pub(crate) const DEFAULT: u32 = ALL & !DOM_LOADS;
+/// The established passes. WIDE, DOM_LOADS and FIXED are enabled by default.
+pub(crate) const DEFAULT: u32 = ALL;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -2144,6 +2142,12 @@ impl Module {
                     | "radvFmaF16"
                     | "radvPack2xF16"
                     | "radvF32ToF16Lo"
+                    | "radvPack2xF16Rtz"
+                    | "radvUMul24"
+                    | "radvIMul24"
+                    | "radvBytePerm"
+                    | "radvAlignBit"
+                    | "radvAlignByte"
             )
     }
 
