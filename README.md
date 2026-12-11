@@ -18,7 +18,7 @@
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz).<br>
 It is now developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev).<br>
-Special thanks to [Tommie Hansen](https://github.com/tommiehansen) for his extensive contributions across the project (hardware ray tracing, shader compiler and GPU/RADV fixes, Wine and HLE stability, setup and SDK reliability, and Xmemlauncher features and diagnostics), to [LOCKhart07](https://github.com/LOCKhart07) and [dyshay](https://github.com/dyshay) for the original HWRT research and foundation, and to [all contributors](https://github.com/lobomfz/VIctory-xmem/graphs/contributors) and testers who keep pushing the project forward.
+Special thanks to [Tommie Hansen](https://github.com/tommiehansen) for his extensive contributions across the project (hardware ray tracing, shader compiler and GPU/RADV fixes, Wine and HLE stability, setup and SDK reliability, and Xmemlauncher features and diagnostics), to [delacor](https://github.com/delacor) for his many fixes and improvements across GPU descriptors, shaders, vkd3d, controller input, and launcher tuning, to [LOCKhart07](https://github.com/LOCKhart07) and [dyshay](https://github.com/dyshay) for the original HWRT research and foundation, and to [all contributors](https://github.com/lobomfz/VIctory-xmem/graphs/contributors) and testers who keep pushing the project forward.
 
 </div>
 
@@ -741,7 +741,7 @@ through [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX),
 cxy0072019-sketch and [gassy](https://codeberg.org/erry/coasting/src/branch/sex) for being a larper
 
 VIctory xmem was created by [lobomfz](https://github.com/lobomfz) ([VIctory-xmem](https://github.com/lobomfz/VIctory-xmem))
-and is developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev), with major contributions across the whole stack from [Tommie Hansen](https://github.com/tommiehansen) and the rest of its contributors. Changes taken from pull
+and is developed and maintained by [Tim van Oudheusden](https://github.com/Tim-van-Oudheusden) and [goldfishdev](https://github.com/goldfishdev), with major contributions across the whole stack from [Tommie Hansen](https://github.com/tommiehansen), ongoing GPU, shader, vkd3d, input, and tuning work from [delacor](https://github.com/delacor), and the rest of its contributors. Changes taken from pull
 requests keep their authors in the commit log.
 
 [RDNA-proton-line](https://github.com/kroeeee-eeee/RDNA-proton-line) by kroeeee-eeee and
