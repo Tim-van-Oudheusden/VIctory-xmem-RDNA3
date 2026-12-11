@@ -733,6 +733,8 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `RADV_UM_AHEAD_LIMIT=<n>` | Overrides the userspace pre-lock ahead-wait threshold (default `amdgpu.sched_jobs - 2`, clamped to `sched_jobs`) |
 | `RADV_UM_AHEAD_STATS=1` | Prints 5 s RADV `ahead_wait` telemetry (`submits`, `prewaits`, `in_lock`, `uf_skips`, `slept_over_20us`, `wait_ms`, `capped`, `held`). Off by default (zero hot-path overhead) |
 | `RADV_QUEUE_BO_LOG=<file>` | Appends queue-owned preamble/scratch/ring BO lifecycle and last-fence busy/completion records to `<file>` for GPUVM fault forensics. Off by default |
+| `RADV_SHADER_VA_LOG=<file>` | Appends compiled RADV shader binary VA ranges (`[va_start, va_end)`) and stage/hash metadata to `<file>` for GPUVM instruction-page fault forensics. Off by default |
+| `VICTORY_RADV_BRIDGES=<mask>` | On by default (`15` on patched RADV; `0` disables): bitmask of direct DXIL → `dxil-spirv` → RADV hardware shader bridges (`1` = `RADV.alu` `fma_f32_to_f16_amd`, `2` = `RADV.tex_gather` for `image_gather4`/`_l`/`_l_o`/`_b`, `4` = `RADV.cube_raw` pre-projected cube coords + native `image_sample_d`, `8` = `RADV.alu` `pack_2xf16`/`f32_to_f16_lo` feeding RADV's native hardware `d16` pass). Included in the shader cache key |
 
 To compare raw SRV load reuse across branches, use `VICTORY_SHADER_OPT=319` for the default passes (which include
 write-free buffer / host-table `FIXED` reuse) and `VICTORY_SHADER_OPT=447` to add the experimental `DOM_LOADS` pass.
