@@ -36,6 +36,78 @@ const STRIKES: u8 = 0xf0;
 /// (upstream `7910104`).
 const SETTLED: u8 = 4;
 
+/// Access-provenance bits in [`Paged::access`]:
+/// - bits `0..=1`: cross-tick RAM write generation counter (`0..=3`),
+///   preventing repeated CPU-written streaming slots from triggering a doomed
+///   first-bounce promotion without penalizing multi-chunk static uploads
+///   within the same tick.
+/// - bit `2`: CPU `read_through` observed on a RAM page.
+/// - bit `3`: page was written in RAM during the current 200 ms tick.
+const PROV_WRITES_MASK: u8 = 0x03;
+const PROV_CPU_READ: u8 = 0x04;
+const PROV_WRITTEN_TICK: u8 = 0x08;
+
+#[cfg(test)]
+static ACCESS_PROVENANCE_ON: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn access_provenance_on() -> bool {
+    #[cfg(test)]
+    {
+        ACCESS_PROVENANCE_ON.load(Ordering::Acquire)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+static GOVERN_PAUSED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static GOVERN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+pub(super) struct PauseGovern;
+
+#[cfg(test)]
+impl PauseGovern {
+    pub(super) fn new() -> Self {
+        GOVERN_PAUSED.store(true, Ordering::Release);
+        drop(GOVERN_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for PauseGovern {
+    fn drop(&mut self) {
+        GOVERN_PAUSED.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_access_provenance(on: bool) {
+    ACCESS_PROVENANCE_ON.store(on, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(super) fn test_step(ticks: u64) {
+    tick(ticks);
+    drain();
+}
+
+#[cfg(test)]
+pub(super) fn test_counts() -> [u64; 5] {
+    [
+        COUNTS[UP].load(Ordering::Relaxed) + COUNTS[UP_SEEN].load(Ordering::Relaxed),
+        COUNTS[COPIES].load(Ordering::Relaxed),
+        COUNTS[DOWN_WRITTEN].load(Ordering::Relaxed),
+        COUNTS[DOWN_TOUCHED].load(Ordering::Relaxed),
+        COUNTS[STRUCK].load(Ordering::Relaxed),
+    ]
+}
+
 /// Whether a page's accumulated CPU-touch strikes have reached [`SETTLED`],
 /// keeping it in RAM permanently.
 fn settled_strikes(flags: u8) -> bool {
@@ -85,6 +157,10 @@ struct Paged {
     /// Per page: 1 while it has, or is being given, a copy on the card
     /// beside its own frame ([`copy_up`], [`collapse`]).
     rep: Box<[AtomicU8]>,
+    /// Per page: RAM-side access provenance (`PROV_*` bits) so repeated
+    /// cross-tick streaming writes and CPU-read `card_written` buffers stay in
+    /// RAM instead of first-bounce migrating up to VRAM and immediately down.
+    access: Box<[AtomicU8]>,
     /// Page-ticks by state ([`HOT_CARD`] and on), summed at every tick with
     /// [`reads`].
     hot: [AtomicU64; 9],
@@ -456,14 +532,24 @@ pub fn window_written(window: usize, len: usize) {
         .div_ceil(K64)
         .min(paged.pages());
     let collapsed = collapse_pages(&paged, first..end, DOWN_WRITTEN);
-    for index in collapsed {
-        // A page written through the pool window (e.g., DirectStorage
-        // streaming into Pool 15) had its read-only replica revoked: cool
-        // down its heat and strike it so one-time streamed pages back off
-        // cleanly while repeatedly overwritten streaming slots settle in RAM
-        // after `SETTLED` collisions instead of ping-ponging under `um->lock`.
-        paged.hits[index].store(0, Ordering::Relaxed);
-        strike(&paged, index);
+    let combined = paged.combined.load(Ordering::Relaxed);
+    let mut ci = 0usize;
+    for index in first..end {
+        if collapsed.get(ci) == Some(&index) {
+            ci += 1;
+            // A page written through the pool window (e.g., DirectStorage
+            // streaming into Pool 15) had its read-only replica revoked: cool
+            // down its heat and strike it so one-time streamed pages back off
+            // cleanly while repeatedly overwritten streaming slots settle in RAM
+            // after `SETTLED` collisions instead of ping-ponging under `um->lock`.
+            paged.hits[index].store(0, Ordering::Relaxed);
+            strike(&paged, index);
+        } else if access_provenance_on()
+            && !combined
+            && paged.flags[index].load(Ordering::Acquire) & ON_CARD == 0
+        {
+            note_ram_write(&paged, index);
+        }
     }
     for index in first..end {
         if let Some(cell) = paged.sums.get(index)
@@ -651,9 +737,19 @@ pub(super) fn alias_begin(id: usize, offset: u64, len: usize, writable: bool) ->
     }
     if writable {
         let collapsed = collapse_pages(&paged, first..end, DOWN_TOUCHED);
-        for index in collapsed {
-            paged.hits[index].store(0, Ordering::Relaxed);
-            strike(&paged, index);
+        let combined = paged.combined.load(Ordering::Relaxed);
+        let mut ci = 0usize;
+        for index in first..end {
+            if collapsed.get(ci) == Some(&index) {
+                ci += 1;
+                paged.hits[index].store(0, Ordering::Relaxed);
+                strike(&paged, index);
+            } else if access_provenance_on()
+                && !combined
+                && paged.flags[index].load(Ordering::Acquire) & ON_CARD == 0
+            {
+                note_ram_write(&paged, index);
+            }
         }
     }
     WindowHold {
@@ -747,6 +843,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         },
         audits: Default::default(),
         rep: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+        access: bytes_of(pages),
         hot: Default::default(),
     });
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
@@ -974,6 +1071,9 @@ fn placed(paged: &Paged, index: usize, card: bool) {
     if !card && let Some(cell) = paged.sums.get(index) {
         cell.store(0, Ordering::Release);
     }
+    if card && let Some(cell) = paged.access.get(index) {
+        cell.fetch_and(!(PROV_WRITES_MASK | PROV_WRITTEN_TICK | PROV_CPU_READ), Ordering::Relaxed);
+    }
     let bytes = paged.page_bytes(index);
     if card {
         LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
@@ -1067,20 +1167,99 @@ pub(super) fn touched(at: usize) {
     strike(&paged, index);
 }
 
+/// Records a CPU write to a RAM-resident (`ON_CARD == 0`) non-combined page.
+/// Multiple chunks written within the same tick leave the page unstruck so
+/// static one-shot uploads still promote once warm; repeated writes across
+/// distinct ticks strike the page in RAM before any doomed first-bounce move.
+fn note_ram_write(paged: &Paged, index: usize) {
+    if !access_provenance_on() || paged.combined.load(Ordering::Relaxed) || index >= paged.pages() {
+        return;
+    }
+    let flags = paged.flags[index].load(Ordering::Acquire);
+    if flags & ON_CARD != 0 {
+        return;
+    }
+    paged.hits[index].store(0, Ordering::Relaxed);
+    if settled_strikes(flags) {
+        return;
+    }
+    let acc = &paged.access[index];
+    let mut cur = acc.load(Ordering::Relaxed);
+    loop {
+        if cur & PROV_WRITTEN_TICK != 0 {
+            return;
+        }
+        let writes = (cur & PROV_WRITES_MASK).saturating_add(1).min(3);
+        let next = (cur & !PROV_WRITES_MASK) | writes | PROV_WRITTEN_TICK;
+        match acc.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                if writes >= 2 {
+                    strike(paged, index);
+                }
+                return;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
 pub(crate) fn read_through(at: usize, len: usize) {
     if len < READ || !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
-    let Some((id, index)) = forward(at >> 16) else {
+    if !access_provenance_on() {
+        let Some((id, index)) = forward(at >> 16) else {
+            return;
+        };
+        let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+            return;
+        };
+        if !paged.combined.load(Ordering::Relaxed)
+            && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
+        {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
         return;
-    };
-    let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+    }
+    if at >= SPACE.1 {
         return;
-    };
-    if !paged.combined.load(Ordering::Relaxed)
-        && paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD
-    {
-        paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+    }
+    let first = at >> 16;
+    let last = (at.saturating_add(len).min(SPACE.1) - 1) >> 16;
+    let mut held: Option<(usize, Arc<Paged>, bool)> = None;
+    for page in first..=last {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        if held.as_ref().is_none_or(|(of, _, _)| *of != id) {
+            held = pool(id).map(|paged| {
+                let comb = paged.combined.load(Ordering::Relaxed);
+                (id, paged, comb)
+            });
+        }
+        let Some((_, ref paged, combined)) = held else {
+            continue;
+        };
+        if combined || index >= paged.pages() {
+            continue;
+        }
+        let flags = paged.flags[index].load(Ordering::Acquire);
+        if flags & ON_CARD != 0 {
+            // Replicated pages keep their local RAM frame in `window` with
+            // identical bytes, so `safecopy` reads without evicting the VRAM
+            // replica. Only whole-moved VRAM pages (`rep == 0`) need `TOUCHED`.
+            if flags & TOUCHED == 0 && paged.rep[index].load(Ordering::Acquire) == 0 {
+                paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+            }
+        } else {
+            paged.access[index].fetch_or(PROV_CPU_READ, Ordering::Relaxed);
+            // A card-written RAM page cannot replicate and would move whole up to
+            // VRAM if promoted, turning future CPU reads into `TOUCHED` bounces.
+            if copies() && card_written(paged, index) {
+                paged.hits[index].store(0, Ordering::Relaxed);
+                paged.quiet[index].fetch_max(PROBATION, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -1142,7 +1321,17 @@ fn govern() {
     let mut ticks = 0u64;
     loop {
         std::thread::sleep(TICK);
+        #[cfg(test)]
+        if GOVERN_PAUSED.load(Ordering::Acquire) {
+            continue;
+        }
         ticks += 1;
+        #[cfg(test)]
+        let _guard = GOVERN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        if GOVERN_PAUSED.load(Ordering::Acquire) {
+            continue;
+        }
         tick(ticks);
         drain();
     }
@@ -1259,6 +1448,17 @@ fn tick(ticks: u64) {
         for index in 0..paged.pages() {
             let flags = paged.flags[index].load(Ordering::Relaxed);
             let age = paged.age[index].load(Ordering::Relaxed);
+            let acc_before = paged.access[index].load(Ordering::Relaxed);
+            if acc_before != 0 {
+                let clear = if flags & ON_CARD == 0 && age >= COLD {
+                    PROV_WRITES_MASK | PROV_WRITTEN_TICK | PROV_CPU_READ
+                } else {
+                    PROV_WRITTEN_TICK
+                };
+                if acc_before & clear != 0 {
+                    paged.access[index].fetch_and(!clear, Ordering::Relaxed);
+                }
+            }
             if flags & ON_CARD != 0 {
                 if tally && age < COLD {
                     let now = age <= 1 && paged.hits[index].load(Ordering::Relaxed) >= WARM;
@@ -1291,6 +1491,7 @@ fn tick(ticks: u64) {
                     && !combined
                     && seen.len() < MOST
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
+                    && (!access_provenance_on() || acc_before & PROV_WRITTEN_TICK == 0)
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
                 {
@@ -2088,7 +2289,107 @@ pub(super) fn line() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ON_CARD, RETIRED, SETTLED, settled_strikes};
+    use super::*;
+    use std::sync::{Mutex, MutexGuard};
+
+    static UNIT_LOCK: Mutex<()> = Mutex::new(());
+
+    struct UnitPoolFixture {
+        _guard: MutexGuard<'static, ()>,
+        id: usize,
+        base_page: usize,
+        pages: usize,
+        was_active: bool,
+        was_provenance: bool,
+        paged: Arc<Paged>,
+    }
+
+    impl UnitPoolFixture {
+        fn new(pages: usize) -> Self {
+            let guard = UNIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            set_access_provenance(true);
+            let was_provenance = true;
+            let was_active = ACTIVE.swap(true, Ordering::AcqRel);
+            let base_page = (PAGES - 64).saturating_sub(pages);
+            let bytes_of = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Box<[AtomicU8]>>();
+            let window = 0x7000_0000_0000usize;
+            let paged = Arc::new(Paged {
+                window,
+                bytes: (pages * K64) as u64,
+                opened: 0,
+                combined: AtomicBool::new(false),
+                age: (0..pages).map(|_| AtomicU8::new(0)).collect(),
+                hits: bytes_of(pages),
+                flags: bytes_of(pages),
+                quiet: bytes_of(pages),
+                views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
+                holds: (0..pages).map(|_| AtomicU32::new(0)).collect(),
+                kinds: Default::default(),
+                sums: Box::default(),
+                audits: Default::default(),
+                rep: bytes_of(pages),
+                access: bytes_of(pages),
+                hot: Default::default(),
+            });
+            let id = {
+                let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
+                let id = MOST_POOLS - 1;
+                if pools.len() <= id {
+                    pools.resize(id + 1, None);
+                }
+                assert!(pools[id].is_none());
+                pools[id] = Some(Arc::clone(&paged));
+                id
+            };
+            for index in 0..pages {
+                let page = base_page + index;
+                FORWARD[page].store(((id as u32 + 1) << 24) | index as u32, Ordering::Release);
+                paged.views[index * VIEWS].store(page as u32, Ordering::Release);
+            }
+            Self {
+                _guard: guard,
+                id,
+                base_page,
+                pages,
+                was_active,
+                was_provenance,
+                paged,
+            }
+        }
+
+        fn addr(&self, index: usize) -> usize {
+            (self.base_page + index) << 16
+        }
+
+        fn window(&self, index: usize) -> usize {
+            self.paged.window + index * K64
+        }
+
+        fn clear_tick_write(&self, index: usize) {
+            self.paged.access[index].fetch_and(!PROV_WRITTEN_TICK, Ordering::Relaxed);
+        }
+
+        fn clear_written_bits(&self) {
+            for index in 0..self.pages {
+                let page = self.base_page + index;
+                for round in &WRITTEN {
+                    round[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    impl Drop for UnitPoolFixture {
+        fn drop(&mut self) {
+            self.clear_written_bits();
+            for index in 0..self.pages {
+                FORWARD[self.base_page + index].store(0, Ordering::Release);
+            }
+            POOLS.write().unwrap_or_else(|e| e.into_inner())[self.id] = None;
+            ACTIVE.store(self.was_active, Ordering::Release);
+            set_access_provenance(self.was_provenance);
+        }
+    }
 
     #[test]
     fn four_strikes_settle_a_page_in_ram() {
@@ -2099,5 +2400,99 @@ mod tests {
             assert!(settled_strikes(strikes << 4));
             assert!(settled_strikes((strikes << 4) | RETIRED));
         }
+    }
+
+    #[test]
+    fn same_tick_multi_chunk_window_writes_do_not_strike_static_asset() {
+        let f = UnitPoolFixture::new(4);
+        f.paged.hits[0].store(WARM, Ordering::Relaxed);
+
+        // Two sub-page chunks written during one initial upload tick on a RAM page.
+        window_written(f.window(0), 16 << 10);
+        window_written(f.window(0) + (32 << 10), 16 << 10);
+
+        let flags = f.paged.flags[0].load(Ordering::Acquire);
+        let acc = f.paged.access[0].load(Ordering::Acquire);
+        assert_eq!(flags & STRIKES, 0, "same-tick multi-chunk upload must not strike");
+        assert_eq!(f.paged.quiet[0].load(Ordering::Relaxed), 0);
+        assert_eq!(f.paged.hits[0].load(Ordering::Relaxed), 0, "stale hits cleared on write");
+        assert_eq!(acc & PROV_WRITES_MASK, 1);
+        assert_ne!(acc & PROV_WRITTEN_TICK, 0);
+    }
+
+    #[test]
+    fn cross_tick_repeated_window_writes_strike_in_ram_before_first_bounce() {
+        let f = UnitPoolFixture::new(2);
+        // Generation 1 in tick 1: no strike.
+        window_written(f.window(0), K64);
+        assert_eq!(f.paged.flags[0].load(Ordering::Acquire) & STRIKES, 0);
+
+        // Next tick boundary clears PROV_WRITTEN_TICK; second write strikes in RAM.
+        f.clear_tick_write(0);
+        f.paged.hits[0].store(WARM, Ordering::Relaxed);
+        window_written(f.window(0), K64);
+
+        let flags = f.paged.flags[0].load(Ordering::Acquire);
+        assert_eq!((flags & STRIKES) >> 4, 1, "cross-tick rewrite must strike in RAM");
+        assert!(f.paged.quiet[0].load(Ordering::Relaxed) >= PROBATION);
+        assert_eq!(f.paged.hits[0].load(Ordering::Relaxed), 0);
+        assert_eq!(f.paged.access[0].load(Ordering::Acquire) & PROV_WRITES_MASK, 2);
+    }
+
+    #[test]
+    fn read_through_covers_all_pages_and_preserves_replicated_pages() {
+        let f = UnitPoolFixture::new(4);
+        // Pages 0..3 all on card with valid read-only replicas (`rep == 1`),
+        // except page 2 which was whole-moved (`rep == 0`).
+        for i in 0..3 {
+            f.paged.flags[i].store(ON_CARD, Ordering::Release);
+            f.paged.rep[i].store(if i == 2 { 0 } else { 1 }, Ordering::Release);
+        }
+
+        read_through(f.addr(0), 3 * K64);
+
+        assert_eq!(
+            f.paged.flags[0].load(Ordering::Acquire) & TOUCHED,
+            0,
+            "replicated page 0 must keep replica without TOUCHED"
+        );
+        assert_eq!(
+            f.paged.flags[1].load(Ordering::Acquire) & TOUCHED,
+            0,
+            "replicated page 1 must keep replica without TOUCHED"
+        );
+        assert_ne!(
+            f.paged.flags[2].load(Ordering::Acquire) & TOUCHED,
+            0,
+            "whole-moved page 2 past at>>16 must be marked TOUCHED"
+        );
+    }
+
+    #[test]
+    fn read_through_still_touches_whole_moved_vram_pages_and_defers_card_written_ram() {
+        let f = UnitPoolFixture::new(2);
+        // Page 0 in RAM and recently written by the card (`card_written == true`).
+        // Whole promotion of a card-written page would cause CPU read_through bounces.
+        let page0 = f.base_page;
+        WRITTEN[0][page0 / 64].fetch_or(1 << (page0 % 64), Ordering::Relaxed);
+        f.paged.hits[0].store(WARM_WRITTEN, Ordering::Relaxed);
+
+        // Page 1 whole-moved on card (`rep == 0`).
+        f.paged.flags[1].store(ON_CARD, Ordering::Release);
+
+        read_through(f.addr(0), 2 * K64);
+
+        assert_ne!(
+            f.paged.access[0].load(Ordering::Acquire) & PROV_CPU_READ,
+            0,
+            "RAM read_through must record PROV_CPU_READ"
+        );
+        assert!(f.paged.quiet[0].load(Ordering::Relaxed) >= PROBATION);
+        assert_eq!(f.paged.hits[0].load(Ordering::Relaxed), 0);
+        assert_ne!(
+            f.paged.flags[1].load(Ordering::Acquire) & TOUCHED,
+            0,
+            "whole-moved VRAM page must still receive TOUCHED"
+        );
     }
 }
