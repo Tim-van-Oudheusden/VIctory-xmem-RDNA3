@@ -159,8 +159,34 @@ pub fn run(
     let cfg = victory_core::Config::load()?;
     victory_core::menu::clear_attention();
     let mut fsr = fsr::FsrPreset::requested()?;
+    let mut xess = fsr::XessPreset::requested()?;
     // A switch that can't work here is turned off for this run, and the menu
     // marks it, instead of the game not starting.
+    if xess.is_some() && !matches!(console, Console::SeriesX) {
+        victory_core::menu::needs_attention(
+            "VICTORY_XESS",
+            "XeSS presets need the Series X profile (CONSOLE=series-x); use VICTORY_XESS_HOST=1 on Series S",
+        );
+        // SAFETY: nothing else is running yet; the title has not started.
+        unsafe { std::env::set_var("VICTORY_XESS", "0") };
+        xess = None;
+    } else if xess.is_some() && cfg.xess_dir.is_none() {
+        victory_core::menu::needs_attention(
+            "VICTORY_XESS",
+            "libxess.dll not found (run ./setup.sh xess)",
+        );
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_XESS", "0") };
+        xess = None;
+    }
+    // Quality presets (high/balanced/etc.) set VICTORY_FSR by default, so an
+    // explicit valid VICTORY_XESS overrides VICTORY_FSR for this run.
+    if xess.is_some() && fsr.is_some() {
+        tracing::info!("VICTORY_XESS overrides VICTORY_FSR for this run");
+        // SAFETY: as above.
+        unsafe { std::env::set_var("VICTORY_FSR", "0") };
+        fsr = None;
+    }
     if fsr.is_some() && !matches!(console, Console::SeriesX) {
         victory_core::menu::needs_attention(
             "VICTORY_FSR",
@@ -190,9 +216,12 @@ pub fn run(
         // SAFETY: the title has not started.
         unsafe { std::env::remove_var("VICTORY_FFX_SCALE") };
     }
-    // With FSR the output size is the only resolution switch kept
+    // With FSR or XeSS the output size is the only resolution switch kept
     // (VICTORY_OUTPUT; `native` leaves the title's own 3840x2160).
-    let fsr_output = fsr.and_then(|_| victory_loader::resolution::asked_output());
+    let preset_active = fsr.is_some() || xess.is_some();
+    let preset_output = preset_active
+        .then(victory_loader::resolution::asked_output)
+        .flatten();
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -226,9 +255,36 @@ pub fn run(
     if execute {
         victory_hle::known_pipelines::start_preload();
     }
-    let mut host_fsr_serving = false;
-    let image = if let Some(preset) = fsr {
-        let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);
+    let mut host_upscaler_serving = false;
+    let image = if let Some(preset) = xess {
+        let output = preset_output.map_or([3840, 2160], |(w, h)| [w, h]);
+        fsr::prepare_xess(&mut prepared, preset, output)?;
+        let dir = cfg.xess_dir.as_deref().context(
+            "XeSS requires libxess.dll. Set VICTORY_XESS_DIR or [paths].xess_dir to its folder.",
+        )?;
+        // Select the provider before the first lookup builds the import registry.
+        victory_hle::modules::fidelityfx::use_xess_dir(dir)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
+        if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
+            match cfg.fidelityfx_dir.as_deref() {
+                Some(ffx_dir) => match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir)
+                {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                },
+                None => eprintln!(
+                    "VIctory: no frame generation: amd_fidelityfx_framegeneration_dx12.dll not found (run ./setup.sh fsr4)"
+                ),
+            }
+        }
+        // SAFETY: Windows supports setting the environment across threads.
+        // No title code has run or queried DXGI yet.
+        unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "3840x2160") };
+        let cache = cfg.cache_subdir(&format!("images/xess-{}-sdr", preset.name()))?;
+        victory_loader::load(&prepared, &cache)?
+    } else if let Some(preset) = fsr {
+        let output = preset_output.map_or([3840, 2160], |(w, h)| [w, h]);
         fsr::prepare_fsr(&mut prepared, preset, output)?;
         let dir = cfg.fidelityfx_dir.as_deref().context(
             "FSR requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
@@ -249,24 +305,57 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
-        // `VICTORY_FSR_HOST=1` (off by default): AMD's PC FidelityFX serves
-        // the title's own upscaling at its own sizes, on any console
+        // `VICTORY_XESS_HOST=1` / `VICTORY_FSR_HOST=1` (off by default): serve
+        // the title's own FidelityFX upscaling at its own sizes on any console
         // profile; on Series S that is the title's 720p -> 1080p FSR, whose
         // console programs are translated otherwise.
+        let host_xess = std::env::var("VICTORY_XESS_HOST").is_ok_and(|v| v.trim() == "1");
         let host_fsr = std::env::var("VICTORY_FSR_HOST").is_ok_and(|v| v.trim() == "1");
-        if host_fsr && cfg.fidelityfx_dir.is_none() {
+        if host_xess && cfg.xess_dir.is_none() {
+            victory_core::menu::needs_attention(
+                "VICTORY_XESS_HOST",
+                "libxess.dll not found (run ./setup.sh xess)",
+            );
+            // SAFETY: no title code has run yet.
+            unsafe { std::env::set_var("VICTORY_XESS_HOST", "0") };
+        } else if host_xess {
+            if host_fsr {
+                tracing::info!("VICTORY_XESS_HOST overrides VICTORY_FSR_HOST for this run");
+                // SAFETY: no title code has run yet.
+                unsafe { std::env::set_var("VICTORY_FSR_HOST", "0") };
+            }
+            let dir = cfg.xess_dir.as_deref().context(
+                "VICTORY_XESS_HOST requires libxess.dll. Set VICTORY_XESS_DIR or [paths].xess_dir to its folder.",
+            )?;
+            victory_hle::modules::fidelityfx::use_xess_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
+            host_upscaler_serving = true;
+            if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
+                .is_some_and(|v| v == "1" || v == "4")
+                && let Some(ffx_dir) = cfg.fidelityfx_dir.as_deref()
+            {
+                match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir) {
+                    Ok(dll) => println!("frame gen      {dll}"),
+                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+                }
+            }
+        }
+        if !host_upscaler_serving && host_fsr && cfg.fidelityfx_dir.is_none() {
             victory_core::menu::needs_attention(
                 "VICTORY_FSR_HOST",
                 "amd_fidelityfx_upscaler_dx12.dll not found (run ./setup.sh fsr4)",
             );
-        } else if host_fsr {
+            // SAFETY: no title code has run yet.
+            unsafe { std::env::set_var("VICTORY_FSR_HOST", "0") };
+        } else if !host_upscaler_serving && host_fsr {
             let dir = cfg.fidelityfx_dir.as_deref().context(
                 "VICTORY_FSR_HOST requires amd_fidelityfx_upscaler_dx12.dll. Set VICTORY_FIDELITYFX_DIR or [paths].fidelityfx_dir to its folder.",
             )?;
             victory_hle::modules::fidelityfx::use_host_dir(dir)
                 .map_err(anyhow::Error::msg)
                 .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
-            host_fsr_serving = true;
+            host_upscaler_serving = true;
             if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
                 .is_some_and(|v| v == "1" || v == "4")
             {
@@ -325,10 +414,10 @@ pub fn run(
     // the FSR passes fail: the interface draws but the 3D scene stays black
     // (#39, #92). Keep the title's own upscaler (6; 720p -> 1080p at a 1080p
     // output) unless run.conf or the command line chose another.
-    // `VICTORY_FSR_HOST=1` serves FidelityFX on the host instead;
-    // `VICTORY_UPSCALER` always wins over this default.
+    // `VICTORY_FSR_HOST=1` or `VICTORY_XESS_HOST=1` serves FidelityFX on the
+    // host instead; `VICTORY_UPSCALER` always wins over this default.
     if matches!(console, Console::SeriesS)
-        && !host_fsr_serving
+        && !host_upscaler_serving
         && std::env::var("VICTORY_UPSCALER").map_or(true, |v| v.trim().is_empty())
     {
         // SAFETY: no title code has run yet.
@@ -481,17 +570,12 @@ pub fn run(
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped and nothing of it has run yet.
-        let active_output = match fsr {
-            None => {
-                unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
-                victory_loader::resolution::asked_output()
-            }
-            Some(_) => {
-                unsafe {
-                    victory_loader::resolution::apply_output(image.base(), size, fsr_output)
-                };
-                fsr_output
-            }
+        let active_output = if preset_active {
+            unsafe { victory_loader::resolution::apply_output(image.base(), size, preset_output) };
+            preset_output
+        } else {
+            unsafe { victory_loader::resolution::apply_asked(image.base(), size) };
+            victory_loader::resolution::asked_output()
         };
         // SAFETY: the image stays mapped and nothing of it has run yet.
         unsafe {
@@ -499,7 +583,8 @@ pub fn run(
         }
         let render = configured_render_size(
             console,
-            fsr.map(|preset| preset.render_scale()),
+            xess.map(|preset| preset.render_scale())
+                .or_else(|| fsr.map(|preset| preset.render_scale())),
             active_output,
             victory_loader::resolution::asked_upscaler(),
             victory_loader::resolution::asked_render_scale(),

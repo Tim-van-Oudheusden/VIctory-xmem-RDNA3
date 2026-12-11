@@ -328,6 +328,7 @@ class SettingsPage(Gtk.Box):
         output_val, _ = self._doc.effective_value("VICTORY_OUTPUT", pending=self._pending)
         console_val, _ = self._doc.effective_value("CONSOLE", pending=self._pending)
         fsr_val, _ = self._doc.effective_value("VICTORY_FSR", pending=self._pending)
+        xess_val, _ = self._doc.effective_value("VICTORY_XESS", pending=self._pending)
         render_scale_val, _ = self._doc.effective_value("VICTORY_RENDER_SCALE", pending=self._pending)
         hdr_val, _ = self._doc.effective_value("VICTORY_HDR", pending=self._pending)
         hwrt_val, _ = self._doc.effective_value("VICTORY_HW_RT", pending=self._pending)
@@ -349,9 +350,11 @@ class SettingsPage(Gtk.Box):
         )
         if need_scale_hint:
             fsr_on = (fsr_val or "").strip().lower() not in ("", "0", "off", "false", "none")
-            if fsr_on:
+            xess_on = (xess_val or "").strip().lower() not in ("", "0", "off", "false", "none")
+            if xess_on or fsr_on:
+                active_name = "Intel XeSS" if xess_on else "FSR 4"
                 self._render_scale_banner.set_title(
-                    "Built-in Render Scale has no effect while FSR 4 is active; if FSR 4 DLLs are "
+                    f"Built-in Render Scale has no effect while {active_name} is active; if its DLLs are "
                     "missing, scales above 0.67 at 4K auto-expand Pool 2 (16 GiB+ VRAM recommended)."
                 )
             else:

@@ -861,7 +861,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if step_id == "setup":
             cmd = setup_script_command(self._repo, (), distrobox_name=db_name, use_distrobox=use_db)
             self._start_streaming_task("Full Setup (./setup.sh)", cmd, step_id="setup")
-        elif step_id in ("sdk", "dlls", "fsr4", "mesa", "vkd3d", "prefix"):
+        elif step_id in ("sdk", "dlls", "fsr4", "xess", "mesa", "vkd3d", "prefix"):
             cmd = setup_script_command(self._repo, [step_id], distrobox_name=db_name, use_distrobox=use_db)
             self._start_streaming_task(f"Setup {step_id}", cmd, step_id=step_id)
         elif step_id == "build":

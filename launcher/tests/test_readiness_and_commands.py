@@ -751,6 +751,63 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             self.assertEqual(warm_bg.status, StepStatus.OK)
             self.assertIn("background tail warming active (12,000/93,000)", warm_bg.summary)
 
+    def test_xess_readiness_command_and_stale_pin(self) -> None:
+        from victory_launcher.core.version_control import detect_changed_setup_steps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            good_bytes = b"fake-libxess-v3.0.2"
+            good_hash = hashlib.sha256(good_bytes).hexdigest()
+            (repo / "setup.sh").write_text(
+                f"XESS=(https://example.invalid/libxess.dll {good_hash})\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf.default").write_text(
+                "VICTORY_FSR=\nVICTORY_XESS=\nVICTORY_XESS_HOST=\n",
+                encoding="utf-8",
+            )
+            (repo / "run.conf").write_text("GAME=/game\n", encoding="utf-8")
+
+            cmd = setup_script_command(repo, ["xess"])
+            self.assertEqual(cmd.argv, ("bash", str(repo / "setup.sh"), "xess"))
+            self.assertEqual(
+                detect_changed_setup_steps([], setup_sh_diff="+XESS=(url newhash)\n"),
+                ["xess"],
+            )
+
+            # Optional when neither requested nor installed.
+            doc_off = RunConfDocument.load(repo)
+            rep_off = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_off = next(item for item in rep_off.items if item.step_id == "xess")
+            self.assertEqual(xess_off.status, StepStatus.OPTIONAL)
+            self.assertNotIn("xess", rep_off.missing_prepare_steps)
+
+            # Needs action when requested via VICTORY_XESS and DLL is missing.
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_XESS=quality\n", encoding="utf-8")
+            doc_on = RunConfDocument.load(repo)
+            rep_missing = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_missing = next(item for item in rep_missing.items if item.step_id == "xess")
+            self.assertEqual(xess_missing.status, StepStatus.NEEDS_ACTION)
+            self.assertIn("xess", rep_missing.missing_prepare_steps)
+
+            # Matching DLL marks OK and clears missing_prepare_steps.
+            dll_path = repo / "deps" / "xess" / "libxess.dll"
+            dll_path.parent.mkdir(parents=True)
+            dll_path.write_bytes(good_bytes)
+            rep_ok = inspect_readiness(repo, doc_on, game_dir_valid=True)
+            xess_ok = next(item for item in rep_ok.items if item.step_id == "xess")
+            self.assertEqual(xess_ok.status, StepStatus.OK)
+            self.assertNotIn("xess", rep_ok.missing_prepare_steps)
+
+            # Hash mismatch flags stale even when not explicitly requested.
+            dll_path.write_bytes(b"outdated-libxess")
+            rep_stale = inspect_readiness(repo, doc_off, game_dir_valid=True)
+            xess_stale = next(item for item in rep_stale.items if item.step_id == "xess")
+            self.assertEqual(xess_stale.status, StepStatus.NEEDS_ACTION)
+            self.assertTrue(rep_stale.xess_stale)
+            self.assertIn("xess", rep_stale.missing_prepare_steps)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,6 +122,9 @@ export VICTORY_DXC=$(win "$root/deps/dxc") VICTORY_DXIL=$(win "$root/deps/dxc/dx
 if [ -f "$root/deps/fsr4/amd_fidelityfx_upscaler_dx12.dll" ]; then
   export VICTORY_FIDELITYFX_DIR=$(win "$root/deps/fsr4") FSR4_UPGRADE=1
 fi
+if [ -f "$root/deps/xess/libxess.dll" ]; then
+  export VICTORY_XESS_DIR=$(win "$root/deps/xess")
+fi
 # Quiet: Wine, vkd3d-proton and DXVK log lines are off unless VERBOSE=1.
 if [ "${VERBOSE:-0}" != 1 ]; then
   export WINEDEBUG=-all VKD3D_DEBUG=none VKD3D_SHADER_DEBUG=none DXVK_LOG_LEVEL=none
@@ -233,7 +236,8 @@ if [ "$mode" = play ] && [[ ${VICTORY_BENCH:-} =~ ^(rt|nort)$ ]]; then
   fi
   export BENCH_PROFILE="$bench_profile"
   if [ "${BENCH_USE_CONF:-0}" != 1 ]; then
-    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
+    unset VICTORY_FIDELITYFX_FRAMEGEN VICTORY_FSR_HOST VICTORY_XESS VICTORY_XESS_HOST VICTORY_XESS_MV \
+      VICTORY_XESS_JITTER VICTORY_XESS_LOG VICTORY_UI_PLANE VICTORY_RENDER_SCALE VICTORY_PILLARBOX \
       VICTORY_LOD_SCALE VICTORY_SMALL_CULL VICTORY_VEHICLE_LOD_BIAS VICTORY_QUAD_GUARD VICTORY_BVH_HARDWARE \
       VICTORY_PLACED_COPIED VICTORY_KEEP_GPU_WRITTEN VICTORY_WARM LSFGVK_PROFILE LSFG_PROCESS
     if [ "$bench_profile" = buildwatch ]; then
