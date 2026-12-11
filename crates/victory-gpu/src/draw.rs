@@ -825,11 +825,35 @@ enum Arg {
     Constants = 5,
 }
 
+/// Proof for the exact prepared root table, not just its bound GPU handle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RootTableProof {
+    epoch: u64,
+    heap: usize,
+    address: Option<u64>,
+    mode: u8,
+}
+
 #[derive(Default)]
 struct Had {
     kind: u8,
     value: u64,
     words: Vec<u32>,
+    publication: Option<RootTableProof>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROOT_TABLE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn root_table_publication_enabled() -> bool {
+    #[cfg(test)]
+    if ROOT_TABLE_BASELINE.get() {
+        return false;
+    }
+    !cfg!(feature = "diagnostics")
 }
 
 /// What was last sent to the host command list for each bind point (graphics /
@@ -844,13 +868,35 @@ struct Sent {
 
 impl Sent {
     fn begin(&mut self, compute: bool) {
-        self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
+        for h in &mut self.had[usize::from(compute)] {
+            h.kind = 0;
+            h.publication = None;
+        }
     }
 
     fn forget(&mut self, compute: bool, param: u32) {
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
+            h.publication = None;
         }
+    }
+
+    fn clear_publications(&mut self) {
+        for h in self.had.iter_mut().flatten() {
+            h.publication = None;
+        }
+    }
+
+    fn table_ready(&self, compute: bool, param: u32, proof: RootTableProof) -> bool {
+        self.had[usize::from(compute)].get(param as usize).is_some_and(|h| {
+            h.kind == Arg::Table as u8 && h.publication == Some(proof)
+        })
+    }
+
+    fn publish_table(&mut self, compute: bool, param: u32, proof: RootTableProof) {
+        let had = self.at(compute, param);
+        debug_assert_eq!(had.kind, Arg::Table as u8);
+        had.publication = Some(proof);
     }
 
     fn at(&mut self, compute: bool, param: u32) -> &mut Had {
@@ -869,6 +915,7 @@ impl Sent {
             return;
         }
         (had.kind, had.value) = (kind as u8, value);
+        had.publication = None;
         let l = &list.list;
         // SAFETY: caller guarantees an open list with the matching root signature.
         unsafe {
@@ -898,6 +945,7 @@ impl Sent {
             return;
         }
         had.kind = Arg::Constants as u8;
+        had.publication = None;
         had.words.clear();
         had.words.extend_from_slice(values);
         let (l, count) = (&list.list, values.len() as u32);
@@ -1087,6 +1135,7 @@ impl State {
         self.reflection_miss = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.sent.clear_publications();
         self.tables_gone = true;
     }
 }
@@ -1753,6 +1802,9 @@ impl State {
             OTHERS,
             self.pipeline != pipeline as usize || self.quad_mask.is_some(),
         );
+        if self.pipeline != pipeline as usize {
+            self.sent.clear_publications();
+        }
         self.pipeline = pipeline as usize;
         self.quad_mask = None;
         self.quad_classed = None;
@@ -1969,6 +2021,9 @@ impl State {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
             }
+        }
+        if was != self.heaps {
+            self.sent.clear_publications();
         }
         self.rebound(OTHERS, was != self.heaps);
     }
@@ -2801,6 +2856,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
+            self.sent.clear_publications();
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
@@ -4077,6 +4133,18 @@ impl State {
             Some(s)
         };
         let builder = crate::pipeline::is_builder(self.pipeline as This);
+        let reuse = root_table_publication_enabled() && !builder;
+        let proof = RootTableProof {
+            epoch: list.epoch(),
+            heap: self.heaps[0],
+            address,
+            mode: 2 + u8::from(writes),
+        };
+        if reuse && self.sent.table_ready(compute, param, proof) {
+            #[cfg(test)]
+            ROOT_TABLE_HITS.set(ROOT_TABLE_HITS.get() + 1);
+            return true;
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -4150,6 +4218,9 @@ impl State {
         unsafe {
             self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
+        if reuse {
+            self.sent.publish_table(compute, param, RootTableProof { epoch: list.epoch(), ..proof });
+        }
         true
     }
 
@@ -4166,6 +4237,19 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        let builder = crate::pipeline::is_builder(self.pipeline as This);
+        let reuse = root_table_publication_enabled() && !builder;
+        let proof = RootTableProof {
+            epoch: list.epoch(),
+            heap: self.heaps[0],
+            address,
+            mode: u8::from(biased),
+        };
+        if reuse && self.sent.table_ready(compute, param, proof) {
+            #[cfg(test)]
+            ROOT_TABLE_HITS.set(ROOT_TABLE_HITS.get() + 1);
+            return true;
+        }
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -4221,7 +4305,6 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            let builder = crate::pipeline::is_builder(self.pipeline as This);
             if builder && s.in_place() && s.is_window() {
                 let len = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
                 if let Some(range) = builder_hazard_range(*a, len, true) {
@@ -4241,6 +4324,9 @@ impl State {
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             self.sent.set(list, compute, param, Arg::Table, handle.ptr);
+        }
+        if reuse {
+            self.sent.publish_table(compute, param, RootTableProof { epoch: list.epoch(), ..proof });
         }
         true
     }
@@ -9025,4 +9111,39 @@ pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
     let mut state = State::default();
     state.set_quad_mask(mask);
     state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
+}
+
+#[cfg(test)]
+#[test]
+fn root_table_publication_exact_identity() {
+    let mut sent = Sent::default();
+    let proof = RootTableProof { epoch: 7, heap: 3, address: Some(64), mode: 0 };
+    assert!(!sent.table_ready(true, 0, proof));
+    sent.at(true, 0).kind = Arg::Table as u8;
+    sent.publish_table(true, 0, proof);
+    assert!(sent.table_ready(true, 0, proof));
+    assert!(!sent.table_ready(false, 0, proof));
+    assert!(!sent.table_ready(true, 1, proof));
+    for other in [
+        RootTableProof { epoch: 8, ..proof },
+        RootTableProof { heap: 4, ..proof },
+        RootTableProof { address: None, ..proof },
+        RootTableProof { address: Some(128), ..proof },
+        RootTableProof { mode: 1, ..proof },
+        RootTableProof { mode: 2, ..proof },
+    ] {
+        assert!(!sent.table_ready(true, 0, other));
+    }
+    let read = RootTableProof { mode: 2, ..proof };
+    sent.publish_table(true, 0, read);
+    assert!(!sent.table_ready(true, 0, RootTableProof { mode: 3, ..proof }));
+    sent.forget(true, 0);
+    assert!(!sent.table_ready(true, 0, read));
+    sent.at(true, 0).kind = Arg::Table as u8;
+    sent.publish_table(true, 0, proof);
+    sent.clear_publications();
+    assert!(!sent.table_ready(true, 0, proof));
+    sent.publish_table(true, 0, proof);
+    sent.begin(true);
+    assert!(!sent.table_ready(true, 0, proof));
 }
