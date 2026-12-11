@@ -326,11 +326,19 @@ VICTORY_KEEP_HOST_BUFFERS=
 VICTORY_CROSS_QUEUE_JOIN=1
 
 # CPU thread placement: fast binds title threads to the fastest / largest-L3
-# cores on hybrid or dual-CCD CPUs and passes masks through on uniform CPUs;
-# free drops all title affinity masks; title maps Xbox cores 0-13 on >=14-core CPUs.
+# cores and pins background workers to secondary cores on hybrid or dual-CCD
+# CPUs, while passing valid masks through on uniform CPUs; free drops all
+# title affinity masks and worker pinning; title maps Xbox cores 0-13 on >=14-core CPUs.
 # choices: fast|free|title
 # label: CPU thread placement
 VICTORY_CORES=fast
+
+# Parallel title command-recording worker threads on build 1.0.2.1: auto picks
+# 8 on >=16 logical CPUs, 6 on 12-15, and built-in 5 below 12; 5 leaves the
+# title untouched.
+# choices: auto|5|6|7|8
+# label: Recording threads
+VICTORY_RECORDING_THREADS=auto
 
 # Shaders find a texture's view at the places its record carries instead of
 # hashing its key; 0: off, 2: typed buffers too. Shaders are prepared again
