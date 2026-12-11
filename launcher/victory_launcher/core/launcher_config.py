@@ -45,6 +45,7 @@ class LauncherConfig:
     nix_shell_file: str = ""
     declined_hardware_signature: str = ""
     gamescope: dict[str, object] = field(default_factory=dict)
+    benchmark: dict[str, object] = field(default_factory=dict)
     revert_origin_branches: dict[str, str] = field(default_factory=dict)
     extra: dict[str, object] = field(default_factory=dict)
 
@@ -72,6 +73,7 @@ class LauncherConfig:
             "nix_shell_file",
             "declined_hardware_signature",
             "gamescope",
+            "benchmark",
             "revert_origin_branches",
         }
         extra = {k: v for k, v in raw.items() if k not in known_keys}
@@ -88,6 +90,7 @@ class LauncherConfig:
             nix_shell_file=raw["nix_shell_file"] if isinstance(raw.get("nix_shell_file"), str) else "",
             declined_hardware_signature=str(raw.get("declined_hardware_signature", "") or ""),
             gamescope=dict(raw["gamescope"]) if isinstance(raw.get("gamescope"), dict) else {},
+            benchmark=dict(raw["benchmark"]) if isinstance(raw.get("benchmark"), dict) else {},
             revert_origin_branches=revert_map,
             extra=extra,
         )
@@ -104,6 +107,8 @@ class LauncherConfig:
         payload["declined_hardware_signature"] = self.declined_hardware_signature
         if self.gamescope:
             payload["gamescope"] = dict(self.gamescope)
+        if self.benchmark:
+            payload["benchmark"] = dict(self.benchmark)
         if self.revert_origin_branches:
             payload["revert_origin_branches"] = dict(self.revert_origin_branches)
         tmp = cfg_path.with_suffix(".json.tmp")
