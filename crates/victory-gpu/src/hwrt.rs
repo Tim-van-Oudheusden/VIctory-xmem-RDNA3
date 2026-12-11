@@ -1306,6 +1306,110 @@ void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         }
     }
 }
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void decode_quant24(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    if (gi < 4) {
+        gs_vb_counts[gi] = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint v = (gid.y * row + gid.x) * 64 + gi;
+    if (v < count) {
+        float3 bias = asfloat(g_src.Load3(src_bias));
+        uint swizzle = g_src.Load(src_bias + 12u);
+        float3 scale = asfloat(g_src.Load3(src_bias + 16u));
+        uint at = src_bias + 32u + v * limit;
+        uint2 w = g_src.Load2(at);
+        uint q0 = w.x >> 8;
+        uint q1 = ((w.y & 0xFFFFu) << 8) | (w.x & 0xFFu);
+        uint q2 = w.y >> 16;
+        float a = mad(scale.x, (float)q0, bias.x);
+        float b = mad(scale.y, (float)q1, bias.y);
+        float c = mad(scale.z, (float)q2, bias.z);
+        float3 fp = (swizzle == 0u) ? float3(c, b, a)
+                  : (swizzle == 1u) ? float3(b, c, a)
+                  : float3(a, b, c);
+        uint3 p = asuint(fp);
+        uint3 m = p & 0x7FFFFFFFu;
+        uint cls = 0;
+        if (m.x > 0x7F800000u) {
+            cls = 1;
+        } else if (m.y > 0x7F800000u || m.z > 0x7F800000u) {
+            cls = 2;
+        } else if (m.x == 0x7F800000u || m.y == 0x7F800000u || m.z == 0x7F800000u) {
+            cls = 3;
+        } else if (m.x > 0x501502F9u || m.y > 0x501502F9u || m.z > 0x501502F9u) {
+            cls = 4;
+        }
+        if (cls != 0) {
+            uint ignored;
+            InterlockedAdd(gs_vb_counts[cls - 1], 1, ignored);
+        }
+        if (cls == 1 || cls == 2) {
+            p = uint3(0x7FC00000u, 0x7FC00000u, 0x7FC00000u);
+        }
+        g_dst.Store3(v * 12u, p);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 4) {
+        uint n = gs_vb_counts[gi];
+        if (n != 0) {
+            uint was;
+            g_counts.InterlockedAdd((gi + 1) * 4, n, was);
+        }
+    }
+}
+
+uint meshlet_vi(uint vi_off, uint base_vi, uint loc) {
+    uint off = vi_off + ((base_vi + loc) << 1);
+    uint word_off = off & 0x7FFFFFFCu;
+    uint w = g_src.Load(src_bias + word_off);
+    return ((off & 2u) != 0u) ? (w >> 16) : (w & 0xFFFFu);
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void decode_meshlet_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    uint t = (gid.y * row + gid.x) * 64 + gi;
+    if (t >= count) {
+        return;
+    }
+    uint w0 = g_src.Load(src_bias);
+    uint w1 = g_src.Load(src_bias + 4u);
+    uint num_meshlets = w0 & 0x1FFFFu;
+    if (num_meshlets == 0u || t >= w1) {
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+        g_dst.Store3(t * 12u, uint3(0, 0, 0));
+        return;
+    }
+    uint packed_off = ((w0 << 4) & 0x1FFFF0u) | 12u;
+    uint vi_off = packed_off + (w1 << 2);
+    uint packed = g_src.Load(src_bias + packed_off + t * 4u);
+    uint i0_loc = packed & 0x7Fu;
+    uint i1_loc = (packed >> 7) & 0x7Fu;
+    uint i2_loc = (packed >> 14) & 0x7Fu;
+    uint mid = (packed >> 21) & 0x7FFu;
+    if (mid >= num_meshlets) {
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+        g_dst.Store3(t * 12u, uint3(0, 0, 0));
+        return;
+    }
+    uint2 mh = g_src.Load2(src_bias + 12u + mid * 16u);
+    uint base_vi = ((mh.x << 2) & 0x10000u) | (mh.y & 0xFFFFu);
+    uint v0 = meshlet_vi(vi_off, base_vi, i0_loc);
+    uint v1 = meshlet_vi(vi_off, base_vi, i1_loc);
+    uint v2 = meshlet_vi(vi_off, base_vi, i2_loc);
+    uint3 tri = (mode != 0u) ? uint3(v2, v1, v0) : uint3(v0, v1, v2);
+    if (tri.x >= limit || tri.y >= limit || tri.z >= limit) {
+        tri = uint3(0, 0, 0);
+        uint was;
+        g_counts.InterlockedAdd(0, 1, was);
+    }
+    g_dst.Store3(t * 12u, tri);
+}
 "#;
 
 /// The groups of a dispatch of `threads` 64-thread groups' worth: one row
@@ -4166,6 +4270,13 @@ struct BatchOut {
     ran_copy: bool,
 }
 
+/// Returns whether `VICTORY_HW_RT_GPU_DECODE` GPU compute decode for Quant24
+/// vertex buffers and meshlet index buffers is enabled (default ON unless `=0`).
+fn gpu_decode_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_default_on(std::env::var_os("VICTORY_HW_RT_GPU_DECODE").as_deref()))
+}
+
 /// Returns whether `VICTORY_HW_RT_WAVE_SIZES` wave-batched postbuild size queries
 /// are enabled (default ON unless `VICTORY_HW_RT_WAVE_SIZES=0`)
 /// (VIctory-xmem HWRT — Tommie Hansen, PR #913).
@@ -6366,10 +6477,13 @@ struct HwRtManager {
     /// `VICTORY_HW_RT_NAMED=1`: the marks the remap sets ([`Marks`]).
     /// Without the switch none, and the remap is the plain one.
     marks: Option<Marks>,
-    /// `SANITIZE_HLSL`: its root signature, `clamp_ib`, `copy_vb`.
+    /// `SANITIZE_HLSL`: its root signature, `clamp_ib`, `copy_vb`,
+    /// `decode_quant24`, and `decode_meshlet_ib`.
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
     copy_vb_pso: ID3D12PipelineState,
+    decode_quant24_pso: ID3D12PipelineState,
+    decode_meshlet_ib_pso: ID3D12PipelineState,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a null geometry
     /// of the title's (or one that cannot be given, a bug) is built as in
     /// its place, so the geometries after it keep their `GeometryIndex`.
@@ -6446,8 +6560,9 @@ unsafe impl Sync for HwRtManager {}
 /// bytes decoded, 16 CPU rehydrates (no list: no host BLAS for them), 17
 /// copies of a kind not followed, 18 TLAS asked before the title built it
 /// (its own host TLAS, empty, given: as on the console), 19 bytes of the
-/// structure buffers alive lost to 64 KiB placement ([`placement_waste`]).
-static STATS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// structure buffers alive lost to 64 KiB placement ([`placement_waste`]),
+/// 20 quant24 VBs decoded on the card, 21 meshlet IBs decoded on the card.
+static STATS: [AtomicU64; 22] = [const { AtomicU64::new(0) }; 22];
 
 /// What the builds were given since the start: 0 index copies dispatched on
 /// the card, 1 vertex copies dispatched on the card, 2 geometries that
@@ -6630,8 +6745,8 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT: BLAS live {blas} (built {}, refit {}, update built again {}, rehydrated {}), TLAS live {tlas} \
          (builds {}), TLAS asked {} found / {} bound before the title built it (empty TLAS, as on the console), \
-         copies {}, dropped with title memory {}, quant24 VB {} / meshlet IB {} decoded ({} MB), BLAS prep {} ms, \
-         TLAS prep {} ms, memory {} MB",
+         copies {}, dropped with title memory {}, quant24 VB {} (+{} gpu) / meshlet IB {} (+{} gpu) decoded \
+         ({} MB cpu), BLAS prep {} ms, TLAS prep {} ms, memory {} MB",
         s(0),
         s(1),
         s(10),
@@ -6642,7 +6757,9 @@ pub(crate) fn report_line(frames: f64) {
         s(4),
         s(5),
         s(8),
+        s(20),
         s(9),
+        s(21),
         s(15) >> 20,
         s(12) / 1000,
         s(13) / 1000,
@@ -7468,10 +7585,14 @@ impl HwRtManager {
         let remap_pso = root_pipeline(device, &code, &remap_root)?;
         let clamp_code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1"))?;
         let copy_code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1"))?;
-        // SAFETY: as above; both carry the same one.
+        let decode_q24_code = crate::host::compile(SANITIZE_HLSL, s!("decode_quant24"), s!("cs_5_1"))?;
+        let decode_mib_code = crate::host::compile(SANITIZE_HLSL, s!("decode_meshlet_ib"), s!("cs_5_1"))?;
+        // SAFETY: as above; all four carry the same root signature.
         let sanitize_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &clamp_code)? };
         let clamp_ib_pso = root_pipeline(device, &clamp_code, &sanitize_root)?;
         let copy_vb_pso = root_pipeline(device, &copy_code, &sanitize_root)?;
+        let decode_quant24_pso = root_pipeline(device, &decode_q24_code, &sanitize_root)?;
+        let decode_meshlet_ib_pso = root_pipeline(device, &decode_mib_code, &sanitize_root)?;
         let empty_geometry =
             create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 256 bytes, filled once.
@@ -7546,6 +7667,8 @@ impl HwRtManager {
             sanitize_root,
             clamp_ib_pso,
             copy_vb_pso,
+            decode_quant24_pso,
+            decode_meshlet_ib_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::aging_with_cap(true, LEASE_SPARE)),
             kept_leases: Mutex::new(LeasePool::aging_with_cap(true, 128 << 20)),
@@ -10339,9 +10462,12 @@ impl HwRtManager {
 
         /// A geometry's indices, found before its vertices.
         enum Indices {
-            /// Meshlet ones decoded here: their card address or stage
+            /// Meshlet ones decoded on CPU: their card address or stage
             /// offset, and how many.
             Decoded(u64, u32),
+            /// Meshlet ones decoded directly on the card (`decode_meshlet_ib`):
+            /// their 4-byte-aligned title card address and index count.
+            MeshletGpu(u64, u32),
             /// The title's, copied on the card: their card address, how
             /// many, the bytes of one.
             Title(u64, u32, u64),
@@ -10350,30 +10476,55 @@ impl HwRtManager {
         }
         // The vertices the indices reach, where that is past the count.
         let mut need_vc = vertex_count;
+        let gpu_decode = gpu_decode_on();
         let indices = if index_format == TITLE_MESHLET_IFMT {
             if index_buffer == 0 || index_count < 3 {
                 return Err("meshlet indices: none");
             }
-            // Decoded on the CPU, from the bytes the console reads.
-            let (ib, decoded_icount, max_index) = if !b.is_rehydrate {
-                // A skinned BLAS is built again every frame from the same
-                // indices: decoded once.
-                let (ib, icount, max, buffer) =
-                    self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding)?;
-                if let Some(own) = work.own.as_mut() {
-                    own.kept.push(buffer);
-                }
-                (ib, icount, max)
+            let ib = index_buffer & !3;
+            let tris = index_count / 3;
+            // One-shot rehydrate meshlet IBs are decoded directly on the card
+            // (eliminating CPU decode + staging copies during world streaming).
+            // Recurring non-rehydrate skinned meshlet IBs have an ~88% hit rate
+            // in `decoded_ibs` with compact R16_UINT indices and zero per-frame
+            // compute dispatch or lease overhead, so they stay on the cache.
+            let gpu_mib = if gpu_decode && b.is_rehydrate && ib != 0 && tris > 0 {
+                crate::shadow::find(ib, 0).and_then(|sh| {
+                    let host_ib = sh.gpu(ib);
+                    if sh.in_place() && host_ib != 0 && host_ib.is_multiple_of(4) && sh.left(ib) >= u64::from(tris) * 4 + 12 {
+                        list.keep(&sh.buffer);
+                        Some(host_ib)
+                    } else {
+                        None
+                    }
+                })
             } else {
-                // A rehydrated one is built once: into the batch's upload.
-                let d = decode_title_meshlet_ib(index_buffer, index_count, flip_winding, stage)?;
-                STATS[9].fetch_add(1, Ordering::Relaxed);
-                STATS[15].fetch_add(u64::from(d.icount) * 2, Ordering::Relaxed);
-                staged |= 2;
-                (d.at, d.icount, d.max_index)
+                None
             };
-            need_vc = need_vc.max(max_index.saturating_add(1));
-            Indices::Decoded(ib, decoded_icount)
+            if let Some(host_ib) = gpu_mib {
+                Indices::MeshletGpu(host_ib, tris * 3)
+            } else {
+                // Decoded on the CPU, from the bytes the console reads.
+                let (ib, decoded_icount, max_index) = if !b.is_rehydrate {
+                    // A skinned BLAS is built again every frame from the same
+                    // indices: decoded once.
+                    let (ib, icount, max, buffer) =
+                        self.cached_meshlet_ib(list, index_buffer, index_count, flip_winding)?;
+                    if let Some(own) = work.own.as_mut() {
+                        own.kept.push(buffer);
+                    }
+                    (ib, icount, max)
+                } else {
+                    // A rehydrated one is built once: into the batch's upload.
+                    let d = decode_title_meshlet_ib(index_buffer, index_count, flip_winding, stage)?;
+                    STATS[9].fetch_add(1, Ordering::Relaxed);
+                    STATS[15].fetch_add(u64::from(d.icount) * 2, Ordering::Relaxed);
+                    staged |= 2;
+                    (d.at, d.icount, d.max_index)
+                };
+                need_vc = need_vc.max(max_index.saturating_add(1));
+                Indices::Decoded(ib, decoded_icount)
+            }
         } else {
             let ifmt = pc_index_format(index_format);
             if index_count > 0 || (index_buffer != 0 && ifmt != DXGI_FORMAT_UNKNOWN) {
@@ -10454,27 +10605,81 @@ impl HwRtManager {
         const MESHLET_NOT_WIDENED: &str = "meshlet indices name vertices past the count that could not be given";
         let mut given_vc = vertex_count;
         let (mut vfmt, mut host_vb, mut vstride, vb_staged) = if vertex_format == TITLE_QUANT24_VFMT {
-            let wide = if widen && u64::from(need_vc) * actual_stride.max(8) <= WIDEN_READ_MAX {
-                decode_title_quant24_vb(vertex_buffer, need_vc, actual_stride, stage).ok()
+            let qstride = actual_stride.max(8);
+            let q24_gpu = |vc: u32| -> Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> {
+                if !gpu_decode || vertex_buffer < 0x20 || !qstride.is_multiple_of(4) || vc == 0 {
+                    return None;
+                }
+                let vbytes = u64::from(vc.saturating_sub(1)).checked_mul(qstride)?.checked_add(8)?;
+                let total = vbytes.checked_add(0x20)?;
+                if total > u64::from(u32::MAX) {
+                    return None;
+                }
+                let hdr_va = vertex_buffer - 0x20;
+                let sh = crate::shadow::find(hdr_va, total)?;
+                let hdr_gpu = sh.gpu(hdr_va);
+                if hdr_gpu == 0 || !hdr_gpu.is_multiple_of(4) {
+                    return None;
+                }
+                Some((sh, hdr_gpu, total))
+            };
+            let gpu_wide = if widen && u64::from(need_vc) * qstride <= WIDEN_READ_MAX {
+                q24_gpu(need_vc)
             } else {
                 None
             };
-            let vb_off = match wide {
-                Some((vb_off, ..)) => {
-                    given_vc = need_vc;
-                    vb_off
-                }
-                // (Not given at all: nothing is decoded for it.)
-                None if widen && meshlet => {
-                    not_widened();
-                    return Err(MESHLET_NOT_WIDENED);
-                }
-                None => decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)?.0,
+            let gpu_selected = if let Some(hit) = gpu_wide {
+                given_vc = need_vc;
+                Some(hit)
+            } else if widen && meshlet {
+                None
+            } else {
+                q24_gpu(vertex_count)
             };
-            STATS[15].fetch_add(u64::from(given_vc) * 12, Ordering::Relaxed);
-            STATS[8].fetch_add(1, Ordering::Relaxed);
-            staged |= 1;
-            (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+            if let Some((sh, hdr_gpu, total)) = gpu_selected {
+                let hdr_va = vertex_buffer - 0x20;
+                sh.refresh(list, hdr_va, total);
+                list.keep(&sh.buffer);
+                let dst = self.work(list, work, u64::from(given_vc) * 12).ok_or("vertices: no build memory")?;
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("hardware RT: quant24 GPU decode, {given_vc} vertices"));
+                ensure_inputs_synced(list, synced_inputs);
+                self.sanitize(
+                    list,
+                    sanitize_bind,
+                    &self.decode_quant24_pso,
+                    hdr_gpu,
+                    dst,
+                    given_vc,
+                    qstride as u32,
+                    0,
+                );
+                *bound = true;
+                STATS[20].fetch_add(1, Ordering::Relaxed);
+                (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12u64, true)
+            } else {
+                let wide = if widen && u64::from(need_vc) * qstride <= WIDEN_READ_MAX {
+                    decode_title_quant24_vb(vertex_buffer, need_vc, actual_stride, stage).ok()
+                } else {
+                    None
+                };
+                let vb_off = match wide {
+                    Some((vb_off, ..)) => {
+                        given_vc = need_vc;
+                        vb_off
+                    }
+                    // (Not given at all: nothing is decoded for it.)
+                    None if widen && meshlet => {
+                        not_widened();
+                        return Err(MESHLET_NOT_WIDENED);
+                    }
+                    None => decode_title_quant24_vb(vertex_buffer, vertex_count, actual_stride, stage)?.0,
+                };
+                STATS[15].fetch_add(u64::from(given_vc) * 12, Ordering::Relaxed);
+                STATS[8].fetch_add(1, Ordering::Relaxed);
+                staged |= 1;
+                (DXGI_FORMAT_R32G32B32_FLOAT, vb_off, 12u64, true)
+            }
         } else {
             let vfmt = pc_vertex_format(vertex_format);
             let Some(valign) = dxr_vertex_align(vfmt) else {
@@ -10529,6 +10734,26 @@ impl HwRtManager {
         let (host_ib, icount, ifmt_eff, vcount_eff) = match indices {
             // (All under `given_vc`: it reaches the largest of them.)
             Indices::Decoded(ib, decoded_icount) => (ib, decoded_icount, DXGI_FORMAT_R16_UINT, given_vc),
+            Indices::MeshletGpu(host_ib, decoded_icount) => {
+                let tris = decoded_icount / 3;
+                let dst = self.work(list, work, u64::from(tris) * 12).ok_or("indices: no build memory")?;
+                #[cfg(feature = "diagnostics")]
+                list.note_op(|| format!("hardware RT: meshlet IB GPU decode, {tris} triangles, {given_vc} vertices"));
+                ensure_inputs_synced(list, synced_inputs);
+                self.sanitize(
+                    list,
+                    sanitize_bind,
+                    &self.decode_meshlet_ib_pso,
+                    host_ib,
+                    dst,
+                    tris,
+                    given_vc,
+                    u32::from(flip_winding),
+                );
+                *bound = true;
+                STATS[21].fetch_add(1, Ordering::Relaxed);
+                (dst, decoded_icount, DXGI_FORMAT_R32_UINT, given_vc)
+            }
             Indices::Title(host_ib, icount, isize) => {
                 // The build's indices: the title's copied on the card. A
                 // triangle still naming a vertex at or past `given_vc` (the
@@ -16211,5 +16436,394 @@ void skin(uint3 tid : SV_DispatchThreadID) {
         // All drained: resets cleanly to `ZERO_TABLE_BYTES`.
         let e = ring.alloc(4096, 7, 6).expect("full span after drain");
         assert_eq!(e.offset, z);
+    }
+
+    #[test]
+    fn decode_quant24_gpu_matches_cpu_bit_for_bit() {
+        let Some(host) = host() else {
+            return;
+        };
+        let code = crate::host::compile(SANITIZE_HLSL, s!("decode_quant24"), s!("cs_5_1"))
+            .expect("decode_quant24 cs");
+        // SAFETY: compiled shader carries RS.
+        let root: ID3D12RootSignature =
+            unsafe { host.device.CreateRootSignature(0, &code) }.expect("sanitize rs");
+        let pso = root_pipeline(&host.device, &code, &root).expect("decode_quant24 pso");
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid buffer creation parameters on live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .expect("buffer");
+            }
+            out.unwrap()
+        };
+
+        let mut rng = 0x1234_5678_9abc_def0u64;
+        let mut next_u32 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng as u32
+        };
+
+        let cases: &[([f32; 3], [f32; 3], u32, usize, usize, usize)] = &[
+            ([1.5, -32.25, 12.75], [0.001, 0.0005, -0.002], 0, 193, 8, 0),
+            ([-4.0, 8.5, 0.25], [0.00025, -0.00125, 0.003], 1, 131, 12, 4),
+            ([0.0, 1e12, -1e12], [1.0, 1.0, 1.0], 2, 65, 16, 8),
+            ([f32::NAN, 0.0, 1.0], [1.0, 1.0, 1.0], 2, 16, 8, 12),
+            ([0.0, f32::NAN, 1.0], [1.0, 1.0, 1.0], 2, 16, 8, 0),
+            ([f32::INFINITY, 0.0, 0.0], [1.0, 1.0, 1.0], 2, 16, 8, 4),
+        ];
+
+        for &(bias, scale, swizzle, count, stride, src_bias) in cases {
+            let mut vb = vec![0u8; count * stride];
+            for chunk in vb.chunks_exact_mut(4) {
+                chunk.copy_from_slice(&next_u32().to_le_bytes());
+            }
+            let mut cpu_stage = Vec::new();
+            let (_first, cpu_classes) =
+                quant24_cpu::auto(&vb, count, stride, bias, scale, swizzle, &mut cpu_stage);
+
+            let src_len = src_bias + 32 + vb.len();
+            let mut src_bytes = vec![0u8; src_len];
+            for i in 0..3 {
+                src_bytes[src_bias + i * 4..src_bias + i * 4 + 4]
+                    .copy_from_slice(&bias[i].to_le_bytes());
+                src_bytes[src_bias + 16 + i * 4..src_bias + 16 + i * 4 + 4]
+                    .copy_from_slice(&scale[i].to_le_bytes());
+            }
+            src_bytes[src_bias + 12..src_bias + 16].copy_from_slice(&swizzle.to_le_bytes());
+            src_bytes[src_bias + 32..].copy_from_slice(&vb);
+
+            let dst_bytes = (count * 12) as u64;
+            let src_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                src_len as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let dst_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                dst_bytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let counts_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                256,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let zero_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let rb_dst = host.read_back_buffer(dst_bytes.max(256)).expect("rb dst");
+            let rb_counts = host.read_back_buffer(256).expect("rb counts");
+
+            // SAFETY: upload mappings span their created sizes.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                src_buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), p.cast::<u8>(), src_bytes.len());
+                src_buf.Unmap(0, None);
+                zero_buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                zero_buf.Unmap(0, None);
+            }
+
+            let list = host.new_list().expect("list");
+            list.close();
+            list.reset();
+            let [gx, gy] = groups_of(count as u32);
+            let params: [u32; 5] = [count as u32, stride as u32, src_bias as u32, 0, gx];
+            // SAFETY: valid open list and live resources.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &counts_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyBufferRegion(&counts_buf, 0, &zero_buf, 0, 32);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &counts_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
+                list.list.SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+                list.list.SetComputeRootUnorderedAccessView(2, dst_buf.GetGPUVirtualAddress());
+                list.list.SetComputeRootUnorderedAccessView(3, counts_buf.GetGPUVirtualAddress());
+                list.list.Dispatch(gx, gy, 1);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    crate::host::transition(
+                        &counts_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ]);
+                list.list.CopyBufferRegion(&rb_dst, 0, &dst_buf, 0, dst_bytes);
+                list.list.CopyBufferRegion(&rb_counts, 0, &counts_buf, 0, 20);
+                list.close();
+                host.execute(&[&list]);
+
+                let mut dp = std::ptr::null_mut();
+                rb_dst.Map(0, None, Some(&mut dp)).unwrap();
+                let gpu_bytes = std::slice::from_raw_parts(dp.cast::<u8>(), cpu_stage.len());
+                assert_eq!(
+                    gpu_bytes,
+                    cpu_stage.as_slice(),
+                    "quant24 GPU mismatch (swizzle={swizzle}, stride={stride}, bias={src_bias})"
+                );
+                rb_dst.Unmap(0, None);
+
+                let mut cp = std::ptr::null_mut();
+                rb_counts.Map(0, None, Some(&mut cp)).unwrap();
+                let gpu_counts = std::slice::from_raw_parts(cp.cast::<u32>(), 5);
+                assert_eq!(gpu_counts[0], 0);
+                for cls in 1..=4 {
+                    assert_eq!(
+                        u64::from(gpu_counts[cls]),
+                        cpu_classes[cls],
+                        "quant24 class {cls} count mismatch (swizzle={swizzle}, stride={stride})"
+                    );
+                }
+                rb_counts.Unmap(0, None);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_meshlet_ib_gpu_matches_cpu_bit_for_bit() {
+        let Some(host) = host() else {
+            return;
+        };
+        let code = crate::host::compile(SANITIZE_HLSL, s!("decode_meshlet_ib"), s!("cs_5_1"))
+            .expect("decode_meshlet_ib cs");
+        // SAFETY: compiled shader carries RS.
+        let root: ID3D12RootSignature =
+            unsafe { host.device.CreateRootSignature(0, &code) }.expect("sanitize rs");
+        let pso = root_pipeline(&host.device, &code, &root).expect("decode_meshlet_ib pso");
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let hp = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(256),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid buffer creation parameters on live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .expect("buffer");
+            }
+            out.unwrap()
+        };
+
+        // Construct a 3-meshlet title meshlet IB including an OOB triangle.
+        const NUM_MESHLETS: u32 = 3;
+        const NUM_TRIS: u32 = 70;
+        let packed_off = (NUM_MESHLETS << 4) | 12;
+        let vi_off = packed_off + (NUM_TRIS << 2);
+        let base_vis: [u32; 3] = [0, 17, 65];
+        let mut vi_table = vec![0u16; 200];
+        for (i, slot) in vi_table.iter_mut().enumerate() {
+            *slot = ((i * 7 + 3) % 256) as u16;
+        }
+        // Make one entry OOB for limit = 256.
+        vi_table[base_vis[2] as usize + 5] = 300;
+
+        let mut raw = vec![0u8; vi_off as usize + vi_table.len() * 2 + 4];
+        raw[0..4].copy_from_slice(&NUM_MESHLETS.to_le_bytes());
+        raw[4..8].copy_from_slice(&NUM_TRIS.to_le_bytes());
+        for (m, &base) in base_vis.iter().enumerate() {
+            let m0 = (base & 0x1_0000) >> 2;
+            let m1 = base & 0xFFFF;
+            let at = 12 + m * 16;
+            raw[at..at + 4].copy_from_slice(&m0.to_le_bytes());
+            raw[at + 4..at + 8].copy_from_slice(&m1.to_le_bytes());
+        }
+        for t in 0..NUM_TRIS {
+            let mid = t % NUM_MESHLETS;
+            let i0 = (t * 3) % 31;
+            let i1 = (t * 3 + 1) % 31;
+            let i2 = if t == 68 { 5 } else { (t * 3 + 2) % 31 };
+            let packed = (i0 & 0x7F) | ((i1 & 0x7F) << 7) | ((i2 & 0x7F) << 14) | ((mid & 0x7FF) << 21);
+            let at = packed_off as usize + (t as usize) * 4;
+            raw[at..at + 4].copy_from_slice(&packed.to_le_bytes());
+        }
+        for (i, &v) in vi_table.iter().enumerate() {
+            let at = vi_off as usize + i * 2;
+            raw[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        }
+
+        for &(flip, src_bias, limit) in &[
+            (false, 0usize, 512u32),
+            (true, 4usize, 512u32),
+            (false, 8usize, 256u32),
+            (true, 12usize, 256u32),
+        ] {
+            let mut cpu_stage = Vec::new();
+            let decoded =
+                decode_title_meshlet_ib(raw.as_ptr() as u64, NUM_TRIS * 3, flip, &mut cpu_stage)
+                    .expect("cpu meshlet decode");
+            assert_eq!(decoded.icount, NUM_TRIS * 3);
+            let mut expected = Vec::with_capacity((NUM_TRIS * 3) as usize);
+            let mut expected_clamped = 0u32;
+            for tri in cpu_stage[decoded.at as usize..].chunks_exact(6) {
+                let v0 = u32::from(u16::from_le_bytes([tri[0], tri[1]]));
+                let v1 = u32::from(u16::from_le_bytes([tri[2], tri[3]]));
+                let v2 = u32::from(u16::from_le_bytes([tri[4], tri[5]]));
+                if v0 >= limit || v1 >= limit || v2 >= limit {
+                    expected.extend_from_slice(&[0, 0, 0]);
+                    expected_clamped += 1;
+                } else {
+                    expected.extend_from_slice(&[v0, v1, v2]);
+                }
+            }
+
+            let src_len = src_bias + raw.len();
+            let dst_bytes = u64::from(NUM_TRIS) * 12;
+            let src_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                src_len as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let dst_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                dst_bytes,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let counts_buf = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                256,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let zero_buf = make_buf(
+                D3D12_HEAP_TYPE_UPLOAD,
+                256,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let rb_dst = host.read_back_buffer(dst_bytes.max(256)).expect("rb dst");
+            let rb_counts = host.read_back_buffer(256).expect("rb counts");
+
+            // SAFETY: upload mappings span their created sizes.
+            unsafe {
+                let mut p = std::ptr::null_mut();
+                src_buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, src_bias);
+                std::ptr::copy_nonoverlapping(raw.as_ptr(), p.cast::<u8>().add(src_bias), raw.len());
+                src_buf.Unmap(0, None);
+                zero_buf.Map(0, None, Some(&mut p)).unwrap();
+                std::ptr::write_bytes(p.cast::<u8>(), 0, 256);
+                zero_buf.Unmap(0, None);
+            }
+
+            let list = host.new_list().expect("list");
+            list.close();
+            list.reset();
+            let [gx, gy] = groups_of(NUM_TRIS);
+            let params: [u32; 5] = [NUM_TRIS, limit, src_bias as u32, u32::from(flip), gx];
+            // SAFETY: valid open list and live resources.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &counts_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+                list.list.CopyBufferRegion(&counts_buf, 0, &zero_buf, 0, 32);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &counts_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRoot32BitConstants(0, 5, params.as_ptr().cast(), 0);
+                list.list.SetComputeRootShaderResourceView(1, src_buf.GetGPUVirtualAddress());
+                list.list.SetComputeRootUnorderedAccessView(2, dst_buf.GetGPUVirtualAddress());
+                list.list.SetComputeRootUnorderedAccessView(3, counts_buf.GetGPUVirtualAddress());
+                list.list.Dispatch(gx, gy, 1);
+                list.list.ResourceBarrier(&[
+                    crate::host::transition(
+                        &dst_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                    crate::host::transition(
+                        &counts_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    ),
+                ]);
+                list.list.CopyBufferRegion(&rb_dst, 0, &dst_buf, 0, dst_bytes);
+                list.list.CopyBufferRegion(&rb_counts, 0, &counts_buf, 0, 20);
+                list.close();
+                host.execute(&[&list]);
+
+                let mut dp = std::ptr::null_mut();
+                rb_dst.Map(0, None, Some(&mut dp)).unwrap();
+                let gpu_tris = std::slice::from_raw_parts(dp.cast::<u32>(), expected.len());
+                assert_eq!(
+                    gpu_tris,
+                    expected.as_slice(),
+                    "meshlet IB GPU mismatch (flip={flip}, bias={src_bias}, limit={limit})"
+                );
+                rb_dst.Unmap(0, None);
+
+                let mut cp = std::ptr::null_mut();
+                rb_counts.Map(0, None, Some(&mut cp)).unwrap();
+                let clamped = *cp.cast::<u32>();
+                assert_eq!(
+                    clamped, expected_clamped,
+                    "meshlet IB OOB clamp count mismatch (flip={flip}, bias={src_bias}, limit={limit})"
+                );
+                rb_counts.Unmap(0, None);
+            }
+        }
     }
 }
