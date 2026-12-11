@@ -1946,7 +1946,9 @@ mod buffers {
     use std::cell::RefCell;
     use std::thread::LocalKey;
 
-    pub(super) const CAP: usize = 4 << 20;
+    /// Matches `WC_BOUNCE`'s 16 MiB cap so typical 6–16 MiB compressed asset
+    /// chunks reuse per-worker buffers instead of page-faulting zeroed `Vec`s.
+    pub(super) const CAP: usize = 16 << 20;
 
     thread_local! {
         pub(super) static SOURCE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
