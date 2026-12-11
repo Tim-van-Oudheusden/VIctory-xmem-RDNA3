@@ -3971,7 +3971,7 @@ impl HostHeap {
             let structure = tlas_view_va(&view);
             self.put(index);
             self.twin_made(index, twinned(&view));
-            self.keep(index, kept);
+            self.keep_inner(index, kept, structure.is_none());
             self.note_tlas_slot(index, structure, tlas_hold);
             true
         } else if let Some(after) = unseen {
@@ -4648,9 +4648,11 @@ impl HostHeap {
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had).
             unsafe {
-                (*data as *mut u32)
-                    .add(index as usize)
-                    .write_volatile(stride.unwrap_or(0) | kind | view.map_or(0, raw_half_word))
+                (*data as *mut u32).add(index as usize).write_volatile(
+                    (stride.unwrap_or(0) & victory_shader::emit::VIEW_STRIDE_BITS)
+                        | kind
+                        | view.map_or(0, raw_half_word),
+                )
             };
             write_view_address(*data, index, view);
         }
@@ -4713,6 +4715,28 @@ impl HostHeap {
         if let Some(shown) = self.twins.get(index as usize) {
             self.put_twin(index);
             shown.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// Marks or clears [`victory_shader::emit::VIEW_STRUCTURE`] on slot
+    /// `index` in the strides/flags table. Under the slot's lock ([`Made`]).
+    fn set_structure_flag(&self, index: u32, is_structure: bool) {
+        if let Some((_, _, data)) = &self.strides
+            && index < victory_shader::emit::SLOT_STRIDES_COUNT
+        {
+            // SAFETY: inside the mapping (`SLOT_STRIDES_BYTES`); shaders read
+            // it while we write a single aligned u32.
+            unsafe {
+                let ptr = (*data as *mut u32).add(index as usize);
+                if is_structure {
+                    ptr.write_volatile(victory_shader::emit::VIEW_STRUCTURE);
+                } else {
+                    let cur = ptr.read_volatile();
+                    if cur & victory_shader::emit::VIEW_STRUCTURE != 0 {
+                        ptr.write_volatile(cur & !victory_shader::emit::VIEW_STRUCTURE);
+                    }
+                }
+            }
         }
     }
 
@@ -4790,7 +4814,7 @@ impl HostHeap {
                     .CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), self.at(index))
             };
             self.put(index);
-            self.keep(index, Some(kept.clone()));
+            self.keep_inner(index, Some(kept.clone()), false);
             self.note_tlas_slot(index, Some(console_va), Some(hold.clone()));
         }
     }
@@ -4833,9 +4857,16 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        // (Whatever it views now, no structure the host may make again; the
-        // path that makes a structure's view notes it after this.)
-        self.note_tlas_slot(index, None, None);
+        self.keep_inner(index, resource, true);
+    }
+
+    /// [`HostHeap::keep`], skipping `note_tlas_slot(index, None, None)` when
+    /// the caller is immediately updating the slot as a host TLAS view (so
+    /// `VIEW_STRUCTURE` stays set continuously with no transient 0 window).
+    fn keep_inner(&self, index: u32, resource: Option<ID3D12Resource>, clear_tlas: bool) {
+        if clear_tlas {
+            self.note_tlas_slot(index, None, None);
+        }
         if index < self.count {
             crate::host::image_fence::published(resource.as_ref());
         }
@@ -5448,7 +5479,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             let structure = kept.is_some().then(|| tlas_view_va(&view)).flatten();
-            self.keep(index, kept.flatten());
+            self.keep_inner(index, kept.flatten(), structure.is_none());
             self.note_tlas_slot(index, structure, tlas_hold);
             self.quick_is(index, if skip || unmade { 0 } else { key });
             drop(held);

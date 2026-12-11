@@ -2808,6 +2808,19 @@ impl State {
                         }
                         continue;
                     }
+                    if srv && slot == victory_shader::emit::SLOT_VIEW_FLAGS {
+                        // Ours: read-only view flags (`VIEW_STRUCTURE` for
+                        // heap-picked TLAS slots) without triggering
+                        // `heap_buffer_pass`.
+                        if let Some(gpu) = self.heap_view_flags(list) {
+                            // SAFETY: an open list; the table lives as long
+                            // as the heap buffer retained on `list`.
+                            unsafe {
+                                self.sent.set(list, compute, param, Arg::Srv, gpu);
+                            }
+                        }
+                        continue;
+                    }
                     if srv
                         && (victory_shader::emit::SLOT_TLAS_BASE..=victory_shader::emit::SLOT_TLAS_MAX)
                             .contains(&slot)
@@ -3904,6 +3917,27 @@ impl State {
             self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
         true
+    }
+
+    /// Binds the active view heap's strides/flags table GPU address and
+    /// retains its backing buffer on `list`, without scheduling
+    /// `heap_buffer_pass` (for [`victory_shader::emit::SLOT_VIEW_FLAGS`]).
+    fn heap_view_flags(&self, list: &HostList) -> Option<u64> {
+        let heap = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())?;
+        let host = heap.host()?;
+        let gpu = host.strides_gpu()?;
+        if let Some(buffer) = host.strides_buffer() {
+            let key = (windows::core::Interface::as_raw(buffer) as usize) | 1;
+            if list.first_use(key) {
+                list.keep(buffer);
+            }
+        }
+        Some(gpu)
     }
 
     /// For a shader that picks buffers from the view heap by an index it

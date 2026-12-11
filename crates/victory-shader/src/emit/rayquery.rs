@@ -40,8 +40,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::super::shader::{SLOT_TLAS_BASE, SLOT_TLAS_MAX, rq_op};
-use super::{Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Term, V, Val, Why, pred};
+use super::super::shader::{
+    SLOT_STRIDES_COUNT, SLOT_TLAS_BASE, SLOT_TLAS_MAX, SLOT_VIEW_FLAGS, VIEW_STRUCTURE, rq_op,
+};
+use super::{
+    Attr, Bin, Fields, Inst, Lower, Operand, Parts, Reg, Site, Stop, Tag, Term, V, Val, Why, pred,
+};
 use crate::ir::{EXEC, Program, Value};
 use crate::native::{HwStage, RootType};
 use crate::structure::{Atom, Bool, LaneExit};
@@ -7736,8 +7740,10 @@ impl<'a> Lower<'a> {
         let rq = *self
             .rq_shared_handle
             .get_or_insert_with(|| self.s.allocate_ray_query(self.s.entry, common_flags));
-        let tlas_handle = match q.tlas {
-            TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
+        let (tlas_root, tlas_heap_idx, tlas_valid) = match q.tlas {
+            TlasSource::RootTable { tlas_slot, .. } => {
+                (Some(self.s.root_tlas_handle(tlas_slot)), None, None)
+            }
             TlasSource::Heap { const_off, dynamic } => {
                 let c = self.cur;
                 let mut byte = self.s.m.i32(const_off);
@@ -7747,8 +7753,42 @@ impl<'a> Lower<'a> {
                 }
                 let k5 = self.s.m.i32(5);
                 let idx = self.s.m.bin(c, Bin::LShr, byte, k5);
-                // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
-                self.s.heap_handle(c, idx, false, (16, 0))
+                // Guard against tracing a heap slot that does not hold a host
+                // TLAS (texture, buffer, null, or uninitialized slot during
+                // world entry / streaming — after VictoryArch `d6fd4bf` / Arno):
+                // read `strides[min(idx, SLOT_STRIDES_COUNT - 1)]` through the
+                // lightweight `SLOT_VIEW_FLAGS` root SRV and require
+                // `VIEW_STRUCTURE`.
+                let i32t = self.s.t.i32;
+                let limit = self.s.m.i32(SLOT_STRIDES_COUNT);
+                let in_bounds = self.s.m.cmp(c, pred::IULT, idx, limit);
+                let last = self.s.m.i32(SLOT_STRIDES_COUNT - 1);
+                let clamped =
+                    self.s
+                        .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[idx, last]);
+                self.s.m.tag(clamped, Tag::Clamp);
+                let k2 = self.s.m.i32(2);
+                let byte_off = self.s.m.bin(c, Bin::Shl, clamped, k2);
+                let flags_h = self.s.root_srv_handle(SLOT_VIEW_FLAGS);
+                let iu = self.s.m.undef(i32t);
+                let mask = self.s.m.i8(1);
+                let align = self.s.m.i32(4);
+                let loaded = self.s.op(
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[flags_h, byte_off, iu, mask, align],
+                );
+                let f = self.s.m.extract(c, loaded, 0);
+                let word = self.as_int(f);
+                let bit = self.s.m.i32(VIEW_STRUCTURE);
+                let masked = self.s.m.bin(c, Bin::And, word, bit);
+                let z0 = self.s.m.i32(0);
+                let has_bit = self.s.m.cmp(c, pred::NE, masked, z0);
+                let valid = self.s.m.bin(c, Bin::And, in_bounds, has_bit);
+                (None, Some(idx), Some(valid))
             }
         };
 
@@ -7796,10 +7836,59 @@ impl<'a> Lower<'a> {
             acc_inits.push(iv);
         }
 
-        // 3b. Optional per-lane active-mask guard (Template B wave-shared loops:
-        //     skip `TraceRayInline` + `Proceed` for lanes whose bit in `s_active` is 0,
-        //     preserving their pre-loop initial values in `merge_blk`!).
+        // 3a. DXR 1.1 ray validity guard: skip `TraceRayInline` and return a
+        //     clean miss when `tmin`/`tmax` or any `origin`/`dir` component is
+        //     NaN, `safe_tmin >= tmax` (zero/negative ray span), or a dynamic
+        //     heap TLAS slot does not hold a structure. Ordered negative `tmin`
+        //     is clamped to `0.0` (DXR 1.1 requires `0 <= TMin <= TMax`).
+        let f0 = self.s.m.f32(0.0f32.to_bits());
+        let (safe_tmin, tmin_ord) = match q.tmin {
+            TMin::Zero => (f0, None),
+            TMin::Value(_) => {
+                let ord = self.s.m.cmp(entry_blk, pred::ORD, tmin, f0);
+                let nonneg = self.s.m.cmp(entry_blk, pred::OGE, tmin, f0);
+                let clamped = self.s.m.select(entry_blk, nonneg, tmin, f0);
+                (clamped, Some(ord))
+            }
+        };
+        let span_ok = self.s.m.cmp(entry_blk, pred::OLT, safe_tmin, tmax);
+        let ord01 = self.s.m.cmp(entry_blk, pred::ORD, origin[0], origin[1]);
+        let ord23 = self.s.m.cmp(entry_blk, pred::ORD, origin[2], dir[0]);
+        let ord45 = self.s.m.cmp(entry_blk, pred::ORD, dir[1], dir[2]);
+        let ord_a = self.s.m.bin(entry_blk, Bin::And, ord01, ord23);
+        let ord_all = self.s.m.bin(entry_blk, Bin::And, ord_a, ord45);
+        let mut ray_valid = self.s.m.bin(entry_blk, Bin::And, span_ok, ord_all);
+        if let Some(to) = tmin_ord {
+            ray_valid = self.s.m.bin(entry_blk, Bin::And, ray_valid, to);
+        }
+        if let Some(tv) = tlas_valid {
+            ray_valid = self.s.m.bin(entry_blk, Bin::And, ray_valid, tv);
+        }
+
+        // 3b. Guard `TraceRayInline` + `Proceed`:
+        //     - Inactive lanes (`!active_cond` in Template B wave-shared loops)
+        //       skip directly from `entry_blk` -> `merge_blk` and preserve
+        //       their pre-loop `live_inits`.
+        //     - Active lanes with `!ray_valid` skip to `merge_blk` with clean
+        //       miss values (`CommittedHitSentinel = 0`, `CommittedRayT = tmax`,
+        //       unchanged accumulators).
         let zero = self.s.m.i32(0);
+        let miss_inits: Vec<V> = q
+            .live_outs
+            .iter()
+            .map(|&(_, kind, _)| match kind {
+                LiveOutKind::CommittedRayT => tmax_i32,
+                LiveOutKind::Accumulator(ai) => acc_inits[ai],
+                LiveOutKind::CommittedHitSentinel
+                | LiveOutKind::CommittedBaryU
+                | LiveOutKind::CommittedBaryV
+                | LiveOutKind::CommittedFrontFace
+                | LiveOutKind::IterOverflowZero
+                | LiveOutKind::DeadZero => zero,
+            })
+            .collect();
+        let trace_blk = self.s.m.new_block();
+        let merge_blk = self.s.m.new_block();
         let active_guard = if let Some(mask_v) = q.active_mask
             && let Some(&b_node) = self.x.st.masks.get(&mask_v)
             && self.x.st.bools.meet_seen(
@@ -7825,18 +7914,33 @@ impl<'a> Lower<'a> {
                 };
                 live_inits.push(iv);
             }
-            let trace_blk = self.s.m.new_block();
-            let merge_blk = self.s.m.new_block();
+            let active_blk = self.s.m.new_block();
             self.s
                 .m
-                .terminate(entry_blk, Term::CondBr(active_cond, trace_blk, merge_blk));
-            self.cur = trace_blk;
-            Some((trace_blk, merge_blk, live_inits))
+                .terminate(entry_blk, Term::CondBr(active_cond, active_blk, merge_blk));
+            self.s
+                .m
+                .terminate(active_blk, Term::CondBr(ray_valid, trace_blk, merge_blk));
+            Some((active_blk, live_inits))
         } else {
+            self.s
+                .m
+                .terminate(entry_blk, Term::CondBr(ray_valid, trace_blk, merge_blk));
             None
         };
 
-        let trace_c = self.cur;
+        self.cur = trace_blk;
+        let trace_c = trace_blk;
+        let tlas_handle = match tlas_root {
+            Some(h) => h,
+            None => {
+                // DXIL ResourceKind::RTAccelerationStructure = 16, props1 = 0.
+                // Emitted inside `trace_c` so non-structure heap slots never
+                // materialize a TLAS handle.
+                self.s
+                    .heap_handle(trace_c, tlas_heap_idx.expect("heap TLAS idx"), false, (16, 0))
+            }
+        };
 
         // 4. Emit `dx.op.rayQuery_TraceRayInline`!
         //    Per-query constant flags not already in `common_flags` are passed
@@ -7862,7 +7966,7 @@ impl<'a> Lower<'a> {
             dyn_flags,
             instance_mask,
             origin,
-            tmin,
+            safe_tmin,
             dir,
             tmax,
         );
@@ -7872,8 +7976,10 @@ impl<'a> Lower<'a> {
         let done_blk = self.s.m.new_block();
         self.s.m.terminate(trace_c, Term::Br(proceed_hdr));
 
-        // Create `proceed_hdr` PHIs for user callback accumulators.
+        // Create `proceed_hdr` PHIs for user callback accumulators (and the
+        // candidate pass cap counter when a callback is present).
         let i32t = self.s.t.i32;
+        let iter_phi = q.callback.as_ref().map(|_| self.s.m.phi(proceed_hdr, i32t));
         let mut acc_phis = Vec::with_capacity(q.accumulators.len());
         for _ in &q.accumulators {
             acc_phis.push(self.s.m.phi(proceed_hdr, i32t));
@@ -8151,15 +8257,36 @@ impl<'a> Lower<'a> {
             } else {
                 self.s.m.terminate(cb_end_dxil, Term::Br(cb_latch));
             }
-            // `cb_end_dxil` strictly dominates `cb_latch`, so `next_v` feeds `acc_phi` directly.
+            // Cap candidate-callback passes at 65,535 (matching the console
+            // walk's `0xFFFF` iteration cap) by calling `Abort()` so the next
+            // `Proceed()` cleanly exits to `done_blk` with valid committed
+            // state and prevents GPU hangs on degenerate geometry.
+            const MAX_CANDIDATE_PASSES: u32 = 0xFFFF;
+            let iter_phi = iter_phi.expect("callback pass counter PHI");
+            let k1 = self.s.m.i32(1);
+            let iter_next = self.s.m.bin(cb_latch, Bin::Add, iter_phi, k1);
+            let kcap = self.s.m.i32(MAX_CANDIDATE_PASSES);
+            let hit_cap = self.s.m.cmp(cb_latch, pred::IUGE, iter_next, kcap);
+            let cap_abort_blk = self.s.m.new_block();
+            let cb_latch_end = self.s.m.new_block();
+            self.s
+                .m
+                .terminate(cb_latch, Term::CondBr(hit_cap, cap_abort_blk, cb_latch_end));
+            self.s.ray_query_abort(cap_abort_blk, rq);
+            self.s.m.terminate(cap_abort_blk, Term::Br(cb_latch_end));
+            // `cb_end_dxil` strictly dominates `cb_latch` -> `cb_latch_end`, so
+            // `next_v` and `iter_next` feed `proceed_hdr`'s PHIs directly.
+            self.s
+                .m
+                .set_phi(iter_phi, vec![(zero, trace_c), (iter_next, cb_latch_end)]);
             for ((acc_phi, &init), &next_v) in
                 acc_phis.iter().zip(&acc_inits).zip(&acc_nexts)
             {
                 self.s
                     .m
-                    .set_phi(*acc_phi, vec![(init, trace_c), (next_v, cb_latch)]);
+                    .set_phi(*acc_phi, vec![(init, trace_c), (next_v, cb_latch_end)]);
             }
-            self.s.m.terminate(cb_latch, Term::Br(proceed_hdr));
+            self.s.m.terminate(cb_latch_end, Term::Br(proceed_hdr));
         } else {
             // Opaque-only: trivial `while (rayQuery_Proceed(rq)) {}` loop.
             self.s
@@ -8289,12 +8416,20 @@ impl<'a> Lower<'a> {
         }
         let done_tail_blk = self.cur;
 
-        // If `active_guard` wrapped the query, merge `done_tail_blk` with `entry_blk` in `merge_blk`!
-        let final_blk = if let Some((_, merge_blk, live_inits)) = active_guard {
-            self.s.m.terminate(done_tail_blk, Term::Br(merge_blk));
-            self.cur = merge_blk;
-            for ((&(val, kind, init_phi), &rq_v), &init_v) in
-                q.live_outs.iter().zip(&rq_live_vals).zip(&live_inits)
+        // Merge `done_tail_blk` with the skipped path(s) in `merge_blk`:
+        // - `active_guard` Some: `entry_blk` (inactive lane -> `live_inits`) +
+        //   `active_blk` (active invalid ray -> `miss_inits`) + `done_tail_blk`.
+        // - `active_guard` None: `entry_blk` (invalid ray -> `miss_inits`) +
+        //   `done_tail_blk`.
+        self.s.m.terminate(done_tail_blk, Term::Br(merge_blk));
+        self.cur = merge_blk;
+        if let Some((active_blk, live_inits)) = active_guard {
+            for (((&(val, kind, init_phi), &rq_v), &init_v), &miss_v) in q
+                .live_outs
+                .iter()
+                .zip(&rq_live_vals)
+                .zip(&live_inits)
+                .zip(&miss_inits)
             {
                 let merged = if matches!(kind, LiveOutKind::IterOverflowZero)
                     || (matches!(kind, LiveOutKind::DeadZero) && init_phi.is_none())
@@ -8302,20 +8437,36 @@ impl<'a> Lower<'a> {
                     zero
                 } else {
                     let phi = self.s.m.phi(merge_blk, i32t);
-                    self.s
-                        .m
-                        .set_phi(phi, vec![(rq_v, done_tail_blk), (init_v, entry_blk)]);
+                    self.s.m.set_phi(
+                        phi,
+                        vec![
+                            (rq_v, done_tail_blk),
+                            (init_v, entry_blk),
+                            (miss_v, active_blk),
+                        ],
+                    );
                     phi
                 };
                 self.vals.insert(val, Val::I32(merged));
             }
-            merge_blk
         } else {
-            for (&(val, _, _), &rq_v) in q.live_outs.iter().zip(&rq_live_vals) {
-                self.vals.insert(val, Val::I32(rq_v));
+            for ((&(val, kind, _), &rq_v), &miss_v) in
+                q.live_outs.iter().zip(&rq_live_vals).zip(&miss_inits)
+            {
+                let merged =
+                    if matches!(kind, LiveOutKind::IterOverflowZero | LiveOutKind::DeadZero) {
+                        zero
+                    } else {
+                        let phi = self.s.m.phi(merge_blk, i32t);
+                        self.s
+                            .m
+                            .set_phi(phi, vec![(rq_v, done_tail_blk), (miss_v, entry_blk)]);
+                        phi
+                    };
+                self.vals.insert(val, Val::I32(merged));
             }
-            done_tail_blk
-        };
+        }
+        let final_blk = merge_blk;
 
         // 7. Connect `final_blk` directly to `q.exit`, masquerading as `q.latch` for `q.exit`'s PHIs!
         self.tail[q.latch] = Some(final_blk);
@@ -8848,5 +8999,21 @@ mod tests {
         );
         assert!(plan.divergent_desc_loads.contains(&(0, 6)));
         assert!(!plan.divergent_desc_loads.contains(&(0, 7)));
+    }
+
+    #[test]
+    fn view_structure_and_slot_view_flags_are_disjoint() {
+        use crate::emit::shader::{
+            SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
+            VIEW_STRIDE_BITS,
+        };
+        let other_bits = VIEW_STRIDE_BITS | VIEW_RAW_HALF | VIEW_SIGNED | VIEW_INTEGER;
+        assert_eq!(VIEW_STRUCTURE & other_bits, 0);
+        assert_eq!(VIEW_STRUCTURE | other_bits, u32::MAX);
+        assert_ne!(SLOT_VIEW_FLAGS, SLOT_STRIDES);
+        assert_ne!(SLOT_VIEW_FLAGS, SLOT_MEMORY);
+        assert_ne!(SLOT_VIEW_FLAGS, SLOT_FAULTS);
+        assert_ne!(SLOT_VIEW_FLAGS, crate::emit::write_pages::SLOT);
+        assert!(!(SLOT_TLAS_BASE..=SLOT_TLAS_MAX).contains(&SLOT_VIEW_FLAGS));
     }
 }

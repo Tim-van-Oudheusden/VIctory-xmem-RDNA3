@@ -101,6 +101,7 @@ impl State {
                 for &(slot, param) in views {
                     if Some(param) == stage.page_param
                         || slot == victory_shader::emit::SLOT_FAULTS
+                        || slot == victory_shader::emit::SLOT_VIEW_FLAGS
                     {
                         continue;
                     }

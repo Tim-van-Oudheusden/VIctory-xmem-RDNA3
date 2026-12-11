@@ -20163,15 +20163,22 @@ impl<'a> Lower<'a> {
                 taken,
                 not_taken,
             } => {
+                // Inside a lifted `RayQuery` callback (`Proceed()` loop), each
+                // lane traverses its own independent candidate triangle rather
+                // than the console's wave-coherent BVH node, so widening a
+                // branch to wave-wide or quad-wide would force lanes onto
+                // another lane's candidate decision (or emit a cross-lane
+                // barrier inside a divergent `Proceed()` body).
+                let in_rq_cb = self.rq.callback_blocks.contains(&b);
                 // A negated condition branches the other way round.
                 let (cond, taken, not_taken) = match self.x.st.bools.node(when) {
-                    _ if self.x.st.wide.contains(&b) => {
+                    _ if !in_rq_cb && self.x.st.wide.contains(&b) => {
                         let c = self
                             .wave_wide(b, when)
                             .map_err(|w| unsupported(offset, w))?;
                         (c, taken, not_taken)
                     }
-                    _ if self.x.st.helped.contains(&b) => {
+                    _ if !in_rq_cb && self.x.st.helped.contains(&b) => {
                         let c = self
                             .quad_wide(b, when)
                             .map_err(|w| unsupported(offset, w))?;
@@ -20204,6 +20211,7 @@ impl<'a> Lower<'a> {
                     // condition is the one `quad_wide` and `wave_wide` start from, with
                     // `taken` and `not_taken` in their first order.
                     let cond = if kills
+                        && !in_rq_cb
                         && (self.x.st.wide.contains(&b) || self.x.st.helped.contains(&b))
                     {
                         self.boolean(when, self.cur).map_err(|w| unsupported(offset, w))?

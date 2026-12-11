@@ -2054,6 +2054,10 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
         uint4 d1 = g_src.Load4(src_off + 16);
         uint4 d2 = g_src.Load4(src_off + 32);
         uint4 d3 = g_src.Load4(src_off + 48);
+        // Strip non-D3D12 instance flag bits (bits 28..31; the console title
+        // can leave Xbox-only bits such as 0xC0 in the flags byte, while
+        // D3D12 only defines the low 4 bits — after VictoryArch rt_instances.hlsl).
+        d3.y &= 0x0FFFFFFFu;
 
         uint c_lo = d3.z;
         uint c_hi = d3.w;

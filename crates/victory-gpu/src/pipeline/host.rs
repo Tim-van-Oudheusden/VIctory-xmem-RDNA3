@@ -775,6 +775,7 @@ impl HostPipeline {
                         slot == victory_shader::emit::SLOT_FAULTS || page_slot
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
+                            || slot == victory_shader::emit::SLOT_VIEW_FLAGS
                             || slot == victory_shader::emit::SLOT_MEMORY
                             // (a host ray-tracing structure, `VICTORY_HW_RT=1`:
                             // a root SRV by its address, `crate::hwrt`)

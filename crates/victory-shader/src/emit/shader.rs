@@ -27,7 +27,15 @@ pub const ROOT_CBV_SPACE: u32 = 1;
 /// must be ready when it runs, not only those its tables name.
 pub const SLOT_STRIDES: u8 = 255;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
-pub const VIEW_STRIDE_BITS: u32 = (1 << 29) - 1;
+pub const VIEW_STRIDE_BITS: u32 = (1 << 28) - 1;
+/// In a [`SLOT_STRIDES`] / [`SLOT_VIEW_FLAGS`] dword: the host view heap slot
+/// currently holds a host ray-tracing acceleration structure descriptor
+/// (`D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE`). Cleared whenever
+/// the slot is unmade, nulled, or overwritten by any other view. Lifted
+/// `RayQuery` dispatches that pick a TLAS dynamically from the view heap
+/// (`TlasSource::Heap`) trace the slot only when this bit is set and treat any
+/// other slot as a clean miss (after VictoryArch `d6fd4bf` / Arno).
+pub const VIEW_STRUCTURE: u32 = 1 << 28;
 pub const VIEW_RAW_HALF: u32 = 1 << 29;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
 /// (`UINT` or `SINT`), whose 16-bit typed accesses (`_d16`) pass bits.
@@ -68,13 +76,20 @@ pub const SLOT_STRIDES_BYTES: u32 = VIEW_ADDRESSES + SLOT_STRIDES_COUNT * 8;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// Lightweight root SRV `t<SLOT_VIEW_FLAGS>` in [`ROOT_CBV_SPACE`] bound to
+/// the same heap view-flags/strides buffer as [`SLOT_STRIDES`], without
+/// marking the shader as picking arbitrary buffers from the view heap (so it
+/// does not trigger the per-frame `heap_buffer_pass` scan). Used by lifted
+/// `TlasSource::Heap` ray queries to verify [`VIEW_STRUCTURE`] before calling
+/// `TraceRayInline`.
+pub const SLOT_VIEW_FLAGS: u8 = 251;
 /// First root SRV `t<n>` in [`ROOT_CBV_SPACE`] of the hardware ray-tracing
 /// acceleration structures (`VICTORY_HW_RT=1`, `rayquery.rs`): a console
 /// traversal loop lifted to a DXR 1.1 `RayQuery` reads its top-level
 /// structure through a root `RaytracingAccelerationStructure` SRV here, which
 /// the host binds to the host structure it built for the console one the
 /// title's descriptor names. Twelve slots, `t230..=t241`: below our own root
-/// views (252 and up), above any title root parameter.
+/// views (251 and up), above any title root parameter.
 /// (From dyshay's VIctory-NVIDIA PR #3706; ported there from
 /// Leslie-d-a/VIctory-NVIDIA-HWRT 570a7f7c; original by dakisback2 85b0b11b.)
 pub const SLOT_TLAS_BASE: u8 = 230;
