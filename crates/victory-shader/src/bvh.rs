@@ -97,6 +97,13 @@ pub(crate) const DESCRIPTOR_TYPE: u32 = 8;
 /// the instruction returns [`NONE`] for a pointer of any kind.
 pub(crate) const SIZE_HIGH: u32 = 0x3ff;
 
+/// How far the software BVH box test pushes out the far end of a ray's span
+/// through a box, relative to its magnitude: `2 γ₃` with `γ₃ = 3u / (1 − 3u)`
+/// and `u = 2⁻²⁴`, bounding single-precision rounding of the slab subtraction,
+/// multiplication, and comparison (Ize, "Robust BVH Ray Traversal", JCGT 2013;
+/// ported from VictoryArch `138445d`).
+pub(crate) const FAR_SLACK: f32 = 3.576_279_5e-7;
+
 #[cfg(test)]
 /// The ray as the instruction takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -219,6 +226,7 @@ pub(crate) fn boxes(children: &[u32; 4], boxes: &[[f32; 6]; 4], ray: &Ray, sort:
         }
         let enter = near[0].max(near[1]).max(near[2]);
         let leave = far[0].min(far[1]).min(far[2]);
+        let leave = leave + leave.abs() * FAR_SLACK;
         // A box whose minimum x is NaN is switched off. A child that is not
         // there may have inverted infinite bounds, which every ray enters at
         // minus infinity: it would be first of the sorted children and end
@@ -778,6 +786,164 @@ pub(crate) mod tests {
                 assert!((h.1 - base.1).abs() < 1e-5 && (h.2 - base.2).abs() < 1e-5);
                 assert_eq!(h.3, base.3, "facing, axis {axis} flip {flip}");
             }
+        }
+    }
+
+    #[allow(clippy::manual_clamp)]
+    fn box_entry_with(
+        min: [f32; 3],
+        max: [f32; 3],
+        origin: [f32; 3],
+        inverse: [f32; 3],
+        extent: f32,
+        slack: f32,
+    ) -> Option<f32> {
+        let (mut near, mut far) = ([0.0f32; 3], [0.0f32; 3]);
+        for a in 0..3 {
+            let inv = inverse[a].max(-f32::MAX).min(f32::MAX);
+            let low = (min[a] - origin[a]) * inv;
+            let high = (max[a] - origin[a]) * inv;
+            near[a] = low.min(high);
+            far[a] = low.max(high);
+        }
+        let enter = near[0].max(near[1]).max(near[2]);
+        let leave = far[0].min(far[1]).min(far[2]);
+        let leave = leave + leave.abs() * slack;
+        let from = enter.max(0.0);
+        (leave >= from && enter < extent && !min[0].is_nan()).then_some(enter)
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * ((self.next() >> 40) as f32 / (1u64 << 24) as f32)
+        }
+        fn on_or_in(&mut self, lo: f32, hi: f32) -> f32 {
+            match self.next() % 6 {
+                0 | 1 => lo,
+                2 | 3 => hi,
+                _ => self.range(lo, hi),
+            }
+        }
+    }
+
+    fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+
+    fn inv3(d: [f32; 3]) -> [f32; 3] {
+        d.map(|x| 1.0 / x)
+    }
+
+    fn lost_rays(
+        seed: u64,
+        n: usize,
+        slack: f32,
+        faces: [bool; 3],
+        make: impl Fn(&mut Rng) -> ([f32; 3], [f32; 3]),
+        ray: impl Fn(&mut Rng, [f32; 3]) -> ([f32; 3], [f32; 3]),
+    ) -> usize {
+        let mut rng = Rng(seed);
+        (0..n)
+            .filter(|_| {
+                let (min, max) = make(&mut rng);
+                let target: [f32; 3] = std::array::from_fn(|a| {
+                    if faces[a] {
+                        rng.on_or_in(min[a], max[a])
+                    } else {
+                        rng.range(min[a], max[a])
+                    }
+                });
+                let (origin, direction) = ray(&mut rng, target);
+                box_entry_with(min, max, origin, inv3(direction), f32::INFINITY, slack).is_none()
+            })
+            .count()
+    }
+
+    fn wall_box(rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+        let min = [rng.range(-5.0, 5.0), rng.range(-5.0, 5.0), 3.0];
+        (
+            min,
+            [
+                min[0] + rng.range(0.5, 3.0),
+                min[1] + rng.range(0.5, 3.0),
+                3.0,
+            ],
+        )
+    }
+
+    fn any_box(rng: &mut Rng) -> ([f32; 3], [f32; 3]) {
+        let min: [f32; 3] = std::array::from_fn(|_| rng.range(-5.0, 5.0));
+        let size: [f32; 3] = std::array::from_fn(|_| rng.range(0.01, 4.0));
+        (min, std::array::from_fn(|a| min[a] + size[a]))
+    }
+
+    fn from_front(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [rng.range(-6.0, 6.0), rng.range(-6.0, 6.0), rng.range(-2.0, 2.9)];
+        (origin, sub3(target, origin))
+    }
+
+    fn grazing(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [rng.range(-6.0, 6.0), rng.range(-6.0, 6.0), 2.999];
+        (origin, sub3(target, origin))
+    }
+
+    fn flat_x(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin = [target[0], rng.range(-6.0, 6.0), rng.range(-2.0, 2.9)];
+        let mut d = sub3(target, origin);
+        d[0] = 0.0;
+        (origin, d)
+    }
+
+    fn from_anywhere(rng: &mut Rng, target: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let origin: [f32; 3] = std::array::from_fn(|_| rng.range(-8.0, 8.0));
+        (origin, sub3(target, origin))
+    }
+
+    #[test]
+    fn a_ray_that_meets_a_box_is_never_lost_with_far_slack() {
+        const N: usize = 200_000;
+        const ALL: [bool; 3] = [true; 3];
+        const NOT_X: [bool; 3] = [false, true, true];
+        assert_eq!(lost_rays(1, N, FAR_SLACK, ALL, wall_box, from_front), 0);
+        assert_eq!(lost_rays(2, N, FAR_SLACK, ALL, wall_box, grazing), 0);
+        assert_eq!(lost_rays(3, N, FAR_SLACK, NOT_X, wall_box, flat_x), 0);
+        assert_eq!(lost_rays(4, N, FAR_SLACK, ALL, any_box, from_anywhere), 0);
+        assert!(lost_rays(1, N, 0.0, ALL, wall_box, from_front) > 0);
+        assert!(lost_rays(2, N, 0.0, ALL, wall_box, grazing) > 0);
+    }
+
+    #[test]
+    fn a_ray_that_misses_a_box_by_a_thousandth_still_misses() {
+        let mut rng = Rng(5);
+        for _ in 0..100_000 {
+            let (min, max) = any_box(&mut rng);
+            let size: [f32; 3] = std::array::from_fn(|a| max[a] - min[a]);
+            let gap = 1e-3;
+            let z = rng.range(min[2], max[2]);
+            let s = rng.range(0.5, 4.0);
+            let past = [max[0] + gap * size[0], max[1] + gap * size[1]];
+            let origin = [past[0] - s * size[0], past[1] + s * size[1], z];
+            let direction = [size[0], -size[1], 0.0];
+            assert_eq!(
+                box_entry_with(min, max, origin, inv3(direction), f32::INFINITY, FAR_SLACK),
+                None,
+                "{min:?} {max:?} {origin:?}"
+            );
+            let above = max[2] + gap * size[2];
+            let origin = [min[0] - 1.0, rng.range(min[1], max[1]), above];
+            let direction = [rng.range(0.1, 1.0), rng.range(-0.2, 0.2), 0.0];
+            assert_eq!(
+                box_entry_with(min, max, origin, inv3(direction), f32::INFINITY, FAR_SLACK),
+                None,
+                "{min:?} {max:?} {origin:?}"
+            );
         }
     }
 }
