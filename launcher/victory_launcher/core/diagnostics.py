@@ -49,7 +49,7 @@ _DRM_PANIC_REGISTRATION_RE = re.compile(
 )
 
 
-_PLAY_EXIT_RE = re.compile(r"=== VIctory Play exited with code [1-9][0-9]* ===", re.IGNORECASE)
+_PLAY_EXIT_RE = re.compile(r"=== VIctory Play(?: \(gamescope\))? exited with code [1-9][0-9]* ===", re.IGNORECASE)
 
 
 _SYSRQ_HELP_RE = re.compile(r"(?:^|\s)sysrq:\s+HELP\s*:", re.IGNORECASE)

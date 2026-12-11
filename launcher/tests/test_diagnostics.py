@@ -69,6 +69,30 @@ class DiagnosticsTests(unittest.TestCase):
         hl = find_highlights(lines)
         self.assertEqual(len(hl), 3)
 
+    def test_gamescope_exit_prefers_specific_xio_error(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        error = 'XIO:  fatal IO error 110 (Connection timed out) on X server ":2"'
+        exit_line = "=== VIctory Play (gamescope) exited with code 134 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([error, exit_line]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(error, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+        self.assertIn(error, query["body"][0])
+
+    def test_gamescope_exit_only_remains_reportable(self) -> None:
+        from victory_launcher.core.diagnostics import DiagnosticReport
+
+        exit_line = "=== VIctory Play (gamescope) exited with code 134 ==="
+        report = DiagnosticReport(text="", highlights=find_highlights([exit_line]))
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(
+            build_issue_url(report, filename="r.txt")
+        ).query)
+        self.assertIn(exit_line, query["title"][0])
+        self.assertIn(exit_line, query["body"][0])
+
     def test_drm_registration_is_not_a_crash(self) -> None:
         benign = "kernel: amdgpu: [drm] Registered 4 planes with drm panic"
         actual = "kernel: Kernel panic - not syncing: fatal exception"
