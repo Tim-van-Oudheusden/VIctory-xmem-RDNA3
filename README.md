@@ -609,6 +609,7 @@ Swap `VICTORY_BENCH=nort` for ray tracing off.
 | `VICTORY_FRAME_INTERVAL_MS=33` | Frame pacing: `33` caps at about 30 fps for steadier frame times, `10` leaves the frame rate uncapped here |
 | `VICTORY_BVH_BUILDER=0` | No ray tracing |
 | `VICTORY_HW_RT=0` | Force software ray tracing fallback (default `1`: DXR 1.1 hardware ray tracing on RDNA 2/3/4, with automatic software fallback if the GPU lacks DXR 1.1; see [docs/HWRT.md](docs/HWRT.md)) |
+| `VICTORY_HW_RT_GPU_DECODE=0` | Disable GPU compute decoding of Quant24 vertex buffers and rehydrated meshlet index buffers in HWRT (default `1`: runs `decode_quant24` and `decode_meshlet_ib` on the GPU, falling back to CPU decode if disabled) |
 | `VICTORY_BVH_HARDWARE=0` | Software ray tracing without the card's own node test |
 | `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
 | `VICTORY_WEATHER=game\|fix\|varied` | Optional weather fixes for build 1.0.2.1. `game` (default) leaves stock weather untouched; `fix` repairs the title's 3 schedule bugs in place while preserving story and seasons (PengVIn `#1209`); `varied` cycles all weather types on the game clock (Darner / VI-Patch). Restart required; ignored for benchmark runs/routes. |

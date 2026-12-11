@@ -6248,3 +6248,48 @@ Measured directly with `RADV_DEBUG=nosmemmitigation,shaderstats,nocache` across 
   - Heavy buckets: `6–8k` **`48.02 vs 47.92 fps`** (`-0.09 ms`), `8–10k` **`43.81 vs 43.71 fps`** (`-0.06 ms`), `>50 ms` **`2 vs 3`**, `>100 ms` `0`, UM `a map` hold **`22.0 vs 80.7 ms`**; raw `46.8 vs 50.3 fps` due to `+365` higher mean draws (`7,233 vs 6,868`, 1 vs 3 interior `<4k` windows).
 - **`texture_late` (warm RT, go → end):** `written_to_shown` `35.63 ms` (`787,825` slots, `9` `>50 ms`; `17.62 ms` / `3` `>50 ms` on first run), `new_texture` `29.75 ms` (`0` `>50 ms`), `sharper_level` `29.16 ms` (`0` `>50 ms`); `picked_textures` maxes `touch_wait=0.0`, `settle=0.0`, `page_move=0.0`; spotless screenshots across all 3 runs.
 - **What the expectation got wrong:** Expected a uniform `-0.2 to -0.5 ms` gain across all draw counts; instead low-draw interior/sky windows (`2–6k`, where `prep` variance dominates and cubemaps/Hi-Z are light) stayed flat (leaving overall draws-normalized @ 6.5k within noise at `20.92 vs 20.85 ms`), while heavy exterior GPU-bound windows (`6–12k` draws) delivered the expected improvement (**`-0.14 ms` in `6–8k`, `-0.28 ms` in `8–10k`, `-1.07 ms` in `10–12k`**, raising worst-10% windows `+1.1 to +2.0 fps`, `0.1%` low `+1.2 to +1.8 fps`, and median frame time `-0.2 ms` across both 6-min RT runs). Also confirmed on live RDNA3 silicon that seamless cubemap hardware sampling (`SQ_RSRC_IMG_CUBE`, `DISABLE_CUBE_WRAP=0`) uses isotropic LOD even with `image_sample_d`, so `RADV.cube_raw`'s win comes from eliminating `cube_direction` + `nir_cube_amd` + `getDimensions`/`sqrt`/`log2` (~374 insts/shader) and restoring cube-array parity.
+
+---
+
+## Wave 4: HWRT GPU Compute Decode (Quant24 & Rehydrate Meshlet IBs) & FG 4.x Provider Discovery (`feat/wave4-hwrt-gpu-runtime`)
+
+### What Changed
+
+1. **RADV preamble teardown hardening (`6c80f903`, `patches/mesa.patch`, zero `RADV_BUILD_ID` bump):**
+   - `radv_update_preamble_cs()` previously destroyed replaced preamble command streams (`initial_full_flush_preamble_cs`, `initial_preamble_cs`, `continue_preamble_cs`) and replaced scratch/ring/descriptor BOs while prior submissions were still in flight on the queue. With `ws->ib_cache`, live `VM_ALWAYS_VALID` preamble IB BOs could be recycled and overwritten while the GPU CP was fetching them (causing intermittent `0x887A0005` hangs without a GPUVM fault). Added `ws->ctx_wait_idle()` (including gang leader IP when updating a follower) only when replacing existing preambles or ring BOs.
+2. **GPU compute `decode_quant24` and `decode_meshlet_ib` (`crates/victory-gpu/src/hwrt.rs`, `VICTORY_HW_RT_GPU_DECODE=1` default-on):**
+   - Added `decode_quant24` and `decode_meshlet_ib` compute entry points inside `SANITIZE_HLSL`, sharing `sanitize_root`, `SanitizeBind`, the `ensure_inputs_synced()` pre-sanitize UAV barrier, and the coalesced `rtas_pre_build_barrier()`.
+   - **`decode_quant24`:** reads the 32-byte `[bias, swizzle, scale]` header and packed 24-24-16 vertices directly from title memory (zero CPU read, zero `stage` upload copy), unpacks with exact `mad` + swizzle + NaN/Inf/Far classification into `g_counts`, and writes `R32G32B32_FLOAT` into leased device-local `work` VRAM. Handles 100% of aligned Quant24 vertex buffers (`186,771` in 6 min; CPU fallback for unaligned strides).
+   - **`decode_meshlet_ib` (hybrid policy):** decodes one-shot rehydrated static-world meshlet index buffers (`b.is_rehydrate == true`, `99,726` in 6 min) directly on the GPU with fused OOB vertex clamping into `g_counts[0]`, while retaining `DecodedCache` (`cached_meshlet_ib`, compact `R16_UINT`, `~88%` hit rate / `670k` hits) for recurring non-rehydrate skinned meshlet IBs.
+3. **FidelityFX Frame Generation 4.x provider discovery (`crates/victory-gpu/src/framegen.rs`):**
+   - Updated `find_provider` calls in `framegen::load()` to prefer `b"4."` providers with automatic fallback to `b"3."`.
+
+### Offline & Live Silicon Verification
+
+- `victory-gpu` under Wine: **`635 / 635` passed (`0` failed)**, including two new live RX 7900 XT parity tests (`decode_quant24_gpu_matches_cpu_bit_for_bit` across swizzles `0/1/2`, strides `8/12/16`, biases `0/4/8/12`, NaN/Inf/Far; `decode_meshlet_ib_gpu_matches_cpu_bit_for_bit` across multi-meshlet packed tris, winding flips, biases `0/4/8/12`, and OOB clamping) plus live UM card tests (`pages_move_between_ram_and_card_with_their_bytes` and `concurrent_striped_alias_map_unmap_and_moves`).
+
+### Measured Runs (RX 7900 XT 20 GB, 2560×1440 FSR 4 Quality, BuildWatch 6-min RT `downtown`, `BENCH_NO_RESTART=1`)
+
+- **Pre-run expectation `[inference]`:** Move Quant24 VBs and meshlet IBs onto GPU compute to cut CPU `BLAS prep` substantially, drop `4,203 MB` CPU staging traffic, improve 1%/0.1% lows and `>50 ms` hitches, keep `0` HWRT losses, and hold or improve draws-normalized frame time.
+- **A/B result on recurring skinned meshlet IBs (`20261211-052911` all-GPU vs `20261211-054045` hybrid):**
+  - Decoding *all* meshlet IBs on GPU (`20261211-052911`, `play-wave4-bench-rt-6m.log`, `samples-20261211-052911.csv`) cut `BLAS prep` to `5,274 ms` and dropped CPU staging to `5 MB` (`0.3 MiB` cache), raising 1%/0.1% lows (`31.4 / 22.9`) and cutting `>50 ms` hitches `16 → 5`, **but** running `882,514` `decode_meshlet_ib` dispatches with 2× larger `R32_UINT` outputs forced `+2,596` extra 4 MiB lease buffers (`3,885 → 6,481`) and regressed draws-normalized frame time by `+0.42 ms` (`20.90 → 21.32 ms @6.5k`).
+  - Switching to the **hybrid policy** (`20261211-054045`, `play-wave4-hybrid-rt-6m.log`, `samples-20261211-054045.csv`, all Quant24 VBs + rehydrate meshlet IBs on GPU, recurring skinned meshlet IBs on `DecodedCache`) eliminated the lease explosion (`4,009` vs `3,885`), recovered normalized frame time, and delivered large tail-low and hitch wins:
+
+| Metric | Wave 3 warm (`20261211-044431`) | Wave 4 all-GPU (`20261211-052911`) | Wave 4 hybrid (`20261211-054045`) | Hybrid vs Wave 3 |
+| --- | ---: | ---: | ---: | ---: |
+| Raw avg FPS / median ms | 48.8 / 20.3 ms | 47.1 / 21.3 ms | **48.9 / 20.5 ms** | **+0.1 FPS** / +0.2 ms |
+| Draws-norm @ 6.5k (67w) | 20.90 ms (`47.84 fps`) | 21.32 ms (`46.90 fps`) | **20.97 ms (`47.69 fps`)** | +0.07 ms (within noise) |
+| **1% / 0.1% low FPS** | 30.9 / 21.2 | 31.4 / 22.9 | **32.3 / 22.9** | **+1.4 / +1.7 FPS** |
+| **Min equiv / Lowest 1s FPS** | 12.2 / 31.9 | 11.8 / 31.3 | **13.7 / 35.3** | **+1.5 / +3.4 FPS** |
+| **p99 / Longest spike ms** | 32.4 / 81.7 ms | 31.9 / 84.7 ms | **30.9 / 72.8 ms** | **-1.5 / -8.9 ms** |
+| **Frames `>50 ms` / `>100 ms`** | `16 / 0` | `5 / 0` | **`8 / 0`** | **`-50%` hitches (`-8`)** |
+| **`BLAS prep` CPU time** | 11,241 ms | 5,274 ms | **6,364 ms** | **`-4,877 ms (-43.4%)`** |
+| **CPU staged decode MB** | 4,203 MB | 5 MB | **499 MB** | **`-3,704 MB (-88.1%)`** |
+| Quant24 VB (CPU / GPU) | 196,309 / 0 | 0 / 188,362 | **0 / 186,771** | **100% GPU** |
+| Meshlet IB (CPU / GPU) | 189,439 / 0 | 98 / 882,514 | **80,757 / 99,726** | **100% rehydrates GPU** |
+| Build memory leases | 3,885 (4,701 MB) | 6,481 (6,016 MB) | **4,009 (4,934 MB)** | Flat |
+| HWRT structure memory | 1,035 MB | 1,020 MB | **943 MB** | **-92 MB** |
+| HWRT losses (clamped tris) | 0 (0) | 0 (0) | **0 (0)** (`77.61M` BLAS) | Parity |
+
+- **What the expectation got wrong:** Expected all-GPU meshlet IB decoding to outperform `DecodedCache` outright; live measurement proved that for recurring skinned meshlets (~88% cache hit rate), keeping compact `R16_UINT` hits in `DecodedCache` avoids 600k+/run GPU dispatches and `+2,596` extra 4 MiB lease allocations. With the hybrid split, `BLAS prep` still drops `-43.4%`, CPU staging drops `-88.1%`, 1%/0.1% lows jump `+1.4/+1.7 FPS`, lowest 1 s jumps `+3.4 FPS`, p99 drops `-1.5 ms`, longest spike drops `-8.9 ms`, `>50 ms` hitches halve (`16 → 8`), HWRT structure memory drops `-92 MB`, and `0` HWRT losses occur across `77.61M` BLAS lookups with a spotless screenshot.
+

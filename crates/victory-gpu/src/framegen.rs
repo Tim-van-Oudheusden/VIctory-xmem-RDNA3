@@ -409,10 +409,12 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
             destroy: std::mem::transmute::<*const c_void, DestroyFn>(find(c"ffxDestroyContext")?),
             configure: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxConfigure")?),
             dispatch: std::mem::transmute::<*const c_void, CallFn>(find(c"ffxDispatch")?),
-            generator: find_provider(query, CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 provider")?,
-            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3.")
-                .ok_or("no built-in Frame Generation 3 swap chain provider")?,
+            generator: find_provider(query, CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 provider")?,
+            swapchain: find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"4.")
+                .or_else(|| find_provider(query, SWAPCHAIN_CREATE, null_mut(), b"3."))
+                .ok_or("no built-in Frame Generation 4 or 3 swap chain provider")?,
             query,
         }
     };
