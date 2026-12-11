@@ -9279,7 +9279,8 @@ fn set_hdr_space(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT) {
                 space = space.0,
                 support,
                 "HDR: the swap chain cannot present this colour space (it needs an HDR-capable \
-                 surface, e.g. gamescope --hdr-enabled): presented as SDR"
+                 surface, e.g. VICTORY_WAYLAND=1 on an HDR desktop or gamescope --hdr-enabled): \
+                 presented as SDR"
             );
             return;
         }
@@ -9936,13 +9937,45 @@ mod present_status_tests {
     }
 }
 
+fn blend_mode(
+    target_format: DXGI_FORMAT,
+    hdr_enabled: bool,
+    over_cs: u32,
+    over_format: DXGI_FORMAT,
+) -> crate::compose::BlendMode {
+    if !hdr_enabled {
+        return crate::compose::BlendMode::Sdr;
+    }
+    let over_is_hdr10 = over_cs == crate::queue::COLOR_SPACE_HDR10_PQ
+        || (over_cs == 0 && over_format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    match target_format {
+        DXGI_FORMAT_R10G10B10A2_UNORM => {
+            if over_is_hdr10 {
+                crate::compose::BlendMode::Hdr10HdrUi
+            } else {
+                crate::compose::BlendMode::Hdr10SdrUi
+            }
+        }
+        DXGI_FORMAT_R16G16B16A16_FLOAT => {
+            if over_cs == crate::queue::COLOR_SPACE_SCRGB_LINEAR
+                || (over_cs == 0 && over_format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+            {
+                crate::compose::BlendMode::Sdr
+            } else {
+                crate::compose::BlendMode::ScRgbSdrUi
+            }
+        }
+        _ => crate::compose::BlendMode::Sdr,
+    }
+}
+
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
     #[allow(dead_code)]
     pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
-        self.present_planes(texture, state, None, frame)
+        self.present_planes(texture, state, 0, None, frame)
     }
 
     /// Shows `texture`, optionally alpha-compositing a second `overlay` plane
@@ -9951,12 +9984,13 @@ impl Host {
         &self,
         texture: &ID3D12Resource,
         state: u32,
-        overlay: Option<(&ID3D12Resource, u32)>,
+        scene_cs: u32,
+        overlay: Option<(&ID3D12Resource, u32, u32)>,
         frame: u64,
     ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let planes = overlay.and_then(|(over, over_state)| {
+        let planes = overlay.and_then(|(over, over_state, over_cs)| {
             // SAFETY: a live overlay resource.
             let over_desc = unsafe { over.GetDesc() };
             Some((
@@ -9964,16 +9998,16 @@ impl Host {
                 D3D12_RESOURCE_STATES(over_state as i32),
                 crate::compose::view(&desc)?,
                 crate::compose::view(&over_desc)?,
+                over_cs,
             ))
         });
-        let format = if planes.is_some() {
-            DXGI_FORMAT_R8G8B8A8_UNORM
-        } else {
-            let Some(format) = swap_format(desc.Format) else {
+        let format = match swap_format(desc.Format) {
+            Some(format) => format,
+            None if planes.is_some() => DXGI_FORMAT_R8G8B8A8_UNORM,
+            None => {
                 tracing::warn!(format = desc.Format.0, "cannot present this format");
                 return None;
-            };
-            format
+            }
         };
         let (width, height) = (desc.Width as u32, desc.Height);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
@@ -10017,7 +10051,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, scene_cs, None, frame);
                 }
             }
         }
@@ -10117,7 +10151,7 @@ impl Host {
                 Err(e) => {
                     tracing::warn!(error = %e, "two-plane composer not made after resize; showing base plane only");
                     drop(presenter);
-                    return self.present_planes(texture, state_u32, None, frame);
+                    return self.present_planes(texture, state_u32, scene_cs, None, frame);
                 }
             }
         }
@@ -10215,7 +10249,7 @@ impl Host {
                 fg.set_ui(ui.as_ref());
             }
             let planes = planes.filter(|_| ui.is_none());
-            let composed = if let Some((over, over_state, base_fmt, over_fmt)) = planes {
+            let composed = if let Some((over, over_state, base_fmt, over_fmt, over_cs)) = planes {
                 copy.keep(over);
                 if let Some(composer) = p.composer.as_mut() {
                     let mut pre = Vec::with_capacity(3);
@@ -10240,6 +10274,7 @@ impl Host {
                     ));
                     list.ResourceBarrier(&pre);
                     let compose_slot = slot.map_or(0, |i| i + 1);
+                    let mode = blend_mode(format, hdr(), over_cs, over_fmt);
                     if let Err(err) = composer.record(
                         self,
                         compose_slot,
@@ -10248,12 +10283,13 @@ impl Host {
                         &back,
                         (back_width, back_height),
                         frame_rect,
+                        mode,
                     ) {
                         copy.close();
                         drop(back);
                         drop(presenter);
                         tracing::warn!(%err, "could not record display composite; presenting the base plane");
-                        return self.present_planes(texture, state_u32, None, frame);
+                        return self.present_planes(texture, state_u32, scene_cs, None, frame);
                     }
                     static ONCE: std::sync::atomic::AtomicBool =
                         std::sync::atomic::AtomicBool::new(false);
@@ -10263,7 +10299,11 @@ impl Host {
                             width,
                             height,
                             base_format = base_fmt.0,
+                            scene_cs,
                             overlay_format = over_fmt.0,
+                            over_cs,
+                            swap_format = format.0,
+                            blend = ?mode,
                             "display output: compositing two planes (overlay active)"
                         );
                     }
@@ -10537,6 +10577,7 @@ impl Host {
             D3D12_RESOURCE_STATES,
             DXGI_FORMAT,
             DXGI_FORMAT,
+            u32,
         )>,
         desc: &D3D12_RESOURCE_DESC,
         display: [u32; 2],
@@ -10671,7 +10712,7 @@ impl Host {
                 }
                 list.ResourceBarrier(&pre);
                 let drawn = match (scene_over, scene_view) {
-                    (Some((over, _, base, over_format)), _) => composer.record(
+                    (Some((over, _, base, over_format, over_cs)), _) => composer.record(
                         self,
                         slot(0),
                         list,
@@ -10679,6 +10720,7 @@ impl Host {
                         &scene,
                         (display[0], display[1]),
                         rect_t,
+                        blend_mode(*format, hdr(), over_cs, over_format),
                     ),
                     (None, Some(view)) => composer.resample(
                         self,
@@ -10688,6 +10730,7 @@ impl Host {
                         &scene,
                         (display[0], display[1]),
                         rect_t,
+                        false,
                     ),
                     (None, None) => Err(windows::core::Error::empty()),
                 };
@@ -10725,6 +10768,7 @@ impl Host {
                 transition(&gen_back, present, target),
                 transition(&real, real_state, target),
             ]);
+            let ui_mode = blend_mode(fmt, hdr(), 0, fmt);
             let composed = [(&generated, &gen_back, slot(2)), (&scene, &real, slot(3))]
                 .into_iter()
                 .try_for_each(|(from, to, at)| {
@@ -10736,6 +10780,7 @@ impl Host {
                         to,
                         (display[0], display[1]),
                         full,
+                        ui_mode,
                     )
                 });
             list.ResourceBarrier(&[

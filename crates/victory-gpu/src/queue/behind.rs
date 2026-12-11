@@ -663,10 +663,10 @@ enum Job {
     /// A signal of the queue's.
     Signal(crate::fence::FenceRef, u64),
     Map(Box<dyn FnOnce() + Send>),
-    /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
+    /// A frame is shown: the base texture (and optional overlay plane), the states their lists leave them in, and their PresentX color spaces.
     Present(
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-        Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
+        Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
         super::Shown,
     ),
 }
@@ -982,7 +982,7 @@ impl Work for Job {
             Job::Map(apply) => apply(),
             Job::Signal(fence, value) => late_or_now_owned(fence, value),
             Job::Present(texture, overlay, shown) => {
-                if let Some((texture, state)) = texture {
+                if let Some((texture, state, color_space)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
                     let state = if state == u32::MAX {
@@ -990,15 +990,15 @@ impl Work for Job {
                     } else {
                         state
                     };
-                    let over = overlay.as_ref().map(|(ov, ov_state)| {
+                    let over = overlay.as_ref().map(|(ov, ov_state, ov_cs)| {
                         let st = if *ov_state == u32::MAX {
                             ov.state.load(Relaxed)
                         } else {
                             *ov_state
                         };
-                        (&ov.texture, st)
+                        (&ov.texture, st, *ov_cs)
                     });
-                    super::show_planes(&texture.texture, state, over, shown);
+                    super::show_planes(&texture.texture, state, color_space, over, shown);
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
@@ -1279,8 +1279,8 @@ pub(super) fn wait(this: This, fence: This, value: u64) {
 /// far leave it in.
 pub(super) fn present(
     this: This,
-    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
-    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
+    texture: Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
+    overlay: Option<(std::sync::Arc<crate::resource::HostTexture>, u32, u32)>,
     shown: super::Shown,
 ) {
     QUEUED.fetch_add(1, Relaxed);

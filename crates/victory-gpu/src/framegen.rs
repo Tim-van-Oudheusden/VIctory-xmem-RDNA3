@@ -2027,6 +2027,9 @@ impl Presentation {
             }
             // SAFETY: an open list; both textures live through it.
             unsafe { list.list.ResourceBarrier(&before) };
+            let sdr_to_pq = self.format == DXGI_FORMAT_R10G10B10A2_UNORM
+                && crate::host::hdr()
+                && !is_hdr(view);
             let drawn = composer.resample(
                 host,
                 slot,
@@ -2035,6 +2038,7 @@ impl Presentation {
                 &own,
                 (display[0], display[1]),
                 (rect[0], rect[1], rect[2], rect[3]),
+                sdr_to_pq,
             );
             // SAFETY: as above; the states return whether or not it was drawn.
             unsafe { list.list.ResourceBarrier(&after) };
