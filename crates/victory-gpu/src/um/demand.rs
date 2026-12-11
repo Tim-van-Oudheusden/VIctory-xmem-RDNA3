@@ -41,6 +41,46 @@ const MAX_BATCH_CHUNKS: usize = 64;
 const COLD: u8 = 0;
 const WANTED: u8 = 1;
 const ON_CARD: u8 = 2;
+const DEMOTE: u8 = 3;
+const STREAMING: u8 = 4;
+
+/// Per-chunk CPU-write / GPU-demand provenance in [`DemandPool::writes`]:
+/// - bits `0..=1`: post-GPU-demand CPU write generations (`0..=3`)
+/// - bit `2`: chunk has been requested by the GPU (`demand::want`) since open
+///   or last CPU write generation.
+const WRITES_MASK: u8 = 0x03;
+const SEEN_GPU: u8 = 0x04;
+
+#[cfg(test)]
+static ADAPTIVE_WC_ON: AtomicBool = AtomicBool::new(true);
+
+#[inline]
+fn adaptive_wc_on() -> bool {
+    #[cfg(test)]
+    {
+        ADAPTIVE_WC_ON.load(Ordering::Acquire)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_adaptive_wc(on: bool) {
+    ADAPTIVE_WC_ON.store(on, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(super) fn test_stats() -> [u64; 5] {
+    [
+        PROMOTED_CHUNKS.load(Ordering::Relaxed),
+        DEMOTED_CHUNKS.load(Ordering::Relaxed),
+        SETTLED_RAM_CHUNKS.load(Ordering::Relaxed),
+        LIVE_VRAM.load(Ordering::Relaxed),
+        MOVE_US.load(Ordering::Relaxed),
+    ]
+}
 
 /// `DemandPool::holds` high bit: chunk is currently being moved to VRAM.
 const MOVING: u32 = 1 << 31;
@@ -134,6 +174,9 @@ struct DemandPool {
     grain_shift: u32,
     chunks: usize,
     state: Box<[AtomicU8]>,
+    /// Per chunk: CPU write / GPU demand provenance (`WRITES_MASK` + `SEEN_GPU`)
+    /// so streaming WC buffers stay in RAM while static WC buffers promote.
+    writes: Box<[AtomicU8]>,
     /// Per chunk: `MOVING` while a promotion copy is under way, and
     /// below that how many [`WindowHold`]s currently access the pool window.
     holds: Box<[AtomicU32]>,
@@ -150,7 +193,8 @@ impl DemandPool {
     fn card_bytes(&self) -> u64 {
         let mut total = 0u64;
         for c in 0..self.chunks {
-            if self.state[c].load(Ordering::Relaxed) == ON_CARD {
+            let st = self.state[c].load(Ordering::Relaxed);
+            if st == ON_CARD || st == DEMOTE {
                 total += self.chunk_bytes(c);
             }
         }
@@ -177,6 +221,9 @@ static WAKE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
 
 static PROMOTED_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static PROMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static DEMOTED_CHUNKS: AtomicU64 = AtomicU64::new(0);
+static DEMOTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static SETTLED_RAM_CHUNKS: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_WATCH: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_HOLD: AtomicU64 = AtomicU64::new(0);
 static FAILED_MOVES: AtomicU64 = AtomicU64::new(0);
@@ -308,7 +355,10 @@ fn window_range_on_card(
     }
     let first = offset >> grain_shift;
     let end = offset.saturating_add(len).div_ceil(grain).min(state.len());
-    (first..end).any(|c| state[c].load(Ordering::Acquire) == ON_CARD)
+    (first..end).any(|c| {
+        let st = state[c].load(Ordering::Acquire);
+        st == ON_CARD || st == DEMOTE
+    })
 }
 
 pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {
@@ -327,6 +377,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, grain: usize) {
         grain_shift: grain.trailing_zeros(),
         chunks,
         state: (0..chunks).map(|_| AtomicU8::new(COLD)).collect(),
+        writes: (0..chunks).map(|_| AtomicU8::new(0)).collect(),
         holds: (0..chunks).map(|_| AtomicU32::new(0)).collect(),
         views: Mutex::new(vec![ChunkViews::default(); chunks]),
     });
@@ -396,10 +447,13 @@ pub(super) fn shown(id: usize, offset: u64, len: usize, at: usize) {
         views[chunk].insert(page_at);
         let tag = prefix | (chunk as u32);
         FORWARD[page].store(tag, Ordering::Release);
-        if pool.state[chunk].load(Ordering::Acquire) == ON_CARD {
+        let st = pool.state[chunk].load(Ordering::Acquire);
+        if st == ON_CARD || st == DEMOTE {
             ASKED[page / 64].fetch_or(1 << (page % 64), Ordering::Relaxed);
             mark_vram(page_at, K64, true);
             mark(&CARD, page_at, K64, true);
+        } else if st == STREAMING {
+            ASKED[page / 64].fetch_or(1 << (page % 64), Ordering::Relaxed);
         } else {
             ASKED[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
         }
@@ -443,6 +497,120 @@ pub(super) fn hidden(id: usize, offset: u64, len: usize, at: usize) {
     }
 }
 
+fn clear_asked_for_chunk(pool: &DemandPool, chunk: usize) {
+    if chunk >= pool.chunks {
+        return;
+    }
+    let expected = (((pool.id as u32) + 1) << 24) | (chunk as u32);
+    let views = pool.views.lock().unwrap_or_else(|e| e.into_inner())[chunk].to_vec();
+    for v in views {
+        let page = v >> 16;
+        if page < PAGES && FORWARD[page].load(Ordering::Acquire) == expected {
+            ASKED[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+        }
+    }
+}
+
+fn note_cpu_write(pool: &DemandPool, chunk: usize) {
+    if !adaptive_wc_on() || chunk >= pool.chunks {
+        return;
+    }
+    let st = pool.state[chunk].load(Ordering::Acquire);
+    if st == STREAMING || st == DEMOTE {
+        return;
+    }
+    if st == COLD || st == WANTED {
+        let cur = pool.writes[chunk].load(Ordering::Acquire);
+        if cur & SEEN_GPU != 0 {
+            if pool.state[chunk]
+                .compare_exchange(st, STREAMING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                SETTLED_RAM_CHUNKS.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if cur & WRITES_MASK == 0 {
+            let _ = pool.writes[chunk].compare_exchange(
+                cur,
+                cur | 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        }
+        return;
+    }
+    if st != ON_CARD {
+        return;
+    }
+    let acc = &pool.writes[chunk];
+    let mut cur = acc.load(Ordering::Acquire);
+    loop {
+        if cur & SEEN_GPU == 0 {
+            return;
+        }
+        let n = (cur & WRITES_MASK).saturating_add(1).min(3);
+        let next = n;
+        match acc.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => {
+                if n >= 2 {
+                    if pool.state[chunk]
+                        .compare_exchange(ON_CARD, DEMOTE, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        wake();
+                    }
+                } else {
+                    clear_asked_for_chunk(pool, chunk);
+                }
+                return;
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+pub(super) fn window_written(window: usize, len: usize) {
+    if !ACTIVE.load(Ordering::Relaxed) || !adaptive_wc_on() {
+        return;
+    }
+    let pool = POOLS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .flatten()
+        .find(|p| (p.window..p.window + p.bytes as usize).contains(&window))
+        .cloned();
+    let Some(pool) = pool else {
+        return;
+    };
+    let first = (window - pool.window) >> pool.grain_shift;
+    let end = (window + len.max(1) - pool.window)
+        .div_ceil(pool.grain)
+        .min(pool.chunks);
+    for c in first..end {
+        note_cpu_write(&pool, c);
+    }
+}
+
+pub(super) fn cpu_touched(at: usize) {
+    if !ACTIVE.load(Ordering::Relaxed) || !adaptive_wc_on() || at >= SPACE.1 {
+        return;
+    }
+    let tag = FORWARD[at >> 16].load(Ordering::Acquire);
+    if tag == 0 {
+        return;
+    }
+    let id = ((tag >> 24) as usize).wrapping_sub(1);
+    let chunk = (tag & 0x00ff_ffff) as usize;
+    let pool = POOLS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(id)
+        .and_then(|p| p.as_ref().cloned());
+    if let Some(pool) = pool {
+        note_cpu_write(&pool, chunk);
+    }
+}
+
 /// Marks every demand-pool 2 MiB chunk overlapping `[at, at + len)` for
 /// one-time promotion from GTT to 2 MiB-aligned VRAM. Lock-free on repeated
 /// calls (~1 ns when already requested or outside `1w`/`5w`).
@@ -481,12 +649,21 @@ pub(crate) fn want(at: usize, len: usize) {
                 &cached.as_ref().unwrap().1
             }
         };
-        if chunk < pool.chunks
-            && pool.state[chunk]
-                .compare_exchange(COLD, WANTED, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            woke = true;
+        if chunk < pool.chunks {
+            let st = pool.state[chunk].load(Ordering::Acquire);
+            if st == STREAMING {
+                continue;
+            }
+            if adaptive_wc_on() {
+                pool.writes[chunk].fetch_or(SEEN_GPU, Ordering::AcqRel);
+            }
+            if st == COLD
+                && pool.state[chunk]
+                    .compare_exchange(COLD, WANTED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                woke = true;
+            }
         }
     }
     if woke {
@@ -520,9 +697,117 @@ pub(crate) fn want_bounded(at: usize) {
     want(at, len);
 }
 
-/// Promotes queued `WANTED` 2 MiB chunks to 2 MiB-aligned VRAM in bounded
-/// batches. Returns `true` if any `WANTED` chunks remain deferred (e.g.
-/// waiting on a transient `watch::retire` guard or `WindowHold`).
+fn prepare_chunk_batch(
+    pools: &[Arc<DemandPool>],
+    target_state: u8,
+    check_room: bool,
+    room: u64,
+    any_deferred: &mut bool,
+) -> (Vec<(Arc<DemandPool>, usize, u64, Vec<usize>, Vec<usize>)>, Vec<[u64; 3]>, bool) {
+    let mut ready: Vec<(Arc<DemandPool>, usize, u64, Vec<usize>, Vec<usize>)> = Vec::new();
+    let mut planned_bytes = 0u64;
+    let mut more = false;
+
+    'collect: for pool in pools {
+        for c in 0..pool.chunks {
+            if pool.state[c].load(Ordering::Acquire) != target_state {
+                continue;
+            }
+            if ready.len() >= MAX_BATCH_CHUNKS || planned_bytes >= MAX_BATCH_BYTES {
+                more = true;
+                break 'collect;
+            }
+            let bytes = pool.chunk_bytes(c);
+            if check_room && !chunk_fits(LIVE_VRAM.load(Ordering::Relaxed), planned_bytes, bytes, room)
+            {
+                *any_deferred = true;
+                continue;
+            }
+            // Claim the chunk against concurrent `WindowHold`s.
+            if pool.holds[c]
+                .compare_exchange(0, MOVING, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                DEFERRED_HOLD.fetch_add(1, Ordering::Relaxed);
+                *any_deferred = true;
+                continue;
+            }
+            let mut views: Vec<usize> =
+                pool.views.lock().unwrap_or_else(|e| e.into_inner())[c].to_vec();
+            for &v in &views {
+                let _ = crate::watch::retire_guarded(v);
+            }
+            let mut begun = Vec::with_capacity(views.len());
+            let mut ok = true;
+            let chunk_pages = (bytes as usize) >> 16;
+            if pool.grain > K64 && !views.is_empty() {
+                views.sort_unstable();
+                let first_at = views[0];
+                let contiguous = views.len() == chunk_pages
+                    && views.last() == Some(&(first_at + (chunk_pages - 1) * K64));
+                if contiguous {
+                    match lazy::moving_begin_chunk(first_at, chunk_pages, pool.id) {
+                        lazy::Begin::Begun => begun.extend_from_slice(&views),
+                        lazy::Begin::NotBound => {}
+                        lazy::Begin::Busy => ok = false,
+                    }
+                } else {
+                    for &v in &views {
+                        match lazy::moving_begin_for(v, pool.id) {
+                            lazy::Begin::Begun => begun.push(v),
+                            lazy::Begin::NotBound => {}
+                            lazy::Begin::Busy => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &v in &views {
+                    match lazy::moving_begin_for(v, pool.id) {
+                        lazy::Begin::Begun => begun.push(v),
+                        lazy::Begin::NotBound => {}
+                        lazy::Begin::Busy => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                for v in begun {
+                    lazy::moving_end(v);
+                }
+                release_hold(pool, c);
+                DEFERRED_WATCH.fetch_add(1, Ordering::Relaxed);
+                *any_deferred = true;
+                continue;
+            }
+            planned_bytes += bytes;
+            ready.push((pool.clone(), c, bytes, views, begun));
+        }
+    }
+
+    let mut runs: Vec<[u64; 3]> = Vec::with_capacity(ready.len());
+    for (pool, c, bytes, _, _) in &ready {
+        let win = pool.window as u64;
+        let off = (*c as u64) * pool.grain as u64;
+        if let Some(last) = runs.last_mut()
+            && last[0] == win
+            && last[1] + last[2] == off
+        {
+            last[2] += *bytes;
+        } else {
+            runs.push([win, off, *bytes]);
+        }
+    }
+    (ready, runs, more)
+}
+
+/// Promotes queued `WANTED` 2 MiB chunks to 2 MiB-aligned VRAM (and first
+/// demotes any `DEMOTE` streaming WC chunks back to system RAM) in bounded
+/// batches. Returns `true` if any chunks remain deferred.
 fn promote_pass() -> bool {
     let _guard = PROMOTING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(um) = get() else {
@@ -543,115 +828,67 @@ fn promote_pass() -> bool {
         if pools.is_empty() {
             return false;
         }
-        let mut ready: Vec<(Arc<DemandPool>, usize, u64, Vec<usize>, Vec<usize>)> = Vec::new();
-        let mut planned_bytes = 0u64;
-        let mut more_wanted = false;
 
-        'collect: for pool in &pools {
-            for c in 0..pool.chunks {
-                if pool.state[c].load(Ordering::Acquire) != WANTED {
-                    continue;
-                }
-                if ready.len() >= MAX_BATCH_CHUNKS || planned_bytes >= MAX_BATCH_BYTES {
-                    more_wanted = true;
-                    break 'collect;
-                }
-                let bytes = pool.chunk_bytes(c);
-                let live = LIVE_VRAM.load(Ordering::Relaxed);
-                if !chunk_fits(live, planned_bytes, bytes, room) {
-                    any_deferred = true;
-                    continue;
-                }
-                // Claim the chunk against concurrent `WindowHold`s.
-                if pool.holds[c]
-                    .compare_exchange(0, MOVING, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    DEFERRED_HOLD.fetch_add(1, Ordering::Relaxed);
-                    any_deferred = true;
-                    continue;
-                }
-                let mut views: Vec<usize> =
-                    pool.views.lock().unwrap_or_else(|e| e.into_inner())[c].to_vec();
-                for &v in &views {
-                    let _ = crate::watch::retire_guarded(v);
-                }
-                let mut begun = Vec::with_capacity(views.len());
-                let mut ok = true;
-                let chunk_pages = (bytes as usize) >> 16;
-                if pool.grain > K64 && !views.is_empty() {
-                    views.sort_unstable();
-                    let first_at = views[0];
-                    let contiguous = views.len() == chunk_pages
-                        && views.last() == Some(&(first_at + (chunk_pages - 1) * K64));
-                    if contiguous {
-                        match lazy::moving_begin_chunk(first_at, chunk_pages, pool.id) {
-                            lazy::Begin::Begun => begun.extend_from_slice(&views),
-                            lazy::Begin::NotBound => {}
-                            lazy::Begin::Busy => ok = false,
-                        }
-                    } else {
-                        for &v in &views {
-                            match lazy::moving_begin_for(v, pool.id) {
-                                lazy::Begin::Begun => begun.push(v),
-                                lazy::Begin::NotBound => {}
-                                lazy::Begin::Busy => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
+        // Phase 1: demote proven streaming WC chunks back to RAM before
+        // checking VRAM headroom for newly wanted static chunks.
+        let (demote_ready, demote_runs, more_demote) =
+            prepare_chunk_batch(&pools, DEMOTE, false, room, &mut any_deferred);
+        if !demote_ready.is_empty() {
+            let started = Instant::now();
+            let moved = um.place_runs(&demote_runs, false, true) && um.settle();
+            MOVE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            if moved {
+                for (pool, c, bytes, views, begun) in demote_ready {
+                    pool.state[c].store(STREAMING, Ordering::Release);
+                    LIVE_VRAM.fetch_sub(bytes, Ordering::Relaxed);
+                    DEMOTED_CHUNKS.fetch_add(1, Ordering::Relaxed);
+                    DEMOTED_BYTES.fetch_add(bytes, Ordering::Relaxed);
+                    let expected = (((pool.id as u32) + 1) << 24) | (c as u32);
+                    for v in views {
+                        if FORWARD[v >> 16].load(Ordering::Acquire) == expected {
+                            mark_vram(v, K64, false);
+                            mark(&CARD, v, K64, false);
                         }
                     }
-                } else {
-                    for &v in &views {
-                        match lazy::moving_begin_for(v, pool.id) {
-                            lazy::Begin::Begun => begun.push(v),
-                            lazy::Begin::NotBound => {}
-                            lazy::Begin::Busy => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !ok {
                     for v in begun {
                         lazy::moving_end(v);
                     }
-                    release_hold(pool, c);
-                    DEFERRED_WATCH.fetch_add(1, Ordering::Relaxed);
-                    any_deferred = true;
-                    continue;
+                    release_hold(&pool, c);
                 }
-                planned_bytes += bytes;
-                ready.push((pool.clone(), c, bytes, views, begun));
+            } else {
+                FAILED_MOVES.fetch_add(demote_ready.len() as u64, Ordering::Relaxed);
+                for (pool, c, _, _, begun) in demote_ready {
+                    for v in begun {
+                        lazy::moving_end(v);
+                    }
+                    release_hold(&pool, c);
+                }
+                return true;
+            }
+            if more_demote {
+                continue;
             }
         }
 
+        // Phase 2: promote queued WANTED chunks to 2 MiB VRAM.
+        let (ready, runs, more_wanted) =
+            prepare_chunk_batch(&pools, WANTED, true, room, &mut any_deferred);
         if ready.is_empty() {
             return any_deferred;
         }
 
-        let mut runs: Vec<[u64; 3]> = Vec::with_capacity(ready.len());
-        for (pool, c, bytes, _, _) in &ready {
-            let win = pool.window as u64;
-            let off = (*c as u64) * pool.grain as u64;
-            if let Some(last) = runs.last_mut()
-                && last[0] == win
-                && last[1] + last[2] == off
-            {
-                last[2] += *bytes;
-            } else {
-                runs.push([win, off, *bytes]);
-            }
-        }
         let started = Instant::now();
         let moved = um.place_runs(&runs, true, true) && um.settle();
         MOVE_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 
         if moved {
             for (pool, c, bytes, views, begun) in ready {
-                pool.state[c].store(ON_CARD, Ordering::Release);
+                let _ = pool.state[c].compare_exchange(
+                    WANTED,
+                    ON_CARD,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
                 PROMOTED_CHUNKS.fetch_add(1, Ordering::Relaxed);
                 PROMOTED_BYTES.fetch_add(bytes, Ordering::Relaxed);
@@ -721,11 +958,14 @@ pub(super) fn line() -> Option<String> {
     }
     let saved = all_bytes.saturating_sub(on_bytes);
     Some(format!(
-        "demand VRAM pools: {} MB of {} MB on card ({} MB saved vs static); pools (on/all MB):{detail}; {} chunks promoted ({:.2} s moving, {} deferred watch, {} deferred hold, {} failed)",
+        "demand VRAM pools: {} MB of {} MB on card ({} MB saved vs static); pools (on/all MB):{detail}; {} chunks promoted, {} demoted ({} MB), {} streaming RAM ({:.2} s moving, {} deferred watch, {} deferred hold, {} failed)",
         on_bytes >> 20,
         all_bytes >> 20,
         saved >> 20,
         PROMOTED_CHUNKS.load(Ordering::Relaxed),
+        DEMOTED_CHUNKS.load(Ordering::Relaxed),
+        DEMOTED_BYTES.load(Ordering::Relaxed) >> 20,
+        SETTLED_RAM_CHUNKS.load(Ordering::Relaxed),
         MOVE_US.load(Ordering::Relaxed) as f64 / 1e6,
         DEFERRED_WATCH.load(Ordering::Relaxed),
         DEFERRED_HOLD.load(Ordering::Relaxed),
@@ -811,6 +1051,160 @@ mod tests {
         assert!(chunk_fits(501 * MIB, 0, CHUNK_2M as u64, room_8gb));
         assert!(chunk_fits(501 * MIB, GIB, CHUNK_2M as u64, room_8gb));
         assert!(!chunk_fits(501 * MIB, 1_536 * MIB, CHUNK_2M as u64, room_8gb));
+    }
+
+    struct DemandUnitFixture {
+        _guard: std::sync::MutexGuard<'static, ()>,
+        id: usize,
+        base_page: usize,
+        chunks: usize,
+        was_active: bool,
+        was_adaptive: bool,
+        pool: Arc<DemandPool>,
+    }
+
+    static DEMAND_UNIT_LOCK: Mutex<()> = Mutex::new(());
+
+    impl DemandUnitFixture {
+        fn new(chunks: usize) -> Self {
+            let guard = DEMAND_UNIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let was_adaptive = adaptive_wc_on();
+            set_adaptive_wc(true);
+            let was_active = ACTIVE.swap(true, Ordering::AcqRel);
+            let id = 250usize;
+            let grain = CHUNK_2M;
+            let base_page = (PAGES - 64) - chunks * (grain / K64);
+            let pool = Arc::new(DemandPool {
+                id,
+                window: 0x7100_0000_0000usize,
+                bytes: (chunks * grain) as u64,
+                grain,
+                grain_shift: grain.trailing_zeros(),
+                chunks,
+                state: (0..chunks).map(|_| AtomicU8::new(COLD)).collect(),
+                writes: (0..chunks).map(|_| AtomicU8::new(0)).collect(),
+                holds: (0..chunks).map(|_| AtomicU32::new(0)).collect(),
+                views: Mutex::new(vec![ChunkViews::default(); chunks]),
+            });
+            {
+                let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
+                if pools.len() <= id {
+                    pools.resize(id + 1, None);
+                }
+                assert!(pools[id].is_none());
+                pools[id] = Some(Arc::clone(&pool));
+            }
+            let prefix = ((id as u32) + 1) << 24;
+            let mut views = pool.views.lock().unwrap_or_else(|e| e.into_inner());
+            for c in 0..chunks {
+                for p in 0..(grain / K64) {
+                    let page = base_page + c * (grain / K64) + p;
+                    let page_at = page << 16;
+                    views[c].insert(page_at);
+                    FORWARD[page].store(prefix | c as u32, Ordering::Release);
+                    ASKED[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+                }
+            }
+            drop(views);
+            Self {
+                _guard: guard,
+                id,
+                base_page,
+                chunks,
+                was_active,
+                was_adaptive,
+                pool,
+            }
+        }
+
+        fn at(&self, chunk: usize) -> usize {
+            (self.base_page + chunk * (CHUNK_2M / K64)) << 16
+        }
+
+        fn win(&self, chunk: usize) -> usize {
+            self.pool.window + chunk * CHUNK_2M
+        }
+
+        fn is_asked(&self, chunk: usize) -> bool {
+            let page = self.base_page + chunk * (CHUNK_2M / K64);
+            ASKED[page / 64].load(Ordering::Acquire) & (1 << (page % 64)) != 0
+        }
+    }
+
+    impl Drop for DemandUnitFixture {
+        fn drop(&mut self) {
+            for c in 0..self.chunks {
+                for p in 0..(CHUNK_2M / K64) {
+                    let page = self.base_page + c * (CHUNK_2M / K64) + p;
+                    FORWARD[page].store(0, Ordering::Release);
+                    ASKED[page / 64].fetch_and(!(1 << (page % 64)), Ordering::Relaxed);
+                }
+            }
+            POOLS.write().unwrap_or_else(|e| e.into_inner())[self.id] = None;
+            ACTIVE.store(self.was_active, Ordering::Release);
+            set_adaptive_wc(self.was_adaptive);
+        }
+    }
+
+    #[test]
+    fn one_shot_static_wc_upload_promotes_cleanly() {
+        let f = DemandUnitFixture::new(2);
+        // Initial one-shot upload (no prior GPU demand) stays COLD and becomes WANTED on want().
+        window_written(f.win(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), COLD);
+        want(f.at(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), WANTED);
+        assert_ne!(f.pool.writes[0].load(Ordering::Acquire) & SEEN_GPU, 0);
+    }
+
+    #[test]
+    fn cross_gpu_use_window_write_cancels_wanted_and_settles_in_ram() {
+        let f = DemandUnitFixture::new(2);
+        window_written(f.win(0), CHUNK_2M);
+        want(f.at(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), WANTED);
+        // Overwriting after GPU demand cancels the pending VRAM promotion.
+        window_written(f.win(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), STREAMING);
+    }
+
+    #[test]
+    fn repeated_post_promotion_writes_queue_demotion_to_ram() {
+        let f = DemandUnitFixture::new(2);
+        // Simulate static promotion on chunk 0.
+        f.pool.state[0].store(ON_CARD, Ordering::Release);
+        f.pool.writes[0].store(SEEN_GPU, Ordering::Release);
+        // Generation 1 post-promotion write clears SEEN_GPU & ASKED, keeps ON_CARD.
+        window_written(f.win(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), ON_CARD);
+        assert!(!f.is_asked(0));
+        // GPU reads again, setting SEEN_GPU.
+        want(f.at(0), CHUNK_2M);
+        assert_ne!(f.pool.writes[0].load(Ordering::Acquire) & SEEN_GPU, 0);
+        // Generation 2 post-promotion write queues demotion to RAM.
+        window_written(f.win(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), DEMOTE);
+    }
+
+    #[test]
+    fn same_generation_multi_write_does_not_demote_static_patch() {
+        let f = DemandUnitFixture::new(2);
+        f.pool.state[0].store(ON_CARD, Ordering::Release);
+        f.pool.writes[0].store(SEEN_GPU, Ordering::Release);
+        // Two sub-chunk patches within the same generation without intervening GPU read.
+        window_written(f.win(0), 64 << 10);
+        window_written(f.win(0) + (64 << 10), 64 << 10);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), ON_CARD);
+        assert_eq!(f.pool.writes[0].load(Ordering::Acquire) & WRITES_MASK, 1);
+    }
+
+    #[test]
+    fn streaming_chunk_keeps_asked_fast_exit_without_requeue() {
+        let f = DemandUnitFixture::new(2);
+        f.pool.state[0].store(STREAMING, Ordering::Release);
+        want(f.at(0), CHUNK_2M);
+        assert_eq!(f.pool.state[0].load(Ordering::Acquire), STREAMING);
+        assert!(f.is_asked(0));
     }
 }
 

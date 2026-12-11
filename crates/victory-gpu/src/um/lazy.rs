@@ -1606,10 +1606,12 @@ pub(crate) fn materialize(at: usize) -> bool {
         if grain > K64 {
             let idx = index(entry) as usize;
             unlock(page, entry);
+            super::demand::cpu_touched(at);
             return materialize_chunk(page, id, grain, idx);
         }
     }
     super::residency::reaching(at);
+    super::demand::cpu_touched(at);
     // A retired view gets its access back; one whose mapping a move took
     // ([`moving_begin`]) is made again, as one never touched.
     let made = if entry & KEPT != 0 {

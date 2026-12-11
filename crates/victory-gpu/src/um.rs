@@ -13,7 +13,10 @@ mod cpu_reservation;
 pub(crate) mod demand;
 pub mod lazy;
 pub(crate) mod residency;
-pub use residency::window_written;
+pub fn window_written(window: usize, len: usize) {
+    residency::window_written(window, len);
+    demand::window_written(window, len);
+}
 pub(crate) use cpu_reservation::{cpu_ask, cpu_pointer};
 pub(crate) use residency::Reader;
 
@@ -3481,6 +3484,296 @@ mod tests {
             "SGM_ACCESS_TRACKING_BENCH seen={seen_mode} primary_base_us={p_b_med:.1} primary_cand_us={p_c_med:.1} primary_delta_pct={p_delta:.2} static_base_us={c_b_med:.1} static_cand_us={c_c_med:.1} static_delta_pct={c_delta:.2} aa0_pct={aa0_delta:.2} aa1_pct={aa1_delta:.2}"
         );
     }
+
+    #[test]
+    #[ignore = "on the card: physical Semantic GPU Memory Adaptive WC Placement correctness and paired A/B benchmark"]
+    fn semantic_gpu_memory_adaptive_wc_placement_physical_ab_exact() {
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        assert!(
+            um.paging() && demand::on(),
+            "VICTORY_PAGES=1 VICTORY_STATIC_VRAM=1 VICTORY_DEMAND_VRAM=1 required"
+        );
+        assert!(crate::safecopy::on(), "safecopy handler must initialize");
+
+        const STREAM_CHUNKS: usize = 8; // 16 MiB dynamically CPU-rewritten WC streaming region
+        const STATIC_CHUNKS: usize = 2; // 4 MiB one-shot static WC sibling asset
+        const TOTAL_CHUNKS: usize = STREAM_CHUNKS + STATIC_CHUNKS;
+        const STREAM_BYTES: usize = STREAM_CHUNKS * demand::CHUNK_2M;
+        const STATIC_BYTES: usize = STATIC_CHUNKS * demand::CHUNK_2M;
+        const TOTAL_BYTES: usize = TOTAL_CHUNKS * demand::CHUNK_2M;
+        const CHUNK_PAGES: usize = demand::CHUNK_2M / K64;
+
+        let make_pattern = |salt: u64, pages: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; pages * K64];
+            for p in 0..pages {
+                let dst = &mut buf[p * K64..(p + 1) * K64];
+                for (i, w) in dst.chunks_exact_mut(8).enumerate() {
+                    w.copy_from_slice(&word(salt, p, i).to_le_bytes());
+                }
+            }
+            buf
+        };
+
+        let static_buf = make_pattern(11, STATIC_CHUNKS * CHUNK_PAGES);
+        let stream_buf_a = make_pattern(31, STREAM_CHUNKS * CHUNK_PAGES);
+        let stream_buf_b = make_pattern(47, STREAM_CHUNKS * CHUNK_PAGES);
+
+        // 1. Exact correctness pass: verify BOTH (a) post-promotion demotion back
+        // to RAM after repeated cross-GPU writes and (b) pre-promotion streaming
+        // cancellation without damaging sibling static WC residency or GPU/CPU bytes.
+        let verify_mode = |adaptive_on: bool| -> (bool, bool, bool) {
+            demand::set_adaptive_wc(adaptive_on);
+            let (id, win) = pool(TOTAL_BYTES as u64, true, true).expect("20 MiB 1w demand pool");
+            assert!(is_demand_pool(id));
+            let at = title_range(TOTAL_BYTES);
+            assert_eq!(lazy::bind_committed(id, 0, TOTAL_BYTES, at), Some(true));
+            span(at, TOTAL_BYTES);
+
+            let stream_at = at;
+            let static_win = win + STREAM_BYTES;
+            let static_at = at + STREAM_BYTES;
+
+            // Seed static asset once -> must stay in VRAM in both modes.
+            assert!(unsafe {
+                crate::safecopy::copy(static_at as *mut u8, static_buf.as_ptr(), STATIC_BYTES)
+            });
+            demand::want(static_at, STATIC_BYTES);
+            demand::flush();
+            let static_vram = window_on_card(static_win, STATIC_BYTES);
+
+            // Part A (first 2 chunks): promote on first use, then cross-GPU rewrite
+            // twice so adaptive mode demotes those chunks back to RAM.
+            let demote_bytes = 2 * demand::CHUNK_2M;
+            assert!(unsafe {
+                crate::safecopy::copy(stream_at as *mut u8, stream_buf_a.as_ptr(), demote_bytes)
+            });
+            demand::want(stream_at, demote_bytes);
+            demand::flush();
+            assert!(window_on_card(win, demote_bytes), "first-use promotion");
+
+            // Gen 1 write -> GPU want -> Gen 2 write -> flush.
+            assert!(unsafe {
+                crate::safecopy::copy(stream_at as *mut u8, stream_buf_b.as_ptr(), demote_bytes)
+            });
+            demand::want(stream_at, demote_bytes);
+            assert!(unsafe {
+                crate::safecopy::copy(stream_at as *mut u8, stream_buf_a.as_ptr(), demote_bytes)
+            });
+            demand::want(stream_at, demote_bytes);
+            demand::flush();
+            let demoted_chunk_on_vram = window_on_card(win, demote_bytes);
+
+            // Part B (remaining 6 chunks): write -> want (WANTED) -> immediate
+            // cross-GPU overwrite before flush -> STREAMING without DMA move.
+            let pre_at = stream_at + demote_bytes;
+            let pre_win = win + demote_bytes;
+            let pre_bytes = STREAM_BYTES - demote_bytes;
+            assert!(unsafe {
+                crate::safecopy::copy(pre_at as *mut u8, stream_buf_a.as_ptr(), pre_bytes)
+            });
+            demand::want(pre_at, pre_bytes);
+            assert!(unsafe {
+                crate::safecopy::copy(pre_at as *mut u8, stream_buf_b.as_ptr(), pre_bytes)
+            });
+            demand::want(pre_at, pre_bytes);
+            demand::flush();
+            let pre_chunk_on_vram = window_on_card(pre_win, pre_bytes);
+
+            // Check exact GPU and CPU byte parity across all slices.
+            assert_eq!(
+                wrong(&card(stream_at, 2 * K64), 0, 31),
+                Vec::<usize>::new(),
+                "GPU bytes after demotion check"
+            );
+            assert_eq!(
+                wrong(&card(pre_at, 2 * K64), 0, 47),
+                Vec::<usize>::new(),
+                "GPU bytes after pre-promotion cancel check"
+            );
+            assert_eq!(
+                wrong(&card(static_at, 2 * K64), 0, 11),
+                Vec::<usize>::new(),
+                "GPU bytes on sibling static WC region"
+            );
+            assert_eq!(
+                wrong(&cpu(win, 0..2), 0, 31),
+                Vec::<usize>::new(),
+                "CPU window bytes on demoted slice"
+            );
+
+            assert_eq!(lazy::unbind(at, TOTAL_BYTES), Some(true));
+            pool_gone(id);
+            unsafe {
+                assert_ne!(mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE), 0);
+            }
+            (demoted_chunk_on_vram, pre_chunk_on_vram, static_vram)
+        };
+
+        let before_stats = demand::test_stats();
+        let (base_demote_vram, base_pre_vram, base_static_vram) = verify_mode(false);
+        let mid_stats = demand::test_stats();
+        let (cand_demote_vram, cand_pre_vram, cand_static_vram) = verify_mode(true);
+        let after_stats = demand::test_stats();
+        assert!(base_demote_vram && base_pre_vram && base_static_vram);
+        assert_eq!(mid_stats[1], before_stats[1], "baseline must never demote");
+        assert_eq!(mid_stats[2], before_stats[2], "baseline must never settle RAM");
+        assert!(
+            after_stats[1] > mid_stats[1] && after_stats[2] > mid_stats[2],
+            "adaptive stats must record both demotions and settled RAM chunks: {mid_stats:?} -> {after_stats:?}"
+        );
+        assert!(!cand_demote_vram, "repeatedly written WC chunks must demote to RAM");
+        assert!(!cand_pre_vram, "cross-GPU overwrite before flush must settle in RAM without VRAM copy");
+        assert!(cand_static_vram, "sibling one-shot static WC chunks must remain in VRAM");
+
+        // 2. Paired benchmark: critical-path dynamic WC streaming pool vs static WC control.
+        let run_primary = |adaptive_on: bool| -> u128 {
+            demand::set_adaptive_wc(adaptive_on);
+            let (id, _win) = pool(TOTAL_BYTES as u64, true, true).expect("20 MiB 1w pool");
+            let at = title_range(TOTAL_BYTES);
+            assert_eq!(lazy::bind_committed(id, 0, TOTAL_BYTES, at), Some(true));
+            span(at, TOTAL_BYTES);
+            let static_at = at + STREAM_BYTES;
+
+            assert!(unsafe {
+                crate::safecopy::copy(static_at as *mut u8, static_buf.as_ptr(), STATIC_BYTES)
+            });
+            demand::want(static_at, STATIC_BYTES);
+            demand::flush();
+
+            let started = std::time::Instant::now();
+            for step in 0..4u64 {
+                let src = if step % 2 == 0 { &stream_buf_a } else { &stream_buf_b };
+                let src_next = if step % 2 == 0 { &stream_buf_b } else { &stream_buf_a };
+                assert!(unsafe {
+                    crate::safecopy::copy(at as *mut u8, src.as_ptr(), STREAM_BYTES)
+                });
+                demand::want(at, STREAM_BYTES);
+                // Simulated next-frame CPU streaming overwrite before background promotion drains.
+                assert!(unsafe {
+                    crate::safecopy::copy(at as *mut u8, src_next.as_ptr(), STREAM_BYTES)
+                });
+                demand::want(at, STREAM_BYTES);
+                demand::want(static_at, STATIC_BYTES);
+                demand::flush();
+            }
+            let elapsed_ns = started.elapsed().as_nanos();
+
+            assert_eq!(lazy::unbind(at, TOTAL_BYTES), Some(true));
+            pool_gone(id);
+            unsafe {
+                assert_ne!(mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE), 0);
+            }
+            elapsed_ns
+        };
+
+        let run_control_static = |adaptive_on: bool| -> u128 {
+            demand::set_adaptive_wc(adaptive_on);
+            let (id, win) = pool(STATIC_BYTES as u64, true, true).expect("4 MiB static 1w pool");
+            let at = title_range(STATIC_BYTES);
+            assert_eq!(lazy::bind_committed(id, 0, STATIC_BYTES, at), Some(true));
+            span(at, STATIC_BYTES);
+
+            let started = std::time::Instant::now();
+            // Same-generation multi-chunk one-shot static upload.
+            for c in 0..STATIC_CHUNKS {
+                let off = c * demand::CHUNK_2M;
+                let half = demand::CHUNK_2M / 2;
+                assert!(unsafe {
+                    crate::safecopy::copy((at + off) as *mut u8, static_buf[off..].as_ptr(), half)
+                });
+                assert!(unsafe {
+                    crate::safecopy::copy(
+                        (at + off + half) as *mut u8,
+                        static_buf[off + half..].as_ptr(),
+                        half,
+                    )
+                });
+            }
+            for _ in 0..6 {
+                demand::want(at, STATIC_BYTES);
+                demand::flush();
+            }
+            let elapsed_ns = started.elapsed().as_nanos();
+            assert!(window_on_card(win, STATIC_BYTES), "static control on card");
+
+            assert_eq!(lazy::unbind(at, STATIC_BYTES), Some(true));
+            pool_gone(id);
+            unsafe {
+                assert_ne!(mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE), 0);
+            }
+            elapsed_ns
+        };
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+
+        for _ in 0..2 {
+            let _ = run_primary(false);
+            let _ = run_primary(true);
+            let _ = run_control_static(false);
+            let _ = run_control_static(true);
+        }
+
+        const BLOCKS: usize = 8;
+        let (mut p_base, mut p_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut c_base, mut c_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut aa0_a, mut aa0_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut aa1_a, mut aa1_b) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        for b in 0..BLOCKS {
+            let order = if b % 2 == 0 {
+                [false, true, true, false]
+            } else {
+                [true, false, false, true]
+            };
+            let (mut ba, mut ca) = (Vec::with_capacity(2), Vec::with_capacity(2));
+            let (mut bc, mut cc) = (Vec::with_capacity(2), Vec::with_capacity(2));
+            for on in order {
+                let pt = run_primary(on) as f64;
+                let ct = run_control_static(on) as f64;
+                if on {
+                    ca.push(pt);
+                    cc.push(ct);
+                } else {
+                    ba.push(pt);
+                    bc.push(ct);
+                }
+            }
+            p_base.push((ba[0] + ba[1]) * 0.5);
+            p_cand.push((ca[0] + ca[1]) * 0.5);
+            c_base.push((bc[0] + bc[1]) * 0.5);
+            c_cand.push((cc[0] + cc[1]) * 0.5);
+
+            // Paired A/A blocks in ABBA slot order for unbiased jitter estimation.
+            let aa0 = [run_primary(false) as f64, run_primary(false) as f64, run_primary(false) as f64, run_primary(false) as f64];
+            aa0_a.push((aa0[0] + aa0[3]) * 0.5);
+            aa0_b.push((aa0[1] + aa0[2]) * 0.5);
+            let aa1 = [run_primary(true) as f64, run_primary(true) as f64, run_primary(true) as f64, run_primary(true) as f64];
+            aa1_a.push((aa1[0] + aa1[3]) * 0.5);
+            aa1_b.push((aa1[1] + aa1[2]) * 0.5);
+        }
+
+        let p_b_med = median(p_base) / 1e3;
+        let p_c_med = median(p_cand) / 1e3;
+        let p_delta = (p_c_med - p_b_med) / p_b_med * 100.0;
+        let c_b_med = median(c_base) / 1e3;
+        let c_c_med = median(c_cand) / 1e3;
+        let c_delta = (c_c_med - c_b_med) / c_b_med * 100.0;
+        let aa0_b_med = median(aa0_a);
+        let aa1_b_med = median(aa1_a);
+        let aa0_delta = (median(aa0_b) - aa0_b_med) / aa0_b_med * 100.0;
+        let aa1_delta = (median(aa1_b) - aa1_b_med) / aa1_b_med * 100.0;
+
+        println!("SGM_ADAPTIVE_WC_EXACT base_stream_vram=1 cand_stream_vram=0 static_vram_ok=1 exact=1");
+        println!(
+            "SGM_ADAPTIVE_WC_BENCH primary_base_us={p_b_med:.1} primary_cand_us={p_c_med:.1} primary_delta_pct={p_delta:.2} static_base_us={c_b_med:.1} static_cand_us={c_c_med:.1} static_delta_pct={c_delta:.2} aa0_pct={aa0_delta:.2} aa1_pct={aa1_delta:.2}"
+        );
+    }
+
 }
 
 #[cfg(test)]
