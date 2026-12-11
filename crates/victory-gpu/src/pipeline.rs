@@ -67,7 +67,7 @@ pub(crate) struct Shader {
     pub(crate) hash: String,
     #[cfg(windows)]
     pub(crate) material_fields: Option<&'static [u32]>,
-    container: Vec<u8>,
+    pub(crate) container: Vec<u8>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,

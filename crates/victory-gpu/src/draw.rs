@@ -3321,17 +3321,21 @@ impl State {
         &self,
         list: &HostList,
         p: &HostPipeline,
+        mode: &'static str,
         threads: [u32; 3],
-    ) -> Option<(u64, Vec<(u64, u64)>)> {
+    ) -> Option<(u64, Vec<(u64, u64)>, Vec<(This, u8, u32, u32, u32)>)> {
         use std::fmt::Write;
         let stage = p.stages.first()?;
         let (seq, data) = crate::probe::wanted(&stage.shader.hash)?;
         let t = stage.translated();
+        let sym = crate::probe::extract_shader_name(&stage.shader.container)
+            .unwrap_or_else(|| p.name.clone());
         let mut text = format!(
-            "dispatch {seq} frame {} list {:#x} shader {} threads {threads:?} data {data}",
+            "dispatch {seq} frame {} list {:#x} mode {mode} shader {} sym {} threads {threads:?} data {data}",
             crate::frame::current(),
             std::ptr::from_ref(list) as usize,
-            stage.shader.hash
+            stage.shader.hash,
+            sym
         );
         for (slot, root) in self.roots_ref(true).iter().enumerate() {
             match root {
@@ -3347,7 +3351,9 @@ impl State {
                 Root::None => {}
             }
         }
+        let log_tex = crate::probe::textures();
         let (mut read, mut written) = (Vec::new(), Vec::new());
+        let (mut read_tex, mut written_tex) = (Vec::new(), Vec::new());
         for group in &t.tables.groups {
             let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(group.slot))
             else {
@@ -3362,7 +3368,7 @@ impl State {
                 let view = crate::descriptor::view(at);
                 let range = view.as_ref().and_then(crate::records::expected);
                 let mut bytes = String::new();
-                if let (Some(View::Constant(address, size)), true) = (&view, true) {
+                if let Some(View::Constant(address, size)) = &view {
                     let mut data = vec![0u8; (*size as usize).min(512)];
                     crate::host::read_there(*address as *const u8, &mut data);
                     for word in data.chunks_exact(4) {
@@ -3374,14 +3380,144 @@ impl State {
                     }
                 }
                 let shown = format!("{view:?}");
+                let mut tex_info = String::new();
+                if log_tex {
+                    match &view {
+                        Some(View::Shader(res, desc)) if *res != 0 => {
+                            let res_this = *res as This;
+                            let tracked = crate::resource::direct_alias_of(res_this).unwrap_or(res_this);
+                            let aliased = tracked != res_this;
+                            let (vf, vd, mip, slice) = match desc {
+                                Some(d) => (d[0], d[1], d[3], if d[1] == 5 { d[5] } else { 0 }),
+                                None => (0, 0, 0, 0),
+                            };
+                            if let Some(host_res) = crate::resource::host_resource(tracked) {
+                                // SAFETY: live host resource tracked for `tracked`.
+                                let d = unsafe { host_res.GetDesc() };
+                                let dim = match d.Dimension {
+                                    D3D12_RESOURCE_DIMENSION_BUFFER => "buf",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => "1D",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => "2D",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => "3D",
+                                    _ => "?",
+                                };
+                                let _ = write!(
+                                    tex_info,
+                                    "\n    tex SRV {dim} {}x{}x{} mips={} samples={} res_fmt={} view_fmt={} view_dim={} mip={} slice={} res={res:#x} tracked={:#x} alias={aliased} host={:#x}",
+                                    d.Width,
+                                    d.Height,
+                                    d.DepthOrArraySize,
+                                    d.MipLevels,
+                                    d.SampleDesc.Count,
+                                    d.Format.0,
+                                    vf,
+                                    vd,
+                                    mip,
+                                    slice,
+                                    tracked as usize,
+                                    host_res.as_raw() as usize
+                                );
+                                let sub = mip + slice * u32::from(d.MipLevels).max(1);
+                                read_tex.push((
+                                    tracked,
+                                    group.slot,
+                                    u.table_offset_dwords,
+                                    sub,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32,
+                                ));
+                            } else if let Some((ptr, len)) = crate::resource::buffer_bytes(res_this) {
+                                let _ = write!(
+                                    tex_info,
+                                    "\n    buf SRV addr={:#x} bytes={len} view_fmt={vf} view_dim={vd} res={res:#x}",
+                                    ptr as usize
+                                );
+                            }
+                        }
+                        Some(View::Unordered(res, counter, desc)) if *res != 0 => {
+                            let res_this = *res as This;
+                            let tracked = crate::resource::direct_alias_of(res_this).unwrap_or(res_this);
+                            let aliased = tracked != res_this;
+                            let (vf, vd, mip, slice) = match desc {
+                                Some(d) => (d[0], d[1], d[2], d[3]),
+                                None => (0, 0, 0, 0),
+                            };
+                            if let Some(host_res) = crate::resource::host_resource(tracked) {
+                                // SAFETY: live host resource tracked for `tracked`.
+                                let d = unsafe { host_res.GetDesc() };
+                                let dim = match d.Dimension {
+                                    D3D12_RESOURCE_DIMENSION_BUFFER => "buf",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE1D => "1D",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE2D => "2D",
+                                    D3D12_RESOURCE_DIMENSION_TEXTURE3D => "3D",
+                                    _ => "?",
+                                };
+                                let _ = write!(
+                                    tex_info,
+                                    "\n    tex UAV {dim} {}x{}x{} mips={} samples={} res_fmt={} view_fmt={} view_dim={} mip={} slice={} res={res:#x} tracked={:#x} alias={aliased} counter={counter:#x} host={:#x}",
+                                    d.Width,
+                                    d.Height,
+                                    d.DepthOrArraySize,
+                                    d.MipLevels,
+                                    d.SampleDesc.Count,
+                                    d.Format.0,
+                                    vf,
+                                    vd,
+                                    mip,
+                                    slice,
+                                    tracked as usize,
+                                    host_res.as_raw() as usize
+                                );
+                                let sub = mip + slice * u32::from(d.MipLevels).max(1);
+                                let entry = (
+                                    tracked,
+                                    group.slot,
+                                    u.table_offset_dwords,
+                                    sub,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32,
+                                );
+                                read_tex.push(entry);
+                                written_tex.push(entry);
+                            } else if let Some((ptr, len)) = crate::resource::buffer_bytes(res_this) {
+                                let _ = write!(
+                                    tex_info,
+                                    "\n    buf UAV addr={:#x} bytes={len} view_fmt={vf} view_dim={vd} res={res:#x} counter={counter:#x}",
+                                    ptr as usize
+                                );
+                            }
+                        }
+                        Some(View::Placed(is_uav, rdesc, vdesc)) => {
+                            let kind = if *is_uav { "UAV" } else { "SRV" };
+                            let dim = match rdesc[0] {
+                                1 => "buf",
+                                2 => "1D",
+                                3 => "2D",
+                                4 => "3D",
+                                _ => "?",
+                            };
+                            let w = u64::from(rdesc[4]) | (u64::from(rdesc[5]) << 32);
+                            let h = rdesc[6];
+                            let d = rdesc[7] & 0xffff;
+                            let mips = rdesc[7] >> 16;
+                            let res_fmt = rdesc[8];
+                            let addr = u64::from(vdesc[10]) | (u64::from(vdesc[11]) << 32);
+                            let _ = write!(
+                                tex_info,
+                                "\n    placed {kind} {dim} {w}x{h}x{d} mips={mips} res_fmt={res_fmt} view_fmt={} view_dim={} addr={addr:#x}",
+                                vdesc[0], vdesc[1]
+                            );
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = write!(
                     text,
-                    "\n  {:?} slot {} @{} stride {} words {words:08x?} range {range:x?} view {}{}",
+                    "\n  {:?} slot {} @{} stride {} words {words:08x?} range {range:x?} view {}{}{}",
                     u.kind,
                     group.slot,
                     u.table_offset_dwords,
                     u.stride,
                     shown.chars().take(200).collect::<String>(),
+                    tex_info,
                     if bytes.is_empty() {
                         String::new()
                     } else {
@@ -3401,7 +3537,8 @@ impl State {
             return None;
         }
         crate::probe::snap(list, seq, "pre", &read);
-        Some((seq, written))
+        crate::probe::snap_textures(list, seq, "pre", &read_tex);
+        Some((seq, written, written_tex))
     }
 
     #[cfg(feature = "diagnostics")]
@@ -5864,7 +6001,7 @@ impl State {
             crate::hwrt::note_dispatch(&s.translated().ray_queries);
         }
         #[cfg(feature = "diagnostics")]
-        let probed = self.probe_before(list, p, [x, y, z]);
+        let probed = self.probe_before(list, p, "direct", [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
         #[cfg(feature = "diagnostics")]
@@ -5883,8 +6020,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
-        if let Some((seq, written)) = probed {
+        if let Some((seq, written, written_tex)) = probed {
             crate::probe::snap(list, seq, "post", &written);
+            crate::probe::snap_textures(list, seq, "post", &written_tex);
         }
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "after");
@@ -7169,6 +7307,12 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let _ = (p, stride, arguments, count);
         #[cfg(feature = "diagnostics")]
+        let probed = if kind == DISPATCH {
+            self.probe_before(list, p, "indirect", [max, stride, 0])
+        } else {
+            None
+        };
+        #[cfg(feature = "diagnostics")]
         self.follow(list, kind == DISPATCH, "before");
         #[cfg(feature = "diagnostics")]
         let stamp = if kind == DISPATCH {
@@ -7216,6 +7360,11 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         drop(_sample);
+        #[cfg(feature = "diagnostics")]
+        if let Some((seq, written, written_tex)) = probed {
+            crate::probe::snap(list, seq, "post", &written);
+            crate::probe::snap_textures(list, seq, "post", &written_tex);
+        }
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
             crate::host::rtstamps::after(

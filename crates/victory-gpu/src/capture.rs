@@ -283,6 +283,43 @@ pub(crate) fn read_back(
     read_back_of(device, list, texture, 0)
 }
 
+/// Reads back subresource `sub` of `texture` into a fresh readback buffer on `list`.
+pub(crate) fn read_back_sub(
+    device: &ID3D12Device,
+    list: &ID3D12GraphicsCommandList,
+    texture: &ID3D12Resource,
+    sub: u32,
+) -> Option<(ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> {
+    read_back_of(device, list, texture, sub)
+}
+
+/// Converts a read-back 2D texture to normalized RGB PNG bytes and writes `path`.
+pub(crate) fn save_texture_png_to(
+    path: &std::path::Path,
+    format: u32,
+    width: u32,
+    height: u32,
+    pitch: usize,
+    rows: &[u8],
+) -> bool {
+    let Some(rgba) = to_rgba(format, width as usize, height as usize, pitch, rows) else {
+        return false;
+    };
+    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
+    let rgba_pitch = width as usize * 4;
+    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
+    for y in 0..h as usize {
+        raw.push(0);
+        let row = &rgba[(2 * y).min(height as usize - 1) * rgba_pitch..];
+        for x in 0..w as usize {
+            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            raw.extend_from_slice(p);
+        }
+    }
+    let png = encode(w, h, &raw);
+    std::fs::write(path, png).is_ok()
+}
+
 /// As [`read_back`], of subresource `sub` (the stencil plane of a
 /// one-level, one-slice depth-stencil texture is subresource 1).
 fn read_back_of(
