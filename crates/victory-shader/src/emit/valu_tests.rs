@@ -3139,6 +3139,7 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
                 formats: compr.then_some(crate::native::ExportFormats {
                     col: 4,

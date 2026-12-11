@@ -108,6 +108,7 @@ const PS_INPUTS: usize = 0x24;
 const PS_INPUT_COUNT: usize = 0x124;
 const PS_INPUT_ADDR: usize = 0x134;
 const PS_DB_SHADER_CONTROL: usize = 0x138;
+const PS_CB_SHADER_MASK: usize = 0x13c;
 const PS_PATCH_SIZE: usize = 0x148;
 const PS_PATCHES: usize = 0x14c;
 const PATCH_SLOT_DWORDS: usize = 10;
@@ -281,6 +282,9 @@ pub enum StageIo {
         input_addr: u32,
         /// `DB_SHADER_CONTROL`: depth export, kill.
         db_shader_control: u32,
+        /// `CB_SHADER_MASK`: the channels exported to each logical color
+        /// target, four bits per target.
+        cb_shader_mask: u32,
         patches: Vec<ExportPatch>,
         /// The export formats, where the stage data carries them (0x1c8 descriptions); `None`
         /// for FSSM stage data, which does not.
@@ -1747,6 +1751,7 @@ fn fspx_graphics(part: &[u8]) -> Result<NativeProgram, ShaderError> {
                 inputs,
                 input_addr: r(3)?,
                 db_shader_control: r(4)?,
+                cb_shader_mask: r(9)?,
                 patches: Vec::new(),
                 formats: Some(ExportFormats {
                     col: r(5)?,
@@ -2020,6 +2025,7 @@ fn ps_io(data: &[u8], code_len: usize) -> Result<StageIo, ShaderError> {
         inputs,
         input_addr: u32_at(data, PS_INPUT_ADDR)?,
         db_shader_control: u32_at(data, PS_DB_SHADER_CONTROL)?,
+        cb_shader_mask: u32_at(data, PS_CB_SHADER_MASK)?,
         patches,
         formats: None,
     })
@@ -2280,6 +2286,7 @@ mod tests {
                         inputs: vec![],
                         input_addr: 0,
                         db_shader_control: 0,
+                        cb_shader_mask: 0,
                         patches: vec![],
                         formats: None,
                     },
@@ -2360,6 +2367,7 @@ mod tests {
         blob[e + PS_INPUTS..][..8].copy_from_slice(&[6, 1, 3, 0, 0, 0, 1, 1]);
         blob[e + PS_INPUT_COUNT..][..4].copy_from_slice(&1u32.to_le_bytes());
         blob[e + PS_INPUT_ADDR..][..4].copy_from_slice(&2u32.to_le_bytes());
+        blob[e + PS_CB_SHADER_MASK..][..4].copy_from_slice(&0x000f_0f0fu32.to_le_bytes());
         blob[e + PS_PATCH_SIZE..][..4].copy_from_slice(&2u32.to_le_bytes());
         // MRT1 at dword 1: the 32_ABGR variant is `exp mrt1 v0-v3 done`.
         let patch = e + PS_PATCHES + PATCH_BYTES;
@@ -2371,6 +2379,7 @@ mod tests {
         let StageIo::Ps {
             inputs,
             input_addr,
+            cb_shader_mask,
             patches,
             ..
         } = &p.io
@@ -2387,7 +2396,7 @@ mod tests {
             pack2: false,
             row2: 0,
         };
-        assert_eq!((&inputs[..], *input_addr), (&[input][..], 2));
+        assert_eq!((&inputs[..], *input_addr, *cb_shader_mask), (&[input][..], 2, 0x000f_0f0f));
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].mrt, patches[0].offset), (1, 1));
         let patched = p.patched_code();

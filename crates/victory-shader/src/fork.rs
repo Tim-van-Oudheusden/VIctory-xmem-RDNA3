@@ -101,4 +101,10 @@
 //! and implied `i1` `and`/`or` guard checks inside predicated EXEC spans via
 //! monotone backward fixpoint analysis (preserving cross-lane, derivative,
 //! sampling, memory, and loop-carried phi boundaries exactly).
-pub const FORK_TRANSLATOR_REVISION: u32 = 17;
+//! 18: HWRT & shader robustness wave (ported from VictoryArch audits): DXR 1.1
+//! `ray_valid`/`safe_tmin` guard, 65,535 candidate-callback `Abort()` pass cap,
+//! `SLOT_VIEW_FLAGS` + `VIEW_STRUCTURE` guard on `TlasSource::Heap` rays,
+//! de-widened `st.wide`/`st.helped` branches inside lifted `RayQuery`
+//! callbacks, `FAR_SLACK` grazing-ray tolerance in software BVH `bvh_boxes`,
+//! and dense `CB_SHADER_MASK` pixel color-output routing.
+pub const FORK_TRANSLATOR_REVISION: u32 = 18;

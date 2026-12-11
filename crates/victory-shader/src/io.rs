@@ -673,6 +673,7 @@ mod tests {
                 inputs,
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: Vec::<ExportPatch>::new(),
                 formats: None,
             },

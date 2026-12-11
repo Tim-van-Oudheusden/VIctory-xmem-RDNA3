@@ -734,6 +734,54 @@ fn half_shift(width: u32) -> u32 {
     if width == 16 { 0 } else { 15 - width }
 }
 
+/// The output element (DXIL signature element) each color export slot
+/// `mrt<n>` writes, for the whole program.
+///
+/// The export patches the title's compiler leaves for full-width formats can
+/// number the color exports densely over the targets `CB_SHADER_MASK`
+/// enables: with targets 0, 2 and 4 on, `mrt1` is target 2. A slot of that
+/// numbering can also be a target's row, so one numbering is chosen for the
+/// program, not per export: the dense one only when the exports are exactly
+/// `mrt0..mrt<N-1>` for the N enabled targets (each enabled one with an
+/// element); else each slot is the target of its own row, as always (also
+/// for a program that writes only some of its enabled targets: such slots
+/// fit either numbering, and translate as they did). Not a pixel program,
+/// or a target enabled with no element: each slot its own row.
+///
+/// Ported from VictoryArch `d2334f6` (`larp#3260` + `larp#3261`, fixing
+/// `PS_DecorationBlend_1010` / `SV_Target0/2/4` exported as `mrt0/1/2`).
+fn color_outputs(stage: &StageIo, outputs: &[SigElement], exports: &[Export]) -> [Option<usize>; 8] {
+    let mut by_row = [None; 8];
+    for (id, output) in outputs.iter().enumerate() {
+        if output.kind == 16
+            && let Some(row @ 0..=7) = output.row
+        {
+            by_row[row as usize].get_or_insert(id);
+        }
+    }
+    let StageIo::Ps { cb_shader_mask, .. } = stage else {
+        return by_row;
+    };
+    let mut dense = [None; 8];
+    let mut enabled = 0;
+    for (row, id) in by_row.iter().enumerate() {
+        if (cb_shader_mask >> (4 * row)) & 0xf != 0 {
+            let Some(id) = *id else { return by_row };
+            dense[enabled] = Some(id);
+            enabled += 1;
+        }
+    }
+    let slots = exports.iter().fold(0u16, |m, e| match e.target {
+        Target::Color(n @ 0..=7) => m | (1 << n),
+        _ => m,
+    });
+    if slots == (1 << enabled) - 1 {
+        dense
+    } else {
+        by_row
+    }
+}
+
 /// Whether a colour export of a pixel program fits its target's export format
 /// (`SPI_SHADER_COL_FORMAT`, 4 bits a target, in the stage data of 0x1c8 programs;
 /// `formats` is `None` for FSSM stage data, whose exports are patched to 32 bits before
@@ -842,6 +890,8 @@ struct Lower<'a> {
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
     exports: HashMap<Site, &'a Export>,
+    /// The output element each color export slot writes ([`color_outputs`]).
+    color_outputs: [Option<usize>; 8],
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     based: HashMap<V, (V, Option<V>)>,
@@ -3034,6 +3084,7 @@ impl<'a> Lower<'a> {
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
+            color_outputs: color_outputs(&x.native.io, &x.outputs, &x.io.exports),
             interps: {
                 let mut m: HashMap<Site, &Interp> =
                     x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -19774,9 +19825,14 @@ impl<'a> Lower<'a> {
                 break;
             }
             let found = match e.target {
-                Target::Color(n) => outputs
-                    .iter()
-                    .position(|o| o.kind == 16 && o.row == Some(u32::from(n)))
+                // Route by the program's slot numbering (`color_outputs`):
+                // sparse `CB_SHADER_MASK` shaders (e.g. `PS_DecorationBlend_*`)
+                // can pack `mrt0..mrt<N-1>` densely across enabled targets.
+                Target::Color(n) => self
+                    .color_outputs
+                    .get(usize::from(n))
+                    .copied()
+                    .flatten()
                     .map(|id| (id, ch)),
                 Target::Position(0) => by_kind(3).map(|id| (id, ch)),
                 Target::Depth => match ch {
@@ -20978,6 +21034,7 @@ mod tests {
             inputs: vec![entry(0, 0, true), entry(3, 3, true), entry(5, 6, true)],
             input_addr: 0,
             db_shader_control: 0,
+            cb_shader_mask: 0xf,
             patches: vec![],
             formats: None,
         };
@@ -21237,6 +21294,7 @@ mod tests {
                 inputs: vec![],
                 input_addr: 0,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: vec![],
                 formats,
             },
@@ -21296,6 +21354,7 @@ mod tests {
                 inputs: ps,
                 input_addr,
                 db_shader_control: 0,
+                cb_shader_mask: 0xf,
                 patches: vec![],
                 formats,
             },
@@ -23630,6 +23689,7 @@ mod tests {
                 inputs: Vec::new(),
                 input_addr: 0,
                 db_shader_control: 1 << 12,
+                cb_shader_mask: 0xf,
                 patches: Vec::new(),
                 formats: None,
             },
@@ -23738,5 +23798,89 @@ mod tests {
             mesh_stride: 0,
         };
         assert!(lower(&parts).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod color_output_tests {
+    use super::*;
+
+    fn routes(rows: &[u32], mask: u32, slots: &[u8]) -> [Option<usize>; 8] {
+        let stage = StageIo::Ps {
+            inputs: vec![],
+            input_addr: 0,
+            db_shader_control: 0,
+            cb_shader_mask: mask,
+            patches: vec![],
+            formats: None,
+        };
+        let element = |kind, row: Option<u32>| SigElement {
+            name: String::new(),
+            index: row.unwrap_or(0),
+            kind,
+            comp: 9,
+            interp: 0,
+            row,
+            col: 0,
+            cols: 4,
+            usage: 0,
+            half: false,
+        };
+        let outputs: Vec<_> = std::iter::once(element(17, None))
+            .chain(rows.iter().map(|&r| element(16, Some(r))))
+            .collect();
+        let exports: Vec<_> = slots
+            .iter()
+            .map(|&n| Target::Color(n))
+            .chain([Target::Depth, Target::Null])
+            .map(|target| Export {
+                site: (0, 0),
+                target,
+                values: [None; 4],
+                compressed: false,
+                done: false,
+            })
+            .collect();
+        color_outputs(&stage, &outputs, &exports)
+    }
+
+    #[test]
+    fn the_decoration_blend_writes_targets_2_and_4() {
+        let map = routes(&[0, 2, 4], 0xf0f0f, &[0, 1, 2]);
+        assert_eq!(&map[..3], &[Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
+    fn dense_and_row_numbered_exports_reach_their_targets() {
+        for mask in 0u16..256 {
+            let rows: Vec<u32> = (0..8).rev().filter(|r| mask & (1 << r) != 0).collect();
+            let cb_shader_mask = rows.iter().fold(0, |m, r| m | (0x5 << (4 * r)));
+            let n = rows.len();
+            let dense: Vec<u8> = (0..n as u8).rev().collect();
+            let own: Vec<u8> = rows.iter().map(|&r| r as u8).collect();
+            let (by_dense, by_row) = (
+                routes(&rows, cb_shader_mask, &dense),
+                routes(&rows, cb_shader_mask, &own),
+            );
+            for (k, &row) in rows.iter().enumerate() {
+                let slot = n - 1 - k;
+                assert_eq!(by_dense[slot], Some(k + 1), "dense, mask {mask:#x}");
+                assert_eq!(by_row[row as usize], Some(k + 1), "rows, mask {mask:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_slots_keep_their_rows() {
+        let by_row = [Some(1), None, Some(2), None, Some(3), None, None, None];
+        assert_eq!(routes(&[0, 2, 4], 0xf0f0f, &[0, 2]), by_row);
+        assert_eq!(routes(&[0, 2, 4], 0xf000f0f, &[0, 1, 2]), by_row);
+        // Dual source: two elements for one blended target.
+        assert_eq!(&routes(&[0, 1], 0xf, &[0, 1])[..2], &[Some(1), Some(2)]);
+        // Rows declared but disabled, a slot exported twice.
+        assert_eq!(
+            &routes(&[0, 1, 2, 3, 4], 0xf0f0f, &[2, 0, 1, 2])[..3],
+            &[Some(1), Some(3), Some(5)]
+        );
     }
 }
