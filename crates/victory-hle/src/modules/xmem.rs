@@ -1459,8 +1459,8 @@ fn unmap_released(start: usize, len: usize) {
     }
     shown.sort_unstable();
     let _changing = victory_gpu::title_memory_remapping();
-    let ops: Vec<Op> = shown.iter().map(|&view| Op::new(view, None)).collect();
-    let hidden = bind::apply(&mut physical, ops);
+    let mut ops: Vec<Op> = shown.iter().map(|&view| Op::new(view, None)).collect();
+    let hidden = bind::apply(&mut physical, &mut ops);
     static TIMES: AtomicU64 = AtomicU64::new(0);
     let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
     if times <= 16 || times.is_power_of_two() || !hidden {
