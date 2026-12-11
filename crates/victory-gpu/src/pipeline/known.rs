@@ -668,6 +668,16 @@ pub fn prepare_start() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Bundled seed list of early-used pipeline keys (boot + title + downtown).
+pub fn seed_early_text() -> &'static str {
+    super::library::SEED_EARLY
+}
+
+/// Starts the low-priority background `.pso` preloader for live gameplay runs.
+pub fn start_preload() {
+    super::prepared::start_preload();
+}
+
 // Bump when lowering an unchanged graphics recipe or shader binding layout
 // would produce a different D3D12 pipeline descriptor/root signature. A
 // renderer rebuild, display size and logging are not native PSO inputs.

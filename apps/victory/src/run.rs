@@ -260,6 +260,11 @@ pub fn run(
     if execute && std::env::var("VICTORY_WARM").map_or(true, |v| v != "0") {
         victory_hle::known_pipelines::prepare_start()?;
     }
+    // Stream early `.pso` blobs into RAM on a background thread while the image
+    // maps and the title boots, hiding wineserver open/read latency.
+    if execute {
+        victory_hle::known_pipelines::start_preload();
+    }
     let mut host_fsr_serving = false;
     let image = if let Some(preset) = fsr {
         let output = fsr_output.map_or([3840, 2160], |(w, h)| [w, h]);

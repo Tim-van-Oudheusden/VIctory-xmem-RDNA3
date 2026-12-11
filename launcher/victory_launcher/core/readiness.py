@@ -968,6 +968,46 @@ def locate_victory_binary(repo: Path, expected_source_id: str = "") -> BinarySta
     )
 
 
+_WARM_PROGRESS_RE = re.compile(r"^(\d+)\s+of\s+(\d+),\s*(\d+)\s*s\s*$")
+
+
+def detect_warm_rest_status(repo: Path) -> tuple[bool, str]:
+    """Return `(active, progress_label)` for the post-exit `um-warm-rest.service` unit."""
+    import subprocess
+
+    active = False
+    try:
+        res = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "um-warm-rest.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=1.0,
+            check=False,
+        )
+        active = res.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        active = False
+
+    if not active:
+        return False, ""
+
+    progress = ""
+    rest_log = repo / "local" / "run" / "warm-rest.log"
+    try:
+        if rest_log.is_file():
+            tail = rest_log.read_text(encoding="utf-8", errors="ignore").splitlines()[-15:]
+            for line in reversed(tail):
+                m = _WARM_PROGRESS_RE.match(line.strip())
+                if m:
+                    done, total = int(m.group(1)), int(m.group(2))
+                    if total > 0:
+                        progress = f" ({done:,}/{total:,})"
+                    break
+    except OSError:
+        pass
+    return True, progress
+
+
 def inspect_readiness(
     repo: Path,
     doc: RunConfDocument,
@@ -1647,12 +1687,38 @@ def inspect_readiness(
             )
         )
     else:
+        rest_active, rest_progress = detect_warm_rest_status(repo)
+        early_target = cache_report.early_target_count
+        is_fast_start_subset = (
+            rest_active
+            or (
+                early_target > 0
+                and active_folder.pso_count >= early_target
+                and cache_report.known_pipelines_bytes >= 10_000_000
+                and active_folder.pso_count < 80_000
+            )
+        )
+        if rest_active:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} pipelines compiled "
+                f"({active_folder.key_hash}) · background tail warming active{rest_progress}."
+            )
+        elif is_fast_start_subset:
+            warm_summary = (
+                f"Ready (fast start) — {active_folder.pso_count:,} early pipelines compiled "
+                f"({active_folder.key_hash}); remaining cold pipelines warm in the background after play."
+            )
+        else:
+            warm_summary = (
+                f"{active_folder.pso_count:,} compiled pipelines ready in active cache "
+                f"({active_folder.key_hash})."
+            )
         items.append(
             ReadinessItem(
                 step_id="warm",
                 title=f"Warmed GPU Pipelines{shader_mode_suffix}",
                 status=StepStatus.OK,
-                summary=f"{active_folder.pso_count:,} compiled pipelines ready in active cache ({active_folder.key_hash}).",
+                summary=warm_summary,
             )
         )
 

@@ -709,6 +709,48 @@ class ReadinessAndCommandsTests(unittest.TestCase):
             rep_fresh = inspect_readiness(repo, doc_host, game_dir_valid=True)
             self.assertFalse(rep_fresh.mesa_stale)
 
+    def test_fast_start_early_warmed_readiness_summary(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            (repo / "run.conf.default").write_text("VICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "run.conf").write_text("GAME=/game\nVICTORY_HW_RT=0\n", encoding="utf-8")
+            (repo / "config").mkdir()
+            (repo / "config" / "early-pipelines.seed.txt").write_text(
+                "00000000000000000000000000000001\n00000000000000000000000000000002\n",
+                encoding="utf-8",
+            )
+            pipes = repo / "local" / "cache" / "pipelines"
+            active = pipes / "native-shadow-bounds-1-1234567890abcdef" / "00"
+            active.mkdir(parents=True)
+            for idx in (1, 2):
+                (active / f"0000000000000000000000000000000{idx}.pso").write_bytes(b"x" * 128)
+            # Simulate a full ~10 MiB+ known-pipelines catalog where only early subset is warmed.
+            known_bin = pipes / "known-pipelines.bin"
+            with known_bin.open("wb") as fh:
+                fh.truncate(12_000_000)
+
+            doc = RunConfDocument.load(repo)
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(False, ""),
+            ):
+                rep = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_item = next(item for item in rep.items if item.step_id == "warm")
+            self.assertEqual(warm_item.status, StepStatus.OK)
+            self.assertIn("Ready (fast start)", warm_item.summary)
+
+            with mock.patch(
+                "victory_launcher.core.readiness.detect_warm_rest_status",
+                return_value=(True, " (12,000/93,000)"),
+            ):
+                rep_bg = inspect_readiness(repo, doc, game_dir_valid=True)
+            warm_bg = next(item for item in rep_bg.items if item.step_id == "warm")
+            self.assertEqual(warm_bg.status, StepStatus.OK)
+            self.assertIn("background tail warming active (12,000/93,000)", warm_bg.summary)
+
 
 if __name__ == "__main__":
     unittest.main()

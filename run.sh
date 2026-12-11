@@ -34,6 +34,12 @@ if [ ! -d "${GAME:-}" ] && [ ! -f "$root/run.conf" ] && [ -t 0 ]; then
   done || exit 1
 fi
 if [ ! -d "${GAME:-}" ]; then stop "no game" "write GAME=/path/to/your/dump in $root/run.conf"; fi
+# Stop any idle post-exit tail warming pass before starting a new session
+# so it never contends for the Wine prefix or caches.
+if [ "${VICTORY_WARM_REST_CHILD:-0}" != 1 ] && systemctl --user is-active -q um-warm-rest.service 2>/dev/null; then
+  echo "Stopping background pipeline warming (um-warm-rest.service)..."
+  systemctl --user stop um-warm-rest.service 2>/dev/null || true
+fi
 # One run at a time: two share the prefix and the caches, the second fails
 # with "Access denied (os error 5)" and its exit stops the wineserver under
 # the first (both runs of 11:09 and of 11:22 on 2026-12-02 ended together).
@@ -302,7 +308,16 @@ fi
 cd "$root"
 case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
-  warm) args=(warm --used);;
+  warm)
+    warm_flag=--used
+    if [ "${VICTORY_WARM_ALL:-0}" = 1 ] || [ "${VICTORY_WARM:-}" = all ]; then
+      warm_flag=--all
+    fi
+    for arg in "$@"; do
+      if [ "$arg" = --all ]; then warm_flag=--all; fi
+    done
+    args=(warm "$warm_flag")
+    ;;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
 esac
 rm -f "$root/local/restart"
@@ -331,8 +346,12 @@ case "${STEAM_UID_MAP:-auto}" in
     ;;
   *) echo "STEAM_UID_MAP must be auto, 0 or 1." >&2; exit 1;;
 esac
-"${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+if [ "${VICTORY_WARM_REST_CHILD:-0}" = 1 ]; then
   unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+else
+  "${inhibit[@]}" systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" -- \
+    unshare "$uid_map" --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
+fi
 code=$?
 if [ "$code" -eq 53 ]; then
   echo "exit code 53 (STATUS_DLL_NOT_FOUND): Wine/Proton (${PROTON_DIR:-$WINE_BIN}) is missing a required Windows 10 DLL or the prefix is incomplete." >&2
@@ -374,5 +393,25 @@ if [ -n "$again" ]; then
   done
   sleep 3
   exec env -i "${restart_env[@]}" "$root/run.sh" "$mode" "${restart_args[@]}"
+fi
+# After a clean non-benchmark play session, warm any remaining cold pipelines
+# in a detached, idle-priority background systemd unit (`VICTORY_WARM_REST=0` disables).
+if [ "$mode" = play ] && [ "$code" -eq 0 ] && [ -z "$bench" ] &&
+   [ "${VICTORY_WARM:-1}" != 0 ] && [ "${VICTORY_WARM_REST:-1}" != 0 ] &&
+   command -v systemd-run >/dev/null; then
+  for _ in $(seq 5); do
+    systemctl --user is-active -q "um-$mode-$$.scope" || break
+    sleep 1
+  done
+  rest_log="$state/run/warm-rest.log"
+  if systemd-run --user --unit=um-warm-rest --collect -q \
+       --working-directory="$root" \
+       --setenv=VICTORY_WARM_REST_CHILD=1 \
+       -p Nice=19 -p CPUSchedulingPolicy=idle \
+       -p "MemoryMax=${cap}M" -p "MemorySwapMax=$swap_limit" \
+       -p "StandardOutput=file:$rest_log" -p "StandardError=append:$rest_log" -- \
+       "$root/run.sh" warm VICTORY_WARM_ALL=1 2>/dev/null; then
+    echo "Background pipeline warming started (um-warm-rest.service; log: $rest_log)."
+  fi
 fi
 exit $code

@@ -195,7 +195,12 @@ class CacheReport:
     warm_bad_lines: int
     warm_refused_lines: int
     early_pipelines_lines: int
+    seed_early_lines: int = 0
     pipeline_folders: tuple[PipelineCacheFolder, ...] = field(default_factory=tuple)
+
+    @property
+    def early_target_count(self) -> int:
+        return max(self.early_pipelines_lines, self.seed_early_lines)
 
     @property
     def active_folder(self) -> PipelineCacheFolder | None:
@@ -339,6 +344,7 @@ def inspect_cache(
         warm_bad_lines=_count_nonempty_lines(pipelines_dir / "warm-bad.txt"),
         warm_refused_lines=_count_nonempty_lines(pipelines_dir / "warm-refused.txt"),
         early_pipelines_lines=_count_nonempty_lines(pipelines_dir / "early-pipelines.txt"),
+        seed_early_lines=_count_nonempty_lines(repo / "config" / "early-pipelines.seed.txt"),
         pipeline_folders=folders,
     )
 
