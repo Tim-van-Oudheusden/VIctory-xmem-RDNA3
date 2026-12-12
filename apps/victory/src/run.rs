@@ -43,6 +43,26 @@ fn ignore_ffx_scale(console: Console, asked: Option<&str>) -> bool {
     matches!(console, Console::SeriesS) && asked.is_some_and(|s| !s.trim().is_empty())
 }
 
+#[cfg(windows)]
+fn enable_frame_generation(dir: &Path) {
+    match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
+        Ok(dll) => {
+            println!("frame gen      {dll}");
+            if let Some(base) = victory_hle::modules::fidelityfx::frame_generation_module() {
+                // SAFETY: `base` is the freshly loaded `HMODULE` for `dll` before
+                // any frame-generation context or pacing thread has been created.
+                let polls = unsafe {
+                    victory_loader::counter_polls::pace_loaded_dll(Path::new(&dll), base)
+                };
+                if polls > 0 {
+                    println!("frame gen pace {polls} QPC wait loop(s) paced");
+                }
+            }
+        }
+        Err(why) => eprintln!("VIctory: no frame generation: {why}"),
+    }
+}
+
 /// Computes the internal render dimensions the title will create targets at,
 /// used to expand Series X Pool 2 and transient page budgets automatically
 /// whenever internal resolution exceeds `2560x1440` (`#1017`).
@@ -268,11 +288,7 @@ pub fn run(
             .with_context(|| format!("loading Intel XeSS from {}", dir.display()))?;
         if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
             match cfg.fidelityfx_dir.as_deref() {
-                Some(ffx_dir) => match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir)
-                {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                },
+                Some(ffx_dir) => enable_frame_generation(ffx_dir),
                 None => eprintln!(
                     "VIctory: no frame generation: amd_fidelityfx_framegeneration_dx12.dll not found (run ./setup.sh fsr4)"
                 ),
@@ -294,10 +310,7 @@ pub fn run(
             .map_err(anyhow::Error::msg)
             .with_context(|| format!("loading FSR 4.1 from {}", dir.display()))?;
         if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN").is_some_and(|v| v == "1") {
-            match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
-                Ok(dll) => println!("frame gen      {dll}"),
-                Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-            }
+            enable_frame_generation(dir);
         }
         // SAFETY: Windows supports setting the environment across threads.
         // No title code has run or queried DXGI yet.
@@ -335,10 +348,7 @@ pub fn run(
                 .is_some_and(|v| v == "1" || v == "4")
                 && let Some(ffx_dir) = cfg.fidelityfx_dir.as_deref()
             {
-                match victory_hle::modules::fidelityfx::use_frame_generation(ffx_dir) {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                }
+                enable_frame_generation(ffx_dir);
             }
         }
         if !host_upscaler_serving && host_fsr && cfg.fidelityfx_dir.is_none() {
@@ -359,10 +369,7 @@ pub fn run(
             if std::env::var_os("VICTORY_FIDELITYFX_FRAMEGEN")
                 .is_some_and(|v| v == "1" || v == "4")
             {
-                match victory_hle::modules::fidelityfx::use_frame_generation(dir) {
-                    Ok(dll) => println!("frame gen      {dll}"),
-                    Err(why) => eprintln!("VIctory: no frame generation: {why}"),
-                }
+                enable_frame_generation(dir);
             }
         }
         victory_loader::load(&prepared, &images)?

@@ -14,7 +14,7 @@
 use std::ffi::{CStr, c_void};
 use std::path::Path;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -386,6 +386,14 @@ fn select_provider(
     }
 }
 
+static LOADED_MODULE: AtomicUsize = AtomicUsize::new(0);
+
+/// Base address (`HMODULE`) of the loaded frame-generation DLL, if any.
+pub(crate) fn loaded_module() -> Option<usize> {
+    let base = LOADED_MODULE.load(Ordering::Acquire);
+    (base != 0).then_some(base)
+}
+
 /// Loads AMD's frame generation from `dir`, which turns it on: the DLL's
 /// path, or why not.
 pub(crate) fn load(dir: &Path) -> Result<String, String> {
@@ -433,6 +441,7 @@ pub(crate) fn load(dir: &Path) -> Result<String, String> {
         }
     };
     let _ = API.set(api);
+    LOADED_MODULE.store(module as usize, Ordering::Release);
     Ok(path.display().to_string())
 }
 

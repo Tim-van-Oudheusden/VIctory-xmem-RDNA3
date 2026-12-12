@@ -29,6 +29,7 @@ pub mod bench_route;
 pub mod callhook;
 #[cfg(windows)]
 mod console_insn;
+pub mod counter_polls;
 mod crash;
 #[cfg(windows)]
 pub mod descriptor_sites;

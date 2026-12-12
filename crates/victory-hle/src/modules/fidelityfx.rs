@@ -272,6 +272,11 @@ pub fn use_frame_generation(dir: &Path) -> Result<String, String> {
     victory_gpu::external::use_frame_generation(dir)
 }
 
+/// Base address (`HMODULE`) of the loaded frame-generation DLL, if loaded.
+pub fn frame_generation_module() -> Option<usize> {
+    victory_gpu::external::frame_generation_module()
+}
+
 pub use victory_gpu::external::Camera;
 
 /// Installs the title viewport camera reader used by host frame generation.

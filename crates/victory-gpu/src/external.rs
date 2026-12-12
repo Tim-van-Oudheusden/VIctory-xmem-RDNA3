@@ -144,6 +144,11 @@ pub fn use_frame_generation(dir: &std::path::Path) -> Result<String, String> {
     crate::framegen::load(dir)
 }
 
+/// Base address (`HMODULE`) of the loaded frame-generation DLL, if loaded.
+pub fn frame_generation_module() -> Option<usize> {
+    crate::framegen::loaded_module()
+}
+
 /// Records the active host upscaler version string (e.g. `"4.1.2"`, `"3.1.6"`, or `"XeSS 3.0.2"`).
 pub fn set_upscaler_version(version: String) {
     let _ = UPSCALER_VERSION.set(version);

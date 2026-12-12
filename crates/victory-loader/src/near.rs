@@ -106,16 +106,16 @@ pub(crate) unsafe fn free_near(ptr: *mut u8) {
 }
 
 /// Copies `bytes` into a fresh `PAGE_EXECUTE_READ` page within 32-bit jump/call
-/// reach of `at`, flushes the instruction cache, and returns its address.
+/// reach of every address in `reach`, flushes the instruction cache, and
+/// returns its address.
 #[cfg(windows)]
-pub(crate) fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
+pub(crate) fn place_near_range(what: &str, reach: Range<usize>, bytes: &[u8]) -> Option<usize> {
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READ, VirtualProtect};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    const INSTRUCTION: usize = 15;
     let len = bytes.len().max(1);
-    let place = alloc_near_range(at..at.saturating_add(INSTRUCTION), len).ok()?;
+    let place = alloc_near_range(reach, len).ok()?;
     // SAFETY: `place` is a fresh RW allocation of at least `bytes.len()` bytes.
     unsafe {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len());
@@ -128,6 +128,14 @@ pub(crate) fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
         FlushInstructionCache(GetCurrentProcess(), place.cast(), len);
     }
     Some(place as usize)
+}
+
+/// Copies `bytes` into a fresh `PAGE_EXECUTE_READ` page within 32-bit jump/call
+/// reach of `at`, flushes the instruction cache, and returns its address.
+#[cfg(windows)]
+pub(crate) fn place_near(what: &str, at: usize, bytes: &[u8]) -> Option<usize> {
+    const INSTRUCTION: usize = 15;
+    place_near_range(what, at..at.saturating_add(INSTRUCTION), bytes)
 }
 
 #[cfg(test)]
