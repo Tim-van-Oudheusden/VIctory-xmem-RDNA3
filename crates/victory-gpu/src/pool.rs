@@ -1866,6 +1866,14 @@ fn where_the_card_reads(heap: &ID3D12Heap, texture: &ID3D12Resource, piece: Piec
 /// Textures made in the last second ([`fresh`]), and when.
 static RECENT: Mutex<VecDeque<(usize, u64)>> = Mutex::new(VecDeque::new());
 
+/// Clears stale raw COM pointers recorded by earlier unit tests so a newly
+/// allocated resource that reuses a freed heap address does not falsely test
+/// as fresh.
+#[cfg(test)]
+pub(crate) fn clear_recent_for_test() {
+    RECENT.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
 /// Whether `texture` was made in a block in the last second.
 pub(crate) fn fresh(texture: &ID3D12Resource) -> bool {
     let raw = texture.as_raw() as usize;

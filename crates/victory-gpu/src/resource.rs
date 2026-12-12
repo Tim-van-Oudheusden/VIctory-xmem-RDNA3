@@ -8969,6 +8969,7 @@ float4 lit() : SV_Target { return 1.0; }
         if crate::host::host().is_none() {
             return;
         }
+        crate::pool::clear_recent_for_test();
         let sampled_desc = ResourceDesc {
             dimension: 3, // TEXTURE2D
             alignment: 0,
