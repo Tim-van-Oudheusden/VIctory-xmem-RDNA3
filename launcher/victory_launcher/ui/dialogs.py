@@ -556,3 +556,45 @@ def ask_clone_location(
 
     dialog.connect("response", _on_resp)
     dialog.present(parent)
+
+
+def ask_distrobox_name(
+    parent: Gtk.Window,
+    *,
+    suggested: str,
+    containers: tuple[str, ...],
+    on_confirm: Callable[[str], None],
+) -> None:
+    """Ask for a name for a new Fedora build container, rejecting invalid or duplicate names."""
+    from victory_launcher.core.install import valid_distrobox_name
+
+    dialog = Adw.AlertDialog(
+        heading="Create Fedora Build Container",
+        body=(
+            "Creates a fresh Fedora distrobox (fedora:latest) for setup and builds without touching "
+            "your existing containers. Choose an unused name using letters, numbers, dots, underscores, or hyphens."
+        ),
+    )
+    group = Adw.PreferencesGroup()
+    name_row = Adw.EntryRow(title="Container Name")
+    name_row.set_text(suggested)
+    group.add(name_row)
+    dialog.set_extra_child(group)
+    dialog.add_response("cancel", "Cancel")
+    dialog.add_response("create", "Create")
+    dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+    dialog.set_default_response("create")
+    dialog.set_close_response("cancel")
+
+    def _changed(_row: Adw.EntryRow) -> None:
+        dialog.set_response_enabled("create", valid_distrobox_name(name_row.get_text().strip(), containers))
+
+    def _response(_dlg: Adw.AlertDialog, response: str) -> None:
+        name = name_row.get_text().strip()
+        if response == "create" and valid_distrobox_name(name, containers):
+            on_confirm(name)
+
+    name_row.connect("changed", _changed)
+    _changed(name_row)
+    dialog.connect("response", _response)
+    dialog.present(parent)

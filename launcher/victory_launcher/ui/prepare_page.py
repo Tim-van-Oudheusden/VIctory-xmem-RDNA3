@@ -99,12 +99,19 @@ class PreparePage(Gtk.Box):
         self._missing_icon = Gtk.Image(icon_name="dialog-warning-symbolic", valign=Gtk.Align.CENTER)
         self._missing_icon.add_css_class("warning")
         self._missing_row.add_prefix(self._missing_icon)
+        missing_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, valign=Gtk.Align.CENTER)
+        self._create_for_outdated_btn = Gtk.Button(label="Create Fedora Container", valign=Gtk.Align.CENTER)
+        self._create_for_outdated_btn.connect("clicked", lambda _b: on_create_distrobox())
+        self._create_for_outdated_btn.set_visible(False)
         self._install_missing_btn = Gtk.Button(label="Install", valign=Gtk.Align.CENTER)
         self._install_missing_btn.add_css_class("suggested-action")
         self._install_missing_btn.connect("clicked", lambda _b: on_install_missing())
-        self._missing_row.add_suffix(self._install_missing_btn)
+        missing_btns.append(self._create_for_outdated_btn)
+        missing_btns.append(self._install_missing_btn)
+        self._missing_row.add_suffix(missing_btns)
         self._missing_group.add(self._missing_row)
         self._missing_group.set_visible(False)
+        self._step_buttons.append(self._create_for_outdated_btn)
         self._step_buttons.append(self._install_missing_btn)
         page.add(self._missing_group)
 
@@ -133,7 +140,7 @@ class PreparePage(Gtk.Box):
 
         self._create_db_row = make_action_row(
             "Create a Build Container",
-            "Makes a Fedora distrobox named “development” for setup and builds. Needs distrobox and podman.",
+            "Creates a fresh Fedora distrobox for setup and builds (leaves existing containers untouched). Needs distrobox and podman.",
         )
         create_btn = Gtk.Button(label="Create", valign=Gtk.Align.CENTER)
         create_btn.connect("clicked", lambda _b: on_create_distrobox())
@@ -233,7 +240,8 @@ class PreparePage(Gtk.Box):
         self._updating_env = True
         try:
             self._distroboxes = list(containers)
-            self._create_db_row.set_visible(not containers)
+            # Keep container creation available even when unrelated containers (e.g. Ubuntu) exist (#943, #1105).
+            self._create_db_row.set_visible(True)
             if not containers:
                 self._db_combo.set_model(Gtk.StringList.new(["(no distrobox detected)"]))
                 self._db_combo.set_selected(0)
@@ -258,17 +266,36 @@ class PreparePage(Gtk.Box):
         outdated = outdated or {}
         old = [name for name in names if name in outdated]
         missing = [name for name in names if name not in outdated]
+        is_nix = target.startswith("Add these dependencies")
         parts = []
         if missing:
             parts.append("Missing or unavailable: " + " ".join(missing))
         if old:
             parts.extend(f"{name}: {outdated[name]}" for name in old)
-            parts.append("If no newer package is available, use a newer supported build environment.")
+            parts.append(
+                "This distro/container does not provide new enough library versions if an update finds nothing newer. "
+                "Create or switch to a Fedora build container."
+            )
         parts.append(target + ".")
-        self._missing_row.set_title(f"{len(missing)} Missing / {len(old)} Outdated" if old else f"{len(missing)} Missing")
+        if old and missing:
+            title = f"{len(missing)} Missing / {len(old)} Outdated"
+        elif old:
+            title = f"{len(old)} Outdated"
+        else:
+            title = f"{len(missing)} Missing"
+        self._missing_row.set_title(title)
         self._missing_row.set_subtitle(esc("\n".join(parts)))
-        self._install_missing_btn.set_label("Install / Update" if old else "Install")
-        self._install_missing_btn.set_visible(not target.startswith("Add these dependencies"))
+        show_create = bool(old) and not is_nix
+        self._create_for_outdated_btn.set_visible(show_create)
+        if show_create and not missing:
+            self._create_for_outdated_btn.add_css_class("suggested-action")
+            self._install_missing_btn.remove_css_class("suggested-action")
+            self._install_missing_btn.set_label("Try Update")
+        else:
+            self._create_for_outdated_btn.remove_css_class("suggested-action")
+            self._install_missing_btn.add_css_class("suggested-action")
+            self._install_missing_btn.set_label("Install / Update" if old else "Install")
+        self._install_missing_btn.set_visible(not is_nix)
         self._missing_group.set_visible(True)
 
     def _emit_env_changed(self, *_args: object) -> None:

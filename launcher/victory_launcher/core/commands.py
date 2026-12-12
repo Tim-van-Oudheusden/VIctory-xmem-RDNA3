@@ -9,10 +9,22 @@ Follows the Dailies and pindu-launcher conventions:
 
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# Setup steps that interact with host Proton/Wine or only download DLLs and should
+# run on the host even when builds use a distrobox container (where host
+# `/usr/share/steam/compatibilitytools.d` is hidden and 32-bit libs are absent).
+HOST_ONLY_SETUP_STEPS: frozenset[str] = frozenset({"prefix", "fsr4", "xess"})
+
+# Full setup steps that belong inside the distrobox build container; `prefix` runs
+# on the host right after so it uses the host's Proton/Wine and 32-bit libraries.
+DISTROBOX_FULL_SETUP_STEPS: tuple[str, ...] = ("sdk", "dlls", "mesa", "vkd3d", "victory")
 
 # Error returned by flatpak-session-helper when HostCommand is probed with empty args.
 # Reaching the helper proves `--talk-name=org.freedesktop.Flatpak` is granted.
@@ -175,10 +187,12 @@ def parse_active_scopes(output: str) -> list[str]:
     return units
 
 
-def parse_distrobox_list(output: str) -> list[str]:
-    """Parse container names from `distrobox list` table output."""
-    names: list[str] = []
-    for line in output.splitlines():
+def parse_distrobox_entries(output: str) -> list[tuple[str, str]]:
+    """Parse `(name, image)` pairs from `distrobox list` table output."""
+    entries: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for raw in output.splitlines():
+        line = _ANSI_RE.sub("", raw)
         if "|" not in line:
             continue
         parts = [p.strip() for p in line.split("|")]
@@ -188,9 +202,36 @@ def parse_distrobox_list(output: str) -> list[str]:
         name = parts[1]
         if header_id == "ID" or not name or name.upper() == "NAME":
             continue
-        if name not in names:
-            names.append(name)
-    return names
+        image = parts[3] if len(parts) >= 4 else ""
+        if name not in seen:
+            seen.add(name)
+            entries.append((name, image))
+    return entries
+
+
+def parse_distrobox_list(output: str) -> list[str]:
+    """Parse container names from `distrobox list` table output."""
+    return [name for name, _image in parse_distrobox_entries(output)]
+
+
+def choose_default_distrobox(entries: Sequence[tuple[str, str]]) -> str:
+    """Pick the best default build container when the user has not saved one yet.
+
+    Prefers a container named `development`, then rolling/recent images known to
+    ship Mesa 26.3.1's `libdrm`/`wayland-protocols` versions (Fedora, Arch,
+    Tumbleweed, Debian sid/unstable), before falling back to the first container.
+    """
+    if not entries:
+        return ""
+    for name, _image in entries:
+        if name == "development":
+            return name
+    preferred_tokens = ("fedora", "archlinux", "arch:", "cachyos", "tumbleweed", "debian:sid", "debian:unstable")
+    for name, image in entries:
+        img = image.lower()
+        if any(tok in img for tok in preferred_tokens):
+            return name
+    return entries[0][0]
 
 
 def git_command(repo: Path, *args: str) -> HostCommand:

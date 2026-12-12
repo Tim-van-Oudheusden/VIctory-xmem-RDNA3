@@ -31,8 +31,11 @@ from victory_launcher.core.benchmark import (
 )
 from victory_launcher.core.cache_status import CacheReport, format_bytes, inspect_cache, prune_old_pipeline_caches
 from victory_launcher.core.commands import (
+    DISTROBOX_FULL_SETUP_STEPS,
+    HOST_ONLY_SETUP_STEPS,
     HostCommand,
     build_script_command,
+    choose_default_distrobox,
     git_command,
     profile_dir_path,
     run_script_command,
@@ -54,9 +57,11 @@ from victory_launcher.core.install import (
     create_distrobox_command,
     distrobox_install_command,
     host_install_command,
+    install_made_no_changes,
     install_script,
     is_immutable_os,
     is_newer,
+    next_distrobox_name,
     parse_install_first,
     parse_outdated_modules,
     read_checkout_launcher_version,
@@ -164,6 +169,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._host_immutable = False
         self._missing_programs: tuple[list[str], list[str]] = ([], [])
         self._task_install_first: list[str] = []
+        self._task_output_lines: list[str] = []
         self._outdated_modules: dict[str, str] = {}
         self._checkout_launcher_version = ""
 
@@ -614,24 +620,26 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
     def detect_build_env_async(self) -> None:
         def _worker() -> None:
-            containers = host.query_distroboxes()
+            entries = host.query_distrobox_entries()
             native_ok = host.host_has_native_build_tools()
-            GLib.idle_add(self._apply_build_env, containers, native_ok)
+            GLib.idle_add(self._apply_build_env, entries, native_ok)
 
         threading.Thread(target=_worker, name="detect-distrobox", daemon=True).start()
 
-    def _apply_build_env(self, containers: list[str], native_ok: bool) -> bool:
+    def _apply_build_env(self, entries: list[tuple[str, str]], native_ok: bool) -> bool:
+        containers = [name for name, _image in entries]
         self._distroboxes = containers
         selected = self._cfg.distrobox_name
         use_db = self._cfg.use_distrobox_for_build
-        if not selected and containers:
-            selected = "development" if "development" in containers else containers[0]
-            if not native_ok:
+        if (not selected or selected not in containers) and containers:
+            selected = choose_default_distrobox(entries)
+            if not native_ok or self._cfg.use_distrobox_for_build:
                 use_db = True
                 self._cfg.distrobox_name = selected
                 self._cfg.use_distrobox_for_build = True
                 self._cfg.save()
         self._prepare.set_distroboxes(containers, selected=selected, use_distrobox=use_db)
+        self._show_missing_programs()
         return GLib.SOURCE_REMOVE
 
     def _on_nix_shell_changed(self, value: str) -> None:
@@ -644,6 +652,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._cfg.use_distrobox_for_build = use_distrobox
         self._cfg.distrobox_name = container_name
         self._cfg.save()
+        self._show_missing_programs()
 
     # --- Start / Stop Game & Prepare Workflows ---
 
@@ -714,6 +723,7 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         self._active_step_id = step_id
         self._task_install_first = []
+        self._task_output_lines = []
         banner = f"\n=== Starting {label} ===\n"
         self._dashboard.append_log(banner)
         self._prepare.append_log(banner)
@@ -730,8 +740,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._sync_running_ui()
 
     def _append_task_output(self, line: str) -> bool:
-        if "install first:" in line or "does not satisfy requirement)" in line:
+        if (
+            "install first:" in line
+            or "install first, before the prefix is made:" in line
+            or "does not satisfy requirement)" in line
+        ):
             self._task_install_first.append(line)
+        self._task_output_lines.append(line)
+        if len(self._task_output_lines) > 200:
+            del self._task_output_lines[:100]
         self._dashboard.append_log(line)
         self._prepare.append_log(line)
         if self._benchmark_active:
@@ -1132,10 +1149,23 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         db_name = self._cfg.distrobox_name
 
         if step_id == "setup":
-            cmd = setup_script_command(self._repo, (), distrobox_name=db_name, use_distrobox=use_db)
+            if use_db:
+                # Build inside the distrobox container, then run `prefix` on the host so
+                # wineboot uses the host's Proton/Wine and 32-bit runtime libraries.
+                cmd = setup_script_command(
+                    self._repo,
+                    DISTROBOX_FULL_SETUP_STEPS,
+                    distrobox_name=db_name,
+                    use_distrobox=True,
+                )
+                self._queued_steps = [s for s in self._queued_steps if s != "prefix"]
+                self._queued_steps.insert(0, "prefix")
+            else:
+                cmd = setup_script_command(self._repo, (), distrobox_name=db_name, use_distrobox=False)
             self._start_streaming_task("Full Setup (./setup.sh)", cmd, step_id="setup")
         elif step_id in ("sdk", "dlls", "fsr4", "xess", "mesa", "vkd3d", "prefix"):
-            cmd = setup_script_command(self._repo, [step_id], distrobox_name=db_name, use_distrobox=use_db)
+            step_use_db = use_db and step_id not in HOST_ONLY_SETUP_STEPS
+            cmd = setup_script_command(self._repo, [step_id], distrobox_name=db_name, use_distrobox=step_use_db)
             self._start_streaming_task(f"Setup {step_id}", cmd, step_id=step_id)
         elif step_id == "build":
             cmd = build_script_command(self._repo, distrobox_name=db_name, use_distrobox=use_db)
@@ -1765,7 +1795,8 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         if kind == "nix":
             self.toast("Add the missing dependencies to your Nix shell file, then rerun Setup.")
             return
-        script = install_script(programs, modules)
+        script = install_script(programs, modules, upgrade=bool(self._outdated_modules))
+        had_outdated = bool(self._outdated_modules)
         if kind == "distrobox":
             cmd = distrobox_install_command(self._cfg.distrobox_name, script)
         elif kind == "host":
@@ -1776,10 +1807,15 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
 
         def _after(code: int) -> None:
             if code == 0:
-                self._missing_programs = ([], [])
-                self._outdated_modules = {}
-                self._show_missing_programs()
-                self.toast("Installed. Run Setup again to continue.")
+                if had_outdated and install_made_no_changes(self._task_output_lines):
+                    self.toast(
+                        "No newer library versions are available here — create or switch to a Fedora build container."
+                    )
+                else:
+                    self._missing_programs = ([], [])
+                    self._outdated_modules = {}
+                    self._show_missing_programs()
+                    self.toast("Installed. Run Setup again to continue.")
             else:
                 self.toast(f"Installing exited with code {code} — see the output below.")
             self.refresh_all()
@@ -1787,18 +1823,35 @@ class VictoryLauncherWindow(Adw.ApplicationWindow):
         self._start_streaming_task("Install Missing Programs", cmd, on_finished=_after)
 
     def _create_distrobox(self) -> None:
+        suggested = next_distrobox_name(self._distroboxes)
+        dialogs.ask_distrobox_name(
+            self,
+            suggested=suggested,
+            containers=tuple(self._distroboxes),
+            on_confirm=self._create_distrobox_named,
+        )
+
+    def _create_distrobox_named(self, name: str) -> None:
+        try:
+            cmd = create_distrobox_command(name=name)
+        except ValueError as exc:
+            self.toast(str(exc))
+            return
+
         def _after(code: int) -> None:
             if code == 0:
-                self._cfg.distrobox_name = "development"
+                self._cfg.distrobox_name = name
                 self._cfg.use_distrobox_for_build = True
                 self._cfg.save()
-                self.toast("Created the “development” container. Setup and builds now run inside it.")
+                self._missing_programs = ([], [])
+                self._outdated_modules = {}
+                self.toast(f"Created the “{name}” Fedora container. Setup and builds now run inside it.")
                 self._show_missing_programs()
             else:
                 self.toast(f"distrobox create exited with code {code} — is distrobox installed?")
             self.detect_build_env_async()
 
-        self._start_streaming_task("Create Build Container", create_distrobox_command(), on_finished=_after)
+        self._start_streaming_task(f"Create Build Container ({name})", cmd, on_finished=_after)
 
     def prompt_clone_repo(self) -> None:
         dialogs.ask_clone_location(self, default_parent=Path.home(), on_confirm=self._clone_repo)

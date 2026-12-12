@@ -24,6 +24,7 @@ from victory_launcher.core.commands import (
     list_active_scopes_command,
     open_path_command,
     parse_active_scopes,
+    parse_distrobox_entries,
     parse_distrobox_list,
     stop_scopes_command,
     which_command,
@@ -264,20 +265,29 @@ def query_expected_source_id(repo: Path) -> str:
     return compute_source_id_from_rev_parse(res.stdout)
 
 
-def query_distroboxes() -> list[str]:
-    """Detect available host distrobox containers (empty list if none)."""
-    res = run_sync(HostCommand(argv=("distrobox", "list")), timeout=8.0)
+def query_distrobox_entries() -> list[tuple[str, str]]:
+    """Detect available host distrobox containers as `(name, image)` pairs."""
+    res = run_sync(HostCommand(argv=("distrobox", "list", "--no-color")), timeout=8.0)
+    if res.returncode != 0:
+        res = run_sync(HostCommand(argv=("distrobox", "list")), timeout=8.0)
     if res.returncode != 0:
         return []
-    return parse_distrobox_list(res.stdout)
+    return parse_distrobox_entries(res.stdout)
+
+
+def query_distroboxes() -> list[str]:
+    """Detect available host distrobox containers (empty list if none)."""
+    return [name for name, _image in query_distrobox_entries()]
 
 
 def host_has_native_build_tools() -> bool:
-    """Return True if host PATH has `cargo` and `clang-cl` natively."""
-    res = run_sync(
-        HostCommand(argv=("sh", "-c", "command -v cargo >/dev/null && command -v clang-cl >/dev/null")),
-        timeout=5.0,
+    """Return True if host PATH (including ~/.cargo/bin) has `cargo` and `clang-cl` natively."""
+    probe = (
+        'PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"; '
+        'command -v cargo >/dev/null 2>&1 && '
+        '(command -v clang-cl >/dev/null 2>&1 || ls /usr/lib/llvm-*/bin/clang-cl >/dev/null 2>&1)'
     )
+    res = run_sync(HostCommand(argv=("sh", "-c", probe)), timeout=5.0)
     return res.returncode == 0
 
 

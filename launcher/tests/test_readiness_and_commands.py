@@ -13,12 +13,16 @@ import unittest
 from pathlib import Path
 
 from victory_launcher.core.commands import (
+    DISTROBOX_FULL_SETUP_STEPS,
     HELPER_REJECTED_ARGS,
+    HOST_ONLY_SETUP_STEPS,
     PROFILE_DIR_REL,
     build_script_command,
+    choose_default_distrobox,
     host_access_granted,
     open_path_command,
     parse_active_scopes,
+    parse_distrobox_entries,
     parse_distrobox_list,
     profile_dir_path,
     run_script_command,
@@ -124,10 +128,26 @@ class ReadinessAndCommandsTests(unittest.TestCase):
 
         db_out = (
             "ID           | NAME                 | STATUS             | IMAGE\n"
-            "a40fcbc990b1 | development          | Up 7 hours         | quay.io/fedora/fedora:rawhide\n"
-            "a218b560aa4b | fedora               | Exited             | ghcr.io/ublue-os/fedora-toolbox:latest\n"
+            "\x1b[32ma40fcbc990b1\x1b[0m | ubuntu               | Up 2 hours         | docker.io/library/ubuntu:24.04\n"
+            "a218b560aa4b | fedora-dev           | Exited             | registry.fedoraproject.org/fedora:latest\n"
         )
-        self.assertEqual(parse_distrobox_list(db_out), ["development", "fedora"])
+        entries = parse_distrobox_entries(db_out)
+        self.assertEqual(
+            entries,
+            [
+                ("ubuntu", "docker.io/library/ubuntu:24.04"),
+                ("fedora-dev", "registry.fedoraproject.org/fedora:latest"),
+            ],
+        )
+        self.assertEqual(parse_distrobox_list(db_out), ["ubuntu", "fedora-dev"])
+        self.assertEqual(choose_default_distrobox(entries), "fedora-dev")
+        self.assertEqual(
+            choose_default_distrobox([*entries, ("development", "docker.io/library/ubuntu:24.04")]),
+            "development",
+        )
+        self.assertEqual(HOST_ONLY_SETUP_STEPS, frozenset({"prefix", "fsr4", "xess"}))
+        self.assertNotIn("prefix", DISTROBOX_FULL_SETUP_STEPS)
+        self.assertNotIn("wine", DISTROBOX_FULL_SETUP_STEPS)
 
         self.assertTrue(host_access_granted(HELPER_REJECTED_ARGS))
         self.assertFalse(host_access_granted("org.freedesktop.DBus.Error.ServiceUnknown"))

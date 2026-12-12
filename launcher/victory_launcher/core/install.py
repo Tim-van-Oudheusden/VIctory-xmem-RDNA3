@@ -72,32 +72,37 @@ def reinstall_launcher_command(repo: Path) -> HostCommand:
 # --- Host build programs (setup.sh's "install first:" lines) -----------------------------------
 
 _INSTALL_FIRST_RE = re.compile(r"install first:\s*(.+)$")
+_INSTALL_PREFIX_LIB32_RE = re.compile(r"install first,\s*before the prefix is made:\s*(.+)$")
 _PC_MODULE_RE = re.compile(r"^[a-z0-9_+\-]+$")
+_DISTROBOX_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
 
 # Programs setup.sh checks for, by package manager. Names are best-effort [inference] where the
 # distribution splits a tool differently; a missing name only makes that one package fail.
 PROGRAM_PACKAGES: Mapping[str, Mapping[str, Sequence[str]]] = {
     "dnf": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
-        "tar": ["tar"], "xz": ["xz"], "python3": ["python3"], "pkg-config": ["pkgconf-pkg-config"],
+        "tar": ["tar"], "xz": ["xz"], "python3": ["python3"], "python3-venv": ["python3"],
+        "pkg-config": ["pkgconf-pkg-config"],
         "ninja": ["ninja-build"], "glslangValidator": ["glslang"], "clang-cl": ["clang"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["mingw64-gcc"],
         "x86_64-w64-mingw32-g++": ["mingw64-gcc-c++"], "x86_64-w64-mingw32-strip": ["mingw64-binutils"],
-        "widl": ["wine-devel"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
+        "widl": ["mingw-w64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
         "systemd-run": ["systemd"], "unshare": ["util-linux"], "wine": ["wine"],
+        "32-bit glibc": ["glibc.i686"], "32-bit FreeType": ["freetype.i686"],
     },
     "apt": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
-        "tar": ["tar"], "xz": ["xz-utils"], "python3": ["python3", "python3-venv"], "pkg-config": ["pkg-config"],
+        "tar": ["tar"], "xz": ["xz-utils"], "python3": ["python3", "python3-venv"],
+        "python3-venv": ["python3-venv"], "pkg-config": ["pkg-config"],
         "ninja": ["ninja-build"], "glslangValidator": ["glslang-tools"], "clang-cl": ["clang", "clang-tools"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["gcc-mingw-w64-x86-64"],
         "x86_64-w64-mingw32-g++": ["g++-mingw-w64-x86-64"], "x86_64-w64-mingw32-strip": ["binutils-mingw-w64-x86-64"],
-        "widl": ["wine64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
+        "widl": ["mingw-w64-tools"], "make": ["make"], "flex": ["flex"], "bison": ["bison"],
         "systemd-run": ["systemd"], "unshare": ["util-linux"], "wine": ["wine"],
     },
     "pacman": {
         "rustup": ["rustup"], "cargo": ["rustup"], "git": ["git"], "curl": ["curl"], "unzip": ["unzip"],
-        "tar": ["tar"], "xz": ["xz"], "python3": ["python"], "pkg-config": ["pkgconf"],
+        "tar": ["tar"], "xz": ["xz"], "python3": ["python"], "python3-venv": ["python"], "pkg-config": ["pkgconf"],
         "ninja": ["ninja"], "glslangValidator": ["glslang"], "clang-cl": ["clang"], "lld-link": ["lld"],
         "llvm-lib": ["llvm"], "x86_64-w64-mingw32-gcc": ["mingw-w64-gcc"],
         "x86_64-w64-mingw32-g++": ["mingw-w64-gcc"], "x86_64-w64-mingw32-strip": ["mingw-w64-binutils"],
@@ -120,7 +125,7 @@ MESA_DEV_PACKAGES: Mapping[str, Sequence[str]] = {
 INSTALL_ARGV: Mapping[str, Sequence[str]] = {
     "dnf": ("dnf", "install", "-y"),
     "apt": ("apt-get", "install", "-y"),
-    "pacman": ("pacman", "-S", "--needed", "--noconfirm"),
+    "pacman": ("pacman", "-Syu", "--needed", "--noconfirm"),
 }
 
 
@@ -129,11 +134,20 @@ def parse_install_first(lines: Iterable[str]) -> tuple[list[str], list[str]]:
 
     The program line is plain names (`git ninja`); the Mesa line is pkg-config requirements such
     as `libdrm >= 2.4.133 xcb-dri3 >= 1.13`, of which only the module names are kept.
+    Also parses `install first, before the prefix is made: 32-bit glibc 32-bit FreeType`.
     """
     programs: list[str] = []
     modules: list[str] = []
     for line in lines:
-        m = _INSTALL_FIRST_RE.search(line.strip())
+        stripped = line.strip()
+        m32 = _INSTALL_PREFIX_LIB32_RE.search(stripped)
+        if m32:
+            tail = m32.group(1)
+            for label in ("32-bit glibc", "32-bit FreeType"):
+                if label in tail and label not in programs:
+                    programs.append(label)
+            continue
+        m = _INSTALL_FIRST_RE.search(stripped)
         if not m:
             continue
         tokens = m.group(1).split()
@@ -191,20 +205,50 @@ def packages_for(manager: str, programs: Sequence[str], modules: Sequence[str]) 
     return pkgs, unknown
 
 
-def install_script(programs: Sequence[str], modules: Sequence[str]) -> str:
+def install_script(programs: Sequence[str], modules: Sequence[str], *, upgrade: bool = False) -> str:
     """A POSIX sh script that picks the package manager it finds and installs the right names."""
     branches: list[str] = []
     for manager, probe in (("dnf", "dnf"), ("apt", "apt-get"), ("pacman", "pacman")):
         pkgs, _unknown = packages_for(manager, programs, modules)
         if not pkgs:
             continue
+        quoted_pkgs = " ".join(shlex.quote(a) for a in pkgs)
         cmd = " ".join(shlex.quote(a) for a in (*INSTALL_ARGV[manager], *pkgs))
-        branches.append(f"command -v {probe} >/dev/null 2>&1; then\n  echo '+ {cmd}'\n  exec {cmd}")
+        if manager == "dnf":
+            lines = []
+            if upgrade:
+                up_cmd = f"dnf upgrade -y --refresh {quoted_pkgs}"
+                lines.append(f"  echo '+ {up_cmd}'")
+                lines.append(f"  {up_cmd} || true")
+            lines.append(f"  echo '+ {cmd}'")
+            lines.append(f"  exec {cmd}")
+            branches.append(f"command -v {probe} >/dev/null 2>&1; then\n" + "\n".join(lines))
+        elif manager == "apt":
+            lines = [
+                "  echo '+ apt-get update'",
+                "  apt-get update || true",
+                f"  echo '+ {cmd}'",
+                f"  exec env DEBIAN_FRONTEND=noninteractive {cmd}",
+            ]
+            branches.append(f"command -v {probe} >/dev/null 2>&1; then\n" + "\n".join(lines))
+        else:
+            branches.append(f"command -v {probe} >/dev/null 2>&1; then\n  echo '+ {cmd}'\n  exec {cmd}")
     if not branches:
         return "echo 'Nothing to install.'"
     body = "if " + "\nelif ".join(branches)
     body += "\nelse\n  echo 'No supported package manager (dnf, apt-get, pacman) found.' >&2\n  exit 1\nfi"
     return body
+
+
+_NO_CHANGES_RE = re.compile(
+    r"(?:0 upgraded,\s*0 newly installed|Nothing to do\.|there is nothing to do)",
+    re.IGNORECASE,
+)
+
+
+def install_made_no_changes(lines: Iterable[str]) -> bool:
+    """Return True when the package manager exited cleanly without installing or upgrading anything."""
+    return any(_NO_CHANGES_RE.search(line) for line in lines)
 
 
 def host_install_command(script: str) -> HostCommand:
@@ -217,10 +261,28 @@ def distrobox_install_command(container: str, script: str) -> HostCommand:
     return HostCommand(argv=("distrobox", "enter", "--no-tty", container, "--", "sudo", "sh", "-c", script))
 
 
+def next_distrobox_name(containers: Iterable[str]) -> str:
+    """Pick the default unused build container name (`development`, `development-2`, ...)."""
+    names = set(containers)
+    if DEFAULT_DISTROBOX_NAME not in names:
+        return DEFAULT_DISTROBOX_NAME
+    suffix = 2
+    while f"{DEFAULT_DISTROBOX_NAME}-{suffix}" in names:
+        suffix += 1
+    return f"{DEFAULT_DISTROBOX_NAME}-{suffix}"
+
+
+def valid_distrobox_name(name: str, containers: Iterable[str] = ()) -> bool:
+    """Return True when `name` is a safe container name not already present in `containers`."""
+    return bool(_DISTROBOX_NAME_RE.fullmatch(name)) and name not in set(containers)
+
+
 def create_distrobox_command(
     name: str = DEFAULT_DISTROBOX_NAME, image: str = DEFAULT_DISTROBOX_IMAGE
 ) -> HostCommand:
-    return HostCommand(argv=("distrobox", "create", "--yes", "--name", name, "--image", image))
+    if not valid_distrobox_name(name):
+        raise ValueError(f"Invalid container name: {name!r}")
+    return HostCommand(argv=("distrobox", "create", "--yes", "--pull", "--name", name, "--image", image))
 
 
 def is_immutable_os(os_release_text: str, ostree_booted: bool) -> bool:

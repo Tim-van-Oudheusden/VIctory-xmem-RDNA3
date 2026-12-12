@@ -1,5 +1,13 @@
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -f "$root/run.conf" ] && source "$root/run.conf"
+# Non-login invocations (e.g. `distrobox enter --no-tty` or `flatpak-spawn --host`)
+# do not source shell profiles, so ~/.cargo/bin is missing from PATH even after
+# rustup-init has run. Prepend it whenever it exists.
+_victory_cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+if [ -d "$_victory_cargo_bin" ] && [[ ":$PATH:" != *":$_victory_cargo_bin:"* ]]; then
+  export PATH="$_victory_cargo_bin:$PATH"
+fi
+unset _victory_cargo_bin
 state=$root/local
 export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}

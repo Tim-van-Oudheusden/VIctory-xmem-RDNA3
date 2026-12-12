@@ -11,13 +11,17 @@ from victory_launcher.core.install import (
     PROGRAM_PACKAGES,
     MESA_DEV_PACKAGES,
     clone_command,
+    create_distrobox_command,
     distrobox_install_command,
+    install_made_no_changes,
     install_script,
     is_immutable_os,
     is_newer,
+    next_distrobox_name,
     packages_for,
     parse_install_first,
     read_checkout_launcher_version,
+    valid_distrobox_name,
 )
 
 LAUNCHER_ROOT = Path(__file__).resolve().parents[1]
@@ -62,27 +66,68 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(parse_outdated_modules(lines, []), {})
 
     def test_every_setup_program_has_a_package(self) -> None:
-        progs = setup_sh_programs() + ["wine", "rustup"]
+        progs = setup_sh_programs() + ["wine", "rustup", "python3-venv"]
         for manager, table in PROGRAM_PACKAGES.items():
             missing = [p for p in progs if p not in table]
             self.assertEqual(missing, [], manager)
 
     def test_packages_and_script(self) -> None:
-        pkgs, unknown = packages_for("dnf", ["ninja", "cargo", "frob"], ["libdrm"])
+        pkgs, unknown = packages_for("dnf", ["ninja", "cargo", "widl", "frob"], ["libdrm"])
         self.assertIn("ninja-build", pkgs)
         self.assertIn("rustup", pkgs)
+        self.assertIn("mingw-w64-tools", pkgs)
+        self.assertNotIn("wine-devel", pkgs)
         self.assertIn("libdrm-devel", pkgs)
         self.assertEqual(unknown, ["frob"])
         script = install_script(["ninja"], [])
         self.assertIn("dnf install -y ninja-build", script)
-        self.assertIn("apt-get install -y ninja-build", script)
-        self.assertIn("pacman -S --needed --noconfirm ninja", script)
-        # Ubuntu 24.04 ships clang-cl in clang-tools, not clang (#951).
-        apt_clang_pkgs, apt_unknown = packages_for("apt", ["clang-cl"], [])
+        self.assertIn("apt-get update || true", script)
+        self.assertIn("DEBIAN_FRONTEND=noninteractive apt-get install -y ninja-build", script)
+        self.assertIn("pacman -Syu --needed --noconfirm ninja", script)
+        upgrade_script = install_script([], ["libdrm"], upgrade=True)
+        self.assertIn("dnf upgrade -y --refresh libdrm-devel", upgrade_script)
+        # Ubuntu 24.04 ships clang-cl in clang-tools, not clang (#951), and lightweight mingw-w64-tools for widl.
+        apt_clang_pkgs, apt_unknown = packages_for("apt", ["clang-cl", "widl", "python3-venv"], [])
         self.assertIn("clang-tools", apt_clang_pkgs)
+        self.assertIn("mingw-w64-tools", apt_clang_pkgs)
+        self.assertIn("python3-venv", apt_clang_pkgs)
         self.assertEqual(apt_unknown, [])
         cmd = distrobox_install_command("development", script)
         self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
+
+    def test_prefix_lib32_parse_and_no_change_detection(self) -> None:
+        progs, mods = parse_install_first([
+            "install first, before the prefix is made: 32-bit glibc 32-bit FreeType",
+        ])
+        self.assertEqual(progs, ["32-bit glibc", "32-bit FreeType"])
+        self.assertEqual(mods, [])
+        dnf_pkgs, dnf_unknown = packages_for("dnf", progs, [])
+        self.assertEqual(dnf_pkgs, ["glibc.i686", "freetype.i686"])
+        self.assertEqual(dnf_unknown, [])
+
+        self.assertTrue(install_made_no_changes(["0 upgraded, 0 newly installed, 0 to remove and 5 not upgraded."]))
+        self.assertTrue(install_made_no_changes(["Nothing to do."]))
+        self.assertTrue(install_made_no_changes([" there is nothing to do"]))
+        self.assertFalse(install_made_no_changes(["3 upgraded, 2 newly installed, 0 to remove."]))
+
+    def test_create_additional_distrobox_and_name_validation(self) -> None:
+        for containers, expected in (
+            ([], "development"),
+            (["ubuntu"], "development"),
+            (["development"], "development-2"),
+            (["development", "development-2", "development-4"], "development-3"),
+        ):
+            self.assertEqual(next_distrobox_name(containers), expected)
+        for name in ("development", "my-build", "Fedora_45", "build.2"):
+            self.assertTrue(valid_distrobox_name(name, ["existing"]))
+            cmd = create_distrobox_command(name=name)
+            self.assertIn("--pull", cmd.argv)
+            self.assertEqual(cmd.argv[cmd.argv.index("--name") + 1], name)
+        for bad in ("", "-", "--help", "../build", "two words", "a/b", "a;echo"):
+            self.assertFalse(valid_distrobox_name(bad))
+            with self.assertRaises(ValueError):
+                create_distrobox_command(name=bad)
+        self.assertFalse(valid_distrobox_name("existing", ["existing"]))
 
     def test_xcb_split_development_packages(self) -> None:
         _, modules = parse_install_first([
@@ -95,7 +140,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(unknown, [])
         self.assertTrue(expected.issubset(pkgs), sorted(expected.difference(pkgs)))
         script = install_script([], modules)
-        apt_line = next(line for line in script.splitlines() if line.startswith("  exec apt-get "))
+        apt_line = next(line for line in script.splitlines() if "exec env DEBIAN_FRONTEND=noninteractive apt-get " in line)
         self.assertTrue(expected.issubset(apt_line.split()))
         self.assertIn("libxcb-devel", packages_for("dnf", [], modules)[0])
         self.assertIn("libxcb", packages_for("pacman", [], modules)[0])

@@ -163,52 +163,109 @@ check_prefix_lib32() {
 }
 
 step_tools() {
-  local missing=() pc=() need_mesa_deps=0 step rustup_init=0
-  if ! command -v rustup >/dev/null; then
-    if command -v rustup-init >/dev/null; then
-      rustup_init=1
-    else
-      missing+=(rustup)
+  local cargo_bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+  if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
+    export PATH="$cargo_bin:$PATH"
+  fi
+  local missing=() pc=() need_build_tools=0 need_mesa_deps=0 need_venv=0 need_wine=0
+  local need_dlls=0 need_fsr4=0 need_xess=0 step rustup_init=0
+  if (( $# == 0 )); then
+    need_build_tools=1
+    need_mesa_deps=1
+    need_venv=1
+    need_wine=1
+  else
+    for step in "$@"; do
+      case "$step" in
+        sdk|victory) need_build_tools=1;;
+        mesa) need_build_tools=1; need_mesa_deps=1; need_venv=1;;
+        vkd3d) need_build_tools=1; need_venv=1;;
+        wine) need_build_tools=1; need_wine=1;;
+        prefix) need_wine=1;;
+        dlls) need_dlls=1;;
+        fsr4) need_fsr4=1;;
+        xess) need_xess=1;;
+      esac
+    done
+  fi
+  if (( need_build_tools )); then
+    if ! command -v rustup >/dev/null; then
+      if command -v rustup-init >/dev/null; then
+        # Fedora/Nobara's `rustup` package ships only `rustup-init`; initialize
+        # into the user's cargo dir automatically (without installing an unused
+        # default toolchain, since rust-toolchain.toml pins the exact version).
+        echo "initializing rustup into $cargo_bin"
+        if rustup-init -y --default-toolchain none --no-modify-path; then
+          if [ -d "$cargo_bin" ] && [[ ":$PATH:" != *":$cargo_bin:"* ]]; then
+            export PATH="$cargo_bin:$PATH"
+          fi
+        fi
+        if ! command -v rustup >/dev/null; then
+          rustup_init=1
+        fi
+      else
+        missing+=(rustup)
+      fi
+    fi
+    for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
+      if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
+      if [ "$t" = clang-cl ]; then
+        find_clang_cl >/dev/null || missing+=("$t")
+        continue
+      fi
+      command -v "$t" >/dev/null || missing+=("$t")
+    done
+    # match the pinned vkd3d-proton Meson tool names
+    if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
+       ! command -v x86_64-w64-mingw32-widl >/dev/null; then
+      missing+=(widl)
+    fi
+    if (( need_venv )) && ! "$deps/venv/bin/meson" --version >/dev/null 2>&1 && command -v python3 >/dev/null; then
+      python3 -c 'import venv, ensurepip' >/dev/null 2>&1 || missing+=(python3-venv)
+    fi
+  else
+    if (( need_dlls )); then
+      for t in curl unzip tar; do
+        command -v "$t" >/dev/null || missing+=("$t")
+      done
+    fi
+    if (( need_fsr4 )); then
+      for t in curl xz; do
+        command -v "$t" >/dev/null || missing+=("$t")
+      done
+    fi
+    if (( need_xess )); then
+      command -v curl >/dev/null || missing+=(curl)
     fi
   fi
-  for t in git curl unzip tar xz python3 pkg-config ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ x86_64-w64-mingw32-strip cargo make flex bison systemd-run unshare; do
-    if [ "$t" = cargo ] && (( rustup_init )); then continue; fi
-    if [ "$t" = clang-cl ]; then
-      find_clang_cl >/dev/null || missing+=("$t")
-      continue
-    fi
-    command -v "$t" >/dev/null || missing+=("$t")
-  done
-  # match the pinned vkd3d-proton Meson tool names
-  if ! command -v widl >/dev/null && ! command -v widl-stable >/dev/null &&
-     ! command -v x86_64-w64-mingw32-widl >/dev/null; then
-    missing+=(widl)
-  fi
-  if [ -z "${PROTON_DIR:-}" ]; then
+  if (( need_wine )) && [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
+  fi
+  if (( need_mesa_deps )); then
+    local mesa_pcs=("libdrm >= 2.4.133" "libdrm_amdgpu >= 2.4.133" xcb xcb-randr x11-xcb
+             "xcb-dri3 >= 1.13" "xcb-present >= 1.13" xcb-shm xcb-sync "xshmfence >= 1.1" xcb-xfixes
+             "xrandr >= 1.3" "wayland-client >= 1.18" "wayland-server >= 1.18"
+             "wayland-protocols >= 1.49")
+    if command -v pkg-config >/dev/null; then
+      for p in "${mesa_pcs[@]}"; do
+        pkg-config --exists "$p" 2>/dev/null || pc+=("$p")
+      done
+    else
+      pc=("${mesa_pcs[@]}")
+    fi
   fi
   if (( ${#missing[@]} )); then
     echo "install first: ${missing[*]}"
     echo "These are executable names, not necessarily package names."
-    echo "  WIDL: Fedora/Nobara: mingw-w64-tools; Debian/Ubuntu: wine64-tools or mingw-w64-tools"
+    echo "  WIDL: Fedora/Nobara: mingw-w64-tools; Debian/Ubuntu: mingw-w64-tools or wine64-tools"
   fi
   if (( rustup_init )); then
     echo "rustup is installed but not set up: run rustup-init once (Fedora's rustup package installs rustup-init), then open a new shell or put ~/.cargo/bin on PATH"
   fi
-  if (( ${#missing[@]} || rustup_init )); then exit 1; fi
-  for step in "$@"; do
-    if [ "$step" = mesa ]; then need_mesa_deps=1; fi
-  done
-  if (( need_mesa_deps )); then
-    for p in "libdrm >= 2.4.133" "libdrm_amdgpu >= 2.4.133" xcb xcb-randr x11-xcb \
-             "xcb-dri3 >= 1.13" "xcb-present >= 1.13" xcb-shm xcb-sync "xshmfence >= 1.1" xcb-xfixes \
-             "xrandr >= 1.3" "wayland-client >= 1.18" "wayland-server >= 1.18" \
-             "wayland-protocols >= 1.49"; do
-      pkg-config --exists "$p" 2>/dev/null || pc+=("$p")
-    done
-    if (( ${#pc[@]} )); then
-      echo "install first: ${pc[*]}"
-      local installed
+  if (( ${#pc[@]} )); then
+    echo "install first: ${pc[*]}"
+    local installed
+    if command -v pkg-config >/dev/null; then
       for p in "${pc[@]}"; do
         if installed=$(pkg-config --modversion "${p%% *}" 2>/dev/null); then
           echo "  $p (installed: $installed; does not satisfy requirement)"
@@ -216,14 +273,16 @@ step_tools() {
           echo "  $p (not found by pkg-config)"
         fi
       done
-      echo "For outdated dependencies, use a newer build environment (e.g. Fedora Distrobox)."
-      echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
-      echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
-      echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
-      exit 1
+    else
+      echo "  (pkg-config is not installed yet; install the development packages below together with pkg-config)"
     fi
+    echo "For outdated dependencies, use a newer build environment (e.g. Fedora Distrobox)."
+    echo "  Fedora/Nobara:   libdrm-devel libxcb-devel libX11-devel libXrandr-devel libxshmfence-devel wayland-devel wayland-protocols-devel"
+    echo "  Debian/Ubuntu:   libdrm-dev libxcb1-dev libxcb-randr0-dev libxcb-dri3-dev libxcb-present-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xfixes0-dev libx11-dev libx11-xcb-dev libxrandr-dev libxshmfence-dev libwayland-dev wayland-protocols"
+    echo "  Arch/CachyOS:    libdrm libxcb libx11 libxrandr libxshmfence wayland wayland-protocols"
   fi
-  if ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
+  if (( ${#missing[@]} || rustup_init || ${#pc[@]} )); then exit 1; fi
+  if (( need_venv )) && ! "$deps/venv/bin/meson" --version >/dev/null 2>&1; then
     python3 -m venv --clear "$deps/venv"
     "$deps/venv/bin/pip" install -q --disable-pip-version-check meson mako pyyaml packaging
   fi
@@ -295,13 +354,28 @@ step_vkd3d() {
   fi
   echo "building vkd3d"
   logged vkd3d meson compile -C "$b"
+  # Keep pre-stripped DLLs beside the build so `./setup.sh prefix` can run on
+  # the host (outside a build container) without x86_64-w64-mingw32-strip.
+  mkdir -p "$deps/vkd3d/stripped"
+  x86_64-w64-mingw32-strip -o "$deps/vkd3d/stripped/d3d12.dll" "$b/libs/d3d12/d3d12.dll"
+  x86_64-w64-mingw32-strip -o "$deps/vkd3d/stripped/d3d12core.dll" "$b/libs/d3d12core/d3d12core.dll"
   # A prefix made earlier runs the DLLs it was given: hand it the new ones.
   if [ -d "$sys" ]; then install_vkd3d; fi
 }
 
 install_vkd3d() {
-  x86_64-w64-mingw32-strip -o "$sys/d3d12.dll" "$deps/vkd3d/build/libs/d3d12/d3d12.dll"
-  x86_64-w64-mingw32-strip -o "$sys/d3d12core.dll" "$deps/vkd3d/build/libs/d3d12core/d3d12core.dll"
+  local b=$deps/vkd3d/build
+  if command -v x86_64-w64-mingw32-strip >/dev/null 2>&1 &&
+     [ -f "$b/libs/d3d12/d3d12.dll" ] && [ -f "$b/libs/d3d12core/d3d12core.dll" ]; then
+    mkdir -p "$deps/vkd3d/stripped"
+    x86_64-w64-mingw32-strip -o "$deps/vkd3d/stripped/d3d12.dll" "$b/libs/d3d12/d3d12.dll"
+    x86_64-w64-mingw32-strip -o "$deps/vkd3d/stripped/d3d12core.dll" "$b/libs/d3d12core/d3d12core.dll"
+  fi
+  if [ -f "$deps/vkd3d/stripped/d3d12.dll" ] && [ -f "$deps/vkd3d/stripped/d3d12core.dll" ]; then
+    install -m 644 "$deps/vkd3d/stripped/d3d12.dll" "$deps/vkd3d/stripped/d3d12core.dll" "$sys/"
+  else
+    install -m 644 "$b/libs/d3d12/d3d12.dll" "$b/libs/d3d12core/d3d12core.dll" "$sys/"
+  fi
 }
 
 step_wine() {
