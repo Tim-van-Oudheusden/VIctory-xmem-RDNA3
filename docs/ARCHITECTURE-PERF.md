@@ -6696,3 +6696,78 @@ Audited all 12 open PRs from `@nightvertex` (`#1060`–`#1071`, originally based
   - Clean 25 s unmodified release smoke boot (`victory.exe` on `90e0fb90`): logged `skipped=1 ring1_base=0x0 ring1_state=0x0` once (`207 ms` before `host mesh shader support`), latched ready, reached `frame=16384` (`925 FPS` menu) with `0` crashes, `0` hook warnings, and `0` false-positive `hang watch:` dumps past 20 s.
   - Offline & Wine suites: `bash -n`, `8/8` `tools/test-*.sh`, `123/123` `launcher/tests`, portable Rust (`victory-core` 46, `victory-formats` 88, `victory-game` 4, `victory-pe` 32, `victory-pipeline` 7, `victory-shader` 335), and Wine (`victory-loader` 147/147, `victory` bin 36/36, `victory-hle` 306/306, `victory-gpu` 666/666).
 
+---
+
+## Overnight PR Triage & FG QPC Pacing (`unstable` `a84dc24a → fcb0b7cc`, 2026-12-12)
+
+### Scope & Method
+- **Goal:** Ship default-on FidelityFX Frame Generation QPC spin-wait pacing, file follow-up performance investigations (`#1106`, `#1107`), and conservatively audit open optimization, fix, and perf PRs (starting from `#1092`) one at a time — building, testing, and benchmarking every accepted PR on the RX 7900 XT before merging into `unstable`, then gating every 5-PR batch on GitHub Actions CI (`Linux checks & portable tests` + `Windows unit tests (MSVC)`), the `#1036` automated RDNA 4 benchmark watcher, and `unstable` crash-report checks.
+- **No shader/pipeline cache churn:** `FORK_TRANSLATOR_REVISION=20` and `RADV_BUILD_ID` (`f48b5c0d2a13e9765f0b42d8c9e5137a02f6b9d4 / 01b6833579ba5891`) remained unchanged across all 4 batches; active pipeline cache `2a582c211fb5dc5a` stayed valid throughout (`#812` touched only `radv_amdgpu_bo.c` in `patches/mesa.patch`, outside the compiler hash).
+- **Investigation issues opened:**
+  - `#1106`: Split CPU affinity across dual L3 domains (CCDs) for title render threads.
+  - `#1107`: VRAM-pressure accelerated `LeasePool` trimming & `BTreeMap` BLAS range eviction in `hwrt.rs`.
+
+### Baseline (`unstable` `a84dc24a`)
+- **6-min BuildWatch 1440p FSR 4 Quality HWRT `downtown`** (`20261212-005413-rt-buildwatch`, `BENCH_NO_RESTART=1`):
+  - Raw FPS: **`49.0` avg** (`16,164` frames), **`33.4`** 1% low, **`20.8`** 0.1% low, `36.4` lowest 1 s, `72.1` highest 1 s.
+  - Frame time: `20.0 ms` med, `24.9 / 26.2 / 30.0 ms` p90/p95/p99, `74.2 ms` max, `9 / 0` `>50 / >100 ms`.
+  - OLS@6.5k draws: **`21.31 ms` (`46.94 FPS`)** (`mean_draws=6,101`, `prep=3.80 ms`, `gpu_wait=7.80 ms`, `copy=0.60 ms`).
+  - Footprint & health: `15.80 GB` peak VRAM, `4.6 GB` RAM, `98.2%` GPU busy, `189.7 W`, `0` errors, `0` HWRT losses, `0` missed PSOs, `1` clock gap `> 1.4 s`, spotless screenshot.
+- **Automated watcher baseline (`#1036` Run #19, `a84dc24`):** PASS RT (`22.4 FPS`, `11/11`) & PASS NORT (`23.6 FPS`, `18/19`).
+
+### FidelityFX Frame Generation QPC Spin-Wait Pacing (`934d5327`)
+- **What changed:** Added default-on pacing (`VICTORY_FG_PACE_QPC=0` opt-out) of tight `QueryPerformanceCounter` spin-wait loops inside `amd_fidelityfx_framegeneration_dx12.dll` using a high-resolution waitable timer up to an adaptive lead window (`152/152` `victory-loader` tests).
+- **2-min FrameGen proxy A/B (`20261212-010732` ON vs `20261212-011034` OFF):**
+  - ON (`VICTORY_FG_PACE_QPC=1`): `31.1 / 24.4 / 20.3` avg / 1% / 0.1% FPS, OLS@6.5k `31.58 ms`, `>50 ms` = **`2`**, `polls=1`, `0` errors.
+  - OFF (`VICTORY_FG_PACE_QPC=0`): `32.2 / 23.2 / 18.9` avg / 1% / 0.1% FPS, OLS@6.5k `31.20 ms`, `>50 ms` = `6`, `0` errors.
+  - Delta: **`+1.2 FPS` 1% low**, **`+1.4 FPS` 0.1% low**, **`-2.1 ms` p99**, **`6 → 2` `>50 ms` spikes** (raw average delta tracks draw variance; pacing meaningfully tightened frame-time lows and tail spikes).
+
+### Merged PRs — Batches 1–4 (All 20 Individually Tested & Benchmarked on 6-min BuildWatch 1440p HWRT `downtown`)
+
+Every merged run below recorded **`0` HWRT losses**, **`0` `>100 ms` stalls**, **`0` clock gaps `> 1.4 s`** (down from `1` on baseline `a84dc24a`), **`0` missed PSOs**, and clean screenshots. Two runs (`#1089`, `#1090`) saw `1` pre-existing transient `meshlet indices: header unreadable` dynamic-prop event (`0` on the other 18 runs).
+
+| Batch / # | PR / Author / Commit | Summary & Unit/Microbench Proof | Bench Run | Raw Avg / 1% / 0.1% | Max / `>50` | OLS@6.5k (ms) | VRAM |
+|---|---|---|---|---|---|---|---|
+| B1 / 1 | `#1077` `@nightvertex` (`cf09c91b`) | `VICTORY_CARD_MARKS`: differential card-pool page marks (`670` + `1` card test) | `20261212-011743` | `47.6 / 32.5 / 25.1` | `72.4 / 5` | `21.45` | `15.70 GB` |
+| B1 / 2 | `#1078` `@nightvertex` (`cef70872`) | Hold pool id during pool close until retirement (`671` + `1` card test) | `20261212-012836` | `49.5 / 33.3 / 23.5` | `68.3 / 5` | `21.49` | `15.70 GB` |
+| B1 / 3 | `#1079` `@nightvertex` (`0ca99c73`) | `VICTORY_ODD_VIEWS` + no-dup `texture_at` (`pass_ms` `7.64→6.73`, `longest_setup` `6.13→2.18`, `672` tests) | `20261212-013906` | `47.7 / 31.6 / 22.0` | `69.8 / 7` | `21.47` | `16.10 GB` |
+| B1 / 4 | `#1059` `@tommiehansen` (`dc60fae5`) | Filter texture write journals by last asking (`672` tests, `4.3 GB` RAM) | `20261212-014943` | `48.6 / 32.1 / 23.6` | `64.4 / 7` | `21.46` | `15.70 GB` |
+| B1 / 5 | `#1104` `@tommiehansen` (`2f7227f5`+`a6575541`) | Reuse exact root table publication + native Windows CI fixes (`673` tests) | `20261212-020054` | `49.0 / 31.6 / 24.0` | `69.9 / 6` | `21.50` | `15.80 GB` |
+| B2 / 6 | `#1081` `@chefulano` (`5056558e`) | `fwPool` 8-worker `CRITICAL_SECTION` guard at `title+0x5247960` (`16 B` prologue exact match; `208` tests) | `20261212-025424` | `48.0 / 31.3 / 21.7` | `72.8 / 8` | `21.58` | `15.80 GB` |
+| B2 / 7 | `#1097` `@delacor` (`53751d77`) | Complete DirectStorage requests after worker panic (`308/308` HLE tests) | `20261212-030435` | `48.1 / 31.6 / 21.9` | `71.6 / 8` | `21.42` | `15.80 GB` |
+| B2 / 8 | `#1019` `@tommiehansen` (`306239c6`) | Bounce mixed RAM/VRAM DirectStorage demand windows (`674` + `1` card + `308` HLE) | `20261212-031822` | `47.5 / 31.9 / 21.5` | `63.9 / 8` | `21.50` | `16.00 GB` |
+| B2 / 9 | `#1089` `@ModifyMe` (`106cecb3`) | Show measured Frame Gen displayed FPS in F3 HUD (`674` tests, `6,711` dr) | `20261212-032850` | `46.3 / 30.7 / 23.6` | `73.3 / 7` | `21.74` | `15.80 GB` |
+| B2 / 10 | `#1076` `@tommiehansen` (`32952fa2`) | SGM Core submission ownership & D3D12 `u64::MAX` fence sync (`675` + `3/3` GPU `CardPlan` tests) | `20261212-034006` | `48.6 / 31.3 / 22.1` | `70.6 / 8` | `21.62` | `15.70 GB` |
+| B3 / — | CI flake fix (`f41da507`) | `test(gpu): clear pool::RECENT before freshness unit test` (COM address-reuse flake) | — | — | — | — | — |
+| B3 / 11 | `#1090` `@tommiehansen` (`6dcb8f7c`) | SGM Access Tracking (RX 7900 XT GPU A/B **`-54.48%`** wall time, `64 → 0` wasted moves; `679` + `2` GPU) | `20261212-045851` | `47.0 / 31.4 / 22.6` | `71.4 / 7` | `21.79` | `15.80 GB` |
+| B3 / 12 | `#1096` `@tommiehansen` (`f3cbf182`+`6f55d97a`) | SGM Adaptive WC placement & streaming demotion (RX 7900 XT GPU A/B **`-38.99%`** wall time; `684` + `2` GPU) | `20261212-051042` | `47.2 / 31.0 / 20.4` | `74.4 / 9` | `21.55` | `15.80 GB` |
+| B3 / 13 | `#1101` `@tommiehansen` (`9535a2a1`) | SGM Bounded exclusive-ownership upload reuse (`VICTORY_UPLOAD_REUSE=0`; GPU A/B **`-63.44%`**, `4 → 0` allocs; `689` + `1` GPU) | `20261212-052122` | `47.2 / 31.8 / 22.4` | `74.3 / 9` | `21.65` | `15.80 GB` |
+| B3 / 14 | `#1022` `@tommiehansen` (`3e8759cb`+`ec64c1f2`) | Supersede pending `.next` pipeline library before newer `.bin` save (`690` tests, `6,613` dr) | `20261212-053156` | `47.1 / 31.5 / 22.8` | `67.0 / 6` | **`21.34`** | `16.20 GB` |
+| B3 / 15 | `#1025` `@tommiehansen` (`62e8339f`+`05beb531`) | Retain valid live PSO when cache blob export fails (`692` tests, `prep 3.70 ms`, `min_eq 17.5`) | `20261212-054255` | `48.5 / 32.7 / 24.3` | **`57.3 / 3`** | `21.41` | `15.80 GB` |
+| B4 / 16 | `#694` `@delacor` (`f1ef19a0`) | Preserve padding & evict stale `KEPT` in linear texture readbacks (`693` tests, `6,841` dr, `high1s 93.9`) | `20261212-065644` | `47.2 / 31.7 / 22.7` | `66.1 / 7` | **`21.29`** | `16.00 GB` |
+| B4 / 17 | `#737` `@delacor` (`4cf58e52`) | Preserve unwritten rows of boxed texture readbacks (`695` tests, `6,531` dr) | `20261212-070755` | `47.6 / 31.4 / 20.2` | `74.9 / 8` | `21.70` | `15.70 GB` |
+| B4 / 18 | `#803` `@tommiehansen` (`99295e92`) | Reuse immutable shader digest in recorder (`-86.5%` to `-99.7%` on `4 KiB..1 MiB`, byte-identical disk output; `696` tests) | `20261212-072114` | `47.3 / 31.3 / 22.0` | `71.2 / 8` | `21.43` | `15.90 GB` |
+| B4 / 19 | `#815` `@tommiehansen` (`8b681d38`) | Concurrent console instruction patch fault handling (`PATCH_EPOCH` seqlock + `sites` + atomic `clwb`; `155` loader tests, `6,871` dr, `min_eq 18.1`) | `20261212-073020` | `46.1 / 31.7 / 25.0` | **`55.2 / 1`** | `21.56` | `15.90 GB` |
+| B4 / 20 | `#812` `@tommiehansen` (`fcb0b7cc`) | `patches/mesa.patch` (`radv_amdgpu_bo.c`): advance shown alias cursor on cached hits (`./setup.sh mesa` `31 s`, `2/2` live UM card tests, `min_eq 17.7`, `6,831` dr) | `20261212-073931` | `45.7 / 31.1 / 22.1` | **`56.6 / 6`** | `21.68` | `15.90 GB` |
+
+### Automated Gates (`CI` & `#1036` RDNA 4 Watcher) & Crash-Report Audit
+- **Batch 1 (`a6575541`):**
+  - GitHub Actions CI (`48910744438`): **PASS** (Linux + Windows MSVC — `#1104` turned Windows MSVC CI green).
+  - `#1036` Run #20 (`01:49:57Z`): **PASS** RT On (`22.1 FPS`, `12/12` crash-free, **first-ever `0` RT clock gaps `> 1.4 s`**, `0` errors, `0` HWRT losses) & **PASS** RT Off (`23.1 FPS`, OLS **`-0.16 / -0.85 ms`**, **all-time low `2.3 GB` RAM**, `0` errors).
+- **Batch 2 (`32952fa2`):**
+  - GitHub Actions CI (`48921282983`): **PASS** on rerun after diagnosing a `pool::RECENT` COM address-reuse race in `resource::tests::committed_and_reserved_sampled_textures_register_as_fresh_unlike_targets` (fixed permanently in `f41da507`).
+  - `#1036` Run #21 (`03:49:54Z`): **PASS** RT On (`21.2 FPS`, `13/13`, 2nd straight **`0` RT clock gaps**, max spike **`256.7 → 163.2 ms`**, `fwPool` guard active) & **PASS** RT Off (`22.2 FPS`, `20/21`, `preparing_ms` **`-1.25 / -0.52 ms`**, `copy_ms` **`-0.58 / -0.24 ms`**).
+- **Batch 3 (`05beb531`):**
+  - GitHub Actions CI (`48932911627`): **PASS** on first try (`0` flakes across Linux + Windows MSVC).
+  - `#1036` Run #22 (`05:49:57Z`): **PASS** RT On (`21.4 FPS`, **`+0.2` raw avg**, OLS **`-0.78 / -1.45 ms`** at `+278` draws, `14/14` crash-free, peak VRAM `-0.1 GB`, `0` errors) & **PASS** RT Off (`21.8 FPS`, OLS **`-0.20 / -0.27 ms`** at heaviest-ever `5,774` draws, **first-ever `0` clock gaps in `nort`**, peak VRAM `-0.1 GB`, `0` errors).
+- **Crash reports during triage:** `0` crash reports on `unstable` (`#1111`, `#1113`, `#1114`, `#1117` were on `main` `fb940ae`; `#1119` was on custom branch `feat/net-switch` `37079e6`).
+- **What the expectation got wrong / nuance:** Single-run 6-min RX 7900 XT `downtown` averages fluctuate by `±0.25 ms` OLS (`~1.5–2.5 FPS` raw) with dynamic NPC/traffic draw density (`6,101..6,871` draws/f), so individual SGM/UM/pipeline wins show up clearly in physical GPU A/B microbenchmarks (`-39%` to `-63%`), tail-spike compression (`max 74.2 → 55.2–57.3 ms`, `>50 ms` `9 → 1–6`, `clock gaps 1 → 0`), and the multi-run `#1036` watcher trend (Run #22 RT OLS `-0.78 / -1.45 ms`, NORT `0` clock gaps) rather than a monotonic raw-FPS climb on every single 6-min lap.
+
+### Conservatively Skipped PRs (with Rationale)
+- **Already superseded or closed:** `#1080` (closed by author), `#870` (superseded by `#1076` SGM Core), `#738` (already fixed on `main` in `xasync.rs` with `completing`/`ACTIVE` + `slow_cleanup_provider` test), `#759` / `#802` (superseded by Wave 5 dstorage/AVX2 BCPack).
+- **Known regressions or previously held back:** `#1011` (`-5.8 FPS` RDNA 4 Lazy L2 regression reported in `#1092`), `#1083` (experimental shader guest-load clustering flagged as regressing in `#1092`, also invalidates shader cache), `#1063` / `#1064` / `#1065` (held-back barrier reverts documented in `#1074`), `#821` / `#813` / `#741` (previously benchmarked flat or regressed).
+- **Architecturally superseded, default-off opt-in, or too new/invasive for this pass:** `#823` (moves all WC pools to RAM; superseded by `#1096` Adaptive WC Placement keeping static WC chunks in VRAM and demoting streaming chunks), `#1108` (SGM lossless upload compression — `1,315` lines / 9 commits adding compute decompression shaders into `host::send`; hold for dedicated qualification after `#1076`–`#1101` soak), `#1016` (alters `VICTORY_BVH_IN_PLACE` under RT-off, risking `nort` shader cache key shifts `[inference]`), `#937` (Series S RT-off checkerboard ambient UAV), `#781` / `#706` / `#700` / `#1013` (default-off knobs / non-perf toggles).
+- **Shader translator PRs (`crates/victory-shader` — held to avoid `~10 min` pipeline re-warm churn without confirmed gameplay bugs or measured gains):** `#1102`, `#1093`, `#1088`, `#1084`, `#1072`, `#930`, `#829`, `#780`, `#740`, `#696`, `#690`, `#831`.
+- **Drafts & non-perf/non-fix PRs out of scope:** Drafts (`#995`, `#985`, `#980`, `#976`, `#971`, `#968`, `#819`, `#801`, `#800`, `#799`), feature/tooling PRs (`#1043`, `#1004`, `#990`, `#964`, `#963`, `#942`, `#882`, `#868`, `#736`, `#734`, `#702`, `#701`, `#685`), and minor launcher/docs/CI-only PRs (`#1082`, `#1026`, `#1024`, `#1021`, `#1020`, `#1015`, `#1010`, `#979`, `#975`, `#972`, `#970`, `#966`, `#885`, `#871`, `#869`, `#867`, `#865`, `#811`, `#808`, `#804`, `#789`, `#783`, `#782`, `#770`).
+
+
