@@ -24,6 +24,7 @@ pub fn install(
     stream_band(blake3_hex, base);
     rt_tuning(blake3_hex, base, image_size, rt_enabled, is_series_s);
     fw_pool_guard(blake3_hex, base, image_size);
+    interior_pool_aabb(blake3_hex, base, image_size);
 }
 
 fn rt_tuning(
@@ -434,9 +435,143 @@ fn fw_pool_guard(blake3_hex: &str, base: usize, image_size: usize) {
     }
 }
 
+const INTERIOR_AABB_OFFSET: usize = 0x70;
+
+/// 16-byte aligned inverted AABB (`min > max`) returned only when an allocated
+/// slot in pool `0x149e58198` has a null `+0x188` pointer; `title+0x50e7337`
+/// checks `vcmpleps(min, max)` and skips the slot via `jne +0x50e73e6`.
+#[repr(C, align(16))]
+struct EmptyAabb {
+    min: [f32; 4],
+    max: [f32; 4],
+}
+
+static EMPTY_AABB: EmptyAabb = EmptyAabb {
+    min: [1.0, 1.0, 1.0, 0.0],
+    max: [-1.0, -1.0, -1.0, 0.0],
+};
+
+static INTERIOR_AABB_NULL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn interior_aabb_null_fallback() -> usize {
+    let skipped = INTERIOR_AABB_NULL_SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+    if skipped == 1 || skipped.is_power_of_two() {
+        tracing::info!(
+            skipped,
+            "hook: skipped null interior bounds pointer during pool scan (title+0x50e7329)"
+        );
+    }
+    (&raw const EMPTY_AABB) as usize
+}
+
+extern "system" fn interior_aabb_guarded(obj: usize) -> usize {
+    if obj != 0 {
+        return obj + INTERIOR_AABB_OFFSET;
+    }
+    interior_aabb_null_fallback()
+}
+
+fn interior_pool_aabb(blake3_hex: &str, base: usize, image_size: usize) {
+    let Some(spec) = victory_game::hooks::hooks(blake3_hex).and_then(|h| h.interior_pool_aabb)
+    else {
+        return;
+    };
+    if spec.aabb_offset != INTERIOR_AABB_OFFSET {
+        tracing::warn!(
+            expected = INTERIOR_AABB_OFFSET,
+            got = spec.aabb_offset,
+            "hook: interior pool AABB offset mismatch; skipped"
+        );
+        return;
+    }
+    let in_image = |rva: usize, len: usize| {
+        rva.checked_add(len).is_some_and(|end| end <= image_size)
+    };
+    if !in_image(spec.context_rva, spec.context_bytes.len())
+        || !in_image(spec.callee_rva, spec.callee_bytes.len())
+        || !in_image(spec.call.rva, spec.call.bytes.len())
+    {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            image_size = format_args!("{image_size:#x}"),
+            "hook: interior pool AABB null guard not placed: RVA outside image"
+        );
+        return;
+    }
+    // SAFETY: `base..base + image_size` is the mapped title image; bounds verified above.
+    let (context_ok, callee_ok) = unsafe {
+        (
+            std::slice::from_raw_parts(
+                (base + spec.context_rva) as *const u8,
+                spec.context_bytes.len(),
+            ) == spec.context_bytes,
+            std::slice::from_raw_parts(
+                (base + spec.callee_rva) as *const u8,
+                spec.callee_bytes.len(),
+            ) == spec.callee_bytes,
+        )
+    };
+    if !context_ok || !callee_ok {
+        tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            context_ok,
+            callee_ok,
+            "hook: interior pool AABB null guard bytes differ; skipped"
+        );
+        return;
+    }
+    // SAFETY: verified direct 5-byte `call rel32` site in mapped image; title not running yet.
+    match unsafe {
+        victory_loader::detour::call_site(
+            base + spec.call.rva,
+            &spec.call.bytes,
+            interior_aabb_guarded as *const () as usize,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            site = format_args!("{:#x}", spec.call.rva),
+            "hook: interior pool AABB null guard placed"
+        ),
+        Err(e) => tracing::warn!(
+            rva = format_args!("{:#x}", spec.call.rva),
+            error = %e,
+            "hook: interior pool AABB null guard not placed"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::should_skip_global_cbuf_upload;
+    use std::sync::atomic::Ordering;
+
+    use super::{
+        EmptyAabb, INTERIOR_AABB_NULL_SKIPPED, INTERIOR_AABB_OFFSET, interior_aabb_guarded,
+        should_skip_global_cbuf_upload,
+    };
+
+    #[test]
+    fn interior_aabb_guard_preserves_nonzero_and_returns_inverted_aligned_aabb_on_null() {
+        let before = INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed);
+        assert_eq!(interior_aabb_guarded(0x1234_5000), 0x1234_5000 + INTERIOR_AABB_OFFSET);
+        assert_eq!(INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed), before);
+
+        let ptr = interior_aabb_guarded(0);
+        assert_eq!(ptr % 16, 0, "vmovaps requires 16-byte alignment");
+        assert_eq!(INTERIOR_AABB_NULL_SKIPPED.load(Ordering::Relaxed), before + 1);
+        // SAFETY: `ptr` points to static 16-byte-aligned `EMPTY_AABB`.
+        let aabb = unsafe { &*(ptr as *const EmptyAabb) };
+        // Mirrors `vcmpleps xmm0, min, max; vmovmskps eax, xmm0; not al; test al, 7`:
+        // every spatial axis must fail `min <= max` so `jne +0x50e73e6` skips the slot.
+        let mut mask = 0u8;
+        for i in 0..3 {
+            if aabb.min[i] <= aabb.max[i] {
+                mask |= 1 << i;
+            }
+        }
+        assert_eq!((!mask) & 0x7, 0x7);
+    }
 
     #[test]
     fn global_cbuf_upload_skips_only_uninitialized_ring1_table_uploads() {
